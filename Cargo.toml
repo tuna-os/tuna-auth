@@ -1,0 +1,31 @@
+[workspace]
+resolver = "3"
+members = ["crates/tuna-auth-proto", "crates/pam_tuna"]
+
+[workspace.package]
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.90"
+license = "GPL-3.0-or-later"
+repository = "https://github.com/tuna-os/tuna-auth"
+publish = false
+
+[workspace.dependencies]
+tuna-auth-proto = { path = "crates/tuna-auth-proto", version = "0.1.0" }
+zeroize = { version = "1.8", features = ["std"] }
+
+[workspace.lints.rust]
+unsafe_code = "forbid"
+missing_debug_implementations = "warn"
+
+[workspace.lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+
+# No `panic = "abort"`: pam_tuna catches panics at the FFI boundary and
+# returns an error, instead of killing the process that loaded it (GDM's
+# worker, sudo, login).
+[profile.release]
+lto = "thin"
+codegen-units = 1

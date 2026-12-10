@@ -1,0 +1,30 @@
+[package]
+name = "pam_tuna"
+description = "PAM relay module: forwards the PAM conversation to tuna-idbroker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lib]
+# cdylib is the module PAM loads; rlib lets the integration tests drive the
+# safe relay without the FFI.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+tuna-auth-proto.workspace = true
+zeroize.workspace = true
+
+# Not the workspace lints: this crate needs `unsafe` for the PAM FFI, and
+# only `src/ffi.rs` may use it (it carries the one `allow`).
+[lints.rust]
+unsafe_code = "deny"
+missing_debug_implementations = "warn"
+
+[lints.clippy]
+dbg_macro = "deny"
+todo = "deny"
+unwrap_used = "warn"
+undocumented_unsafe_blocks = "deny"

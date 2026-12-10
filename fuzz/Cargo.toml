@@ -1,0 +1,39 @@
+[package]
+name = "tuna-auth-fuzz"
+version = "0.0.0"
+publish = false
+edition = "2024"
+license = "GPL-3.0-or-later"
+
+[package.metadata]
+cargo-fuzz = true
+
+[dependencies]
+libfuzzer-sys = "0.4"
+tuna-auth-proto = { path = "../crates/tuna-auth-proto" }
+
+# Its own workspace: cargo-fuzz needs nightly and sanitizer flags that the
+# main workspace must not inherit.
+[workspace]
+members = ["."]
+
+[[bin]]
+name = "decode_broker"
+path = "fuzz_targets/decode_broker.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "decode_client"
+path = "fuzz_targets/decode_client.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "frame_stream"
+path = "fuzz_targets/frame_stream.rs"
+test = false
+doc = false
+bench = false
