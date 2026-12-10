@@ -15,6 +15,9 @@ concurrency:
 permissions:
   contents: read
 
+env:
+  FUZZ_TOOLCHAIN: nightly-2026-11-22
+
 jobs:
   fuzz:
     runs-on: ubuntu-24.04
@@ -23,14 +26,14 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - run: rustup toolchain install nightly --profile minimal
+      - run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
       - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
         with:
           tool: cargo-fuzz
       - working-directory: fuzz
         run: |
-          for t in $(cargo +nightly fuzz list); do
-            cargo +nightly fuzz run "$t" -- -max_total_time=600
+          for t in $(cargo "+$FUZZ_TOOLCHAIN" fuzz list); do
+            cargo "+$FUZZ_TOOLCHAIN" fuzz run "$t" -- -max_total_time=600
           done
       - if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
