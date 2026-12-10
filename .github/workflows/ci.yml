@@ -87,8 +87,10 @@ jobs:
       - name: 20 seconds per target
         working-directory: fuzz
         run: |
+          # --target: the prebuilt cargo-fuzz is a musl binary and would
+          # otherwise default to the musl target (no sanitizers, no std).
           for t in $(cargo "+$FUZZ_TOOLCHAIN" fuzz list); do
-            cargo "+$FUZZ_TOOLCHAIN" fuzz run "$t" -- -max_total_time=20
+            cargo "+$FUZZ_TOOLCHAIN" fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=20
           done
 
   # The one required check. Skipped jobs count as passed; a failed or

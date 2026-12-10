@@ -32,8 +32,10 @@ jobs:
           tool: cargo-fuzz
       - working-directory: fuzz
         run: |
+          # --target: the prebuilt cargo-fuzz is a musl binary and would
+          # otherwise default to the musl target (no sanitizers, no std).
           for t in $(cargo "+$FUZZ_TOOLCHAIN" fuzz list); do
-            cargo "+$FUZZ_TOOLCHAIN" fuzz run "$t" -- -max_total_time=600
+            cargo "+$FUZZ_TOOLCHAIN" fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=600
           done
       - if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
