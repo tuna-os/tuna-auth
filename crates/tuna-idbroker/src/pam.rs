@@ -1,0 +1,171 @@
+//! The PAM side of the broker: one transaction per connection from
+//! `pam_tuna.so`, over the framing in `tuna-auth-proto`.
+
+use std::io::{self, Read, Write};
+
+use tuna_auth_proto::{self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Verdict};
+
+use crate::config::{Config, Kind, Provider};
+use crate::log;
+
+/// Prompts the broker sends per transaction. The shim allows 64; staying
+/// under it keeps "too many prompts" a shim-side protocol error only.
+pub const MAX_PROMPTS: usize = 48;
+
+/// Only root may speak to the PAM socket. The socket's mode already says
+/// so; this is the second check, on the connected peer's credentials.
+pub fn peer_allowed(uid: u32) -> bool {
+    uid == 0
+}
+
+/// `Read + Write` as one object-safe trait.
+pub trait ReadWrite: Read + Write {}
+impl<T: Read + Write> ReadWrite for T {}
+
+/// The conversation with the person, through the shim.
+pub struct Conversation<'a> {
+    stream: &'a mut dyn ReadWrite,
+    prompts: usize,
+    /// The application draws GDM's CustomJSON prompts.
+    pub json: bool,
+}
+
+impl std::fmt::Debug for Conversation<'_> {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Conversation")
+            .field("prompts", &self.prompts)
+            .field("json", &self.json)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Conversation<'_> {
+    /// Send one prompt and wait for the answer.
+    pub fn ask(&mut self, prompt: Prompt) -> io::Result<Reply> {
+        if self.prompts >= MAX_PROMPTS {
+            return Err(io::Error::other("prompt budget exhausted"));
+        }
+        if matches!(prompt, Prompt::CustomJson { .. }) && !self.json {
+            return Err(io::Error::other(
+                "CustomJSON prompt without the GDM extension",
+            ));
+        }
+        self.prompts += 1;
+        let frame = BrokerMsg::Prompt(prompt).encode()?;
+        proto::write_frame(&mut self.stream, &frame)?;
+        match ClientMsg::decode(&proto::read_frame(&mut self.stream)?)? {
+            ClientMsg::Reply(r) => Ok(r),
+            ClientMsg::Begin(_) => Err(io::Error::other("Begin in the middle of a transaction")),
+        }
+    }
+
+    /// Show an informational message.
+    pub fn info(&mut self, text: &str) -> io::Result<()> {
+        self.ask(Prompt::Info(text.to_owned())).map(drop)
+    }
+
+    /// Show an error message.
+    pub fn error(&mut self, text: &str) -> io::Result<()> {
+        self.ask(Prompt::Error(text.to_owned())).map(drop)
+    }
+}
+
+/// A sign-in method for one provider kind. Later slices implement OIDC
+/// and Matrix; until then, [`Unavailable`].
+pub trait Backend: Send + Sync {
+    fn authenticate(
+        &self,
+        provider: &Provider,
+        begin: &Begin,
+        conv: &mut Conversation<'_>,
+    ) -> io::Result<Verdict>;
+}
+
+/// A provider kind with no backend yet: authentication is unavailable,
+/// which lets a PAM stack fall through.
+#[derive(Debug)]
+pub struct Unavailable;
+
+impl Backend for Unavailable {
+    fn authenticate(
+        &self,
+        _: &Provider,
+        _: &Begin,
+        _: &mut Conversation<'_>,
+    ) -> io::Result<Verdict> {
+        Ok(Verdict::AuthInfoUnavail)
+    }
+}
+
+/// Everything one transaction needs.
+pub struct Broker {
+    pub config: Config,
+    pub oidc: Box<dyn Backend>,
+    pub matrix: Box<dyn Backend>,
+}
+
+impl std::fmt::Debug for Broker {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Broker")
+            .field("config", &self.config)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Broker {
+    pub fn new(config: Config) -> Self {
+        Broker {
+            config,
+            oidc: Box::new(Unavailable),
+            matrix: Box::new(Unavailable),
+        }
+    }
+
+    fn decide(&self, begin: &Begin, conv: &mut Conversation<'_>) -> io::Result<Verdict> {
+        // Not ours: answer at once, without the network, so the stack
+        // falls through to pam_sss or pam_unix.
+        let Some(provider) = self.config.owner_of(&begin.user) else {
+            return Ok(Verdict::UserUnknown);
+        };
+        match begin.op {
+            PamOp::Authenticate => {
+                let backend = match provider.kind {
+                    Kind::Oidc => &self.oidc,
+                    Kind::Matrix => &self.matrix,
+                };
+                backend.authenticate(provider, begin, conv)
+            }
+            // Until the userdb slice provisions users, nobody is ours yet.
+            PamOp::AcctMgmt | PamOp::OpenSession | PamOp::CloseSession | PamOp::SetCred => {
+                Ok(Verdict::UserUnknown)
+            }
+            // Local password changes come with the offline cache.
+            PamOp::ChAuthTok => Ok(Verdict::PermDenied),
+        }
+    }
+
+    /// Serve one connection: `Begin`, the backend's prompts, one verdict.
+    /// Errors end the connection without a verdict; the shim then fails
+    /// closed.
+    pub fn serve<S: Read + Write>(&self, stream: &mut S) -> io::Result<Verdict> {
+        let begin = match ClientMsg::decode(&proto::read_frame(stream)?)? {
+            ClientMsg::Begin(b) => b,
+            ClientMsg::Reply(_) => return Err(io::Error::other("transaction without Begin")),
+        };
+        let json = begin.caps & proto::caps::GDM_CUSTOM_JSON != 0;
+        let verdict = {
+            let mut conv = Conversation {
+                stream,
+                prompts: 0,
+                json,
+            };
+            self.decide(&begin, &mut conv)?
+        };
+        log::info(&format!(
+            "{:?} service={} user={} -> {verdict:?}",
+            begin.op, begin.service, begin.user
+        ));
+        proto::write_frame(stream, &BrokerMsg::Verdict(verdict).encode()?)?;
+        Ok(verdict)
+    }
+}
