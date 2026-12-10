@@ -1,0 +1,15 @@
+[package]
+name = "tuna-auth-proto"
+description = "Framed wire protocol between pam_tuna and tuna-idbroker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+zeroize.workspace = true
+
+[lints]
+workspace = true

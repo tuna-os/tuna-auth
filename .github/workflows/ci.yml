@@ -1,0 +1,106 @@
+name: ci
+
+# Follows tuna-os/.github docs/ci-cost.md: one concurrency group per pull
+# request with cancel-in-progress, no `paths:` filter on pull_request, and
+# one aggregate `gate` job as the only required check. Everything here is a
+# fast lane (a few minutes); the long fuzz runs are in fuzz.yml, weekly.
+
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+  push:
+    branches: [main]
+  workflow_dispatch:
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event.pull_request.number || github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' || github.ref == 'refs/heads/main' }}
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  # A dated nightly for cargo-fuzz: an undated one breaks without a change
+  # here (nightly 2026-12-09 cannot build `arbitrary`). Bump deliberately.
+  FUZZ_TOOLCHAIN: nightly-2026-11-22
+  CARGO_INCREMENTAL: "0"
+
+jobs:
+  rust:
+    name: fmt, clippy, test
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      # rust-toolchain.toml pins the version; rustup installs it on first use.
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get install -y --no-install-recommends libpam0g-dev
+      - run: cargo fmt --all --check
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo test --workspace --locked
+      - name: The shim exports only the PAM entry points
+        run: scripts/check-shim-exports.sh
+
+  pamtester:
+    name: pamtester (real Linux-PAM, root, container)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get install -y --no-install-recommends libpam0g-dev
+      - run: tests/container/pamtester.sh
+
+  supply-chain:
+    name: cargo-deny, cargo-audit
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-deny,cargo-audit
+      - run: cargo deny --locked check
+      - run: cargo audit --deny warnings
+
+  fuzz-build:
+    name: fuzz targets build, short smoke run
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup toolchain install "$FUZZ_TOOLCHAIN" --profile minimal
+      - uses: taiki-e/install-action@ddbdb3c12fbe943b2930a6348dda5ca57d70454f # v2
+        with:
+          tool: cargo-fuzz
+      - name: 20 seconds per target
+        working-directory: fuzz
+        run: |
+          # --target: the prebuilt cargo-fuzz is a musl binary and would
+          # otherwise default to the musl target (no sanitizers, no std).
+          for t in $(cargo "+$FUZZ_TOOLCHAIN" fuzz list); do
+            cargo "+$FUZZ_TOOLCHAIN" fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=20
+          done
+
+  # The one required check. Skipped jobs count as passed; a failed or
+  # cancelled one fails the gate.
+  gate:
+    if: ${{ !cancelled() }}
+    needs: [rust, pamtester, supply-chain, fuzz-build]
+    runs-on: ubuntu-slim
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULTS: ${{ toJSON(needs) }}
+        run: jq -e 'all(.[]; .result == "success" or .result == "skipped")' <<<"$RESULTS"

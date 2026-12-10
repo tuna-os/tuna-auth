@@ -1,0 +1,82 @@
+#!/usr/bin/bash
+# Runs inside the container started by pamtester.sh, as root.
+set -uo pipefail
+dnf -q -y install pamtester >/dev/null 2>&1 || { echo "cannot install pamtester"; exit 2; }
+
+SOCK=/run/tuna-auth/pam.sock
+mkdir -p -m 0755 /run/tuna-auth
+cat >/etc/pam.d/tuna-test <<'EOF'
+auth     required /t/pam_tuna.so debug
+account  required /t/pam_tuna.so
+EOF
+# What a real stack does: try the broker, fall through to the next module
+# only when the broker is unavailable, and never treat an error as success.
+cat >/etc/pam.d/tuna-fallthrough <<'EOF'
+auth     [success=done authinfo_unavail=ignore default=die] /t/pam_tuna.so
+auth     required pam_deny.so
+EOF
+# The same, with pam_permit after it: shows that "broker down" really is
+# PAM_AUTHINFO_UNAVAIL (falls through) and "broker broken" is not.
+cat >/etc/pam.d/tuna-fallthrough-permit <<'EOF'
+auth     [success=done authinfo_unavail=ignore default=die] /t/pam_tuna.so
+auth     required pam_permit.so
+EOF
+cat >/etc/pam.d/tuna-badarg <<'EOF'
+auth     required /t/pam_tuna.so sokcet=/tmp/x
+EOF
+
+pass=0 fail=0
+check() { # NAME EXPECT(0|1) INPUT ARGS...
+  local name=$1 want=$2 input=$3; shift 3
+  local out rc
+  out=$(printf '%s\n' "$input" | pamtester "$@" 2>&1); rc=$?
+  [ "$rc" -ne 0 ] && rc=1
+  if [ "$rc" = "$want" ]; then
+    echo "ok   $name"; pass=$((pass+1))
+  else
+    echo "FAIL $name (exit $rc, want $want)"; echo "$out" | sed 's/^/     /'; fail=$((fail+1))
+  fi
+}
+
+/t/scripted_broker "$SOCK" 2>/tmp/broker.log &
+BROKER=$!
+for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+
+check "right password authenticates"        0 "correct horse" tuna-test alice authenticate
+check "wrong password fails"                1 "wrong"         tuna-test alice authenticate
+check "unknown user fails"                  1 "correct horse" tuna-test mallory authenticate
+check "account ok"                          0 ""              tuna-test alice acct_mgmt
+check "expired account fails"               1 ""              tuna-test locked acct_mgmt
+check "auth then account in one handle"     0 "correct horse" tuna-test alice authenticate acct_mgmt
+check "bad module argument fails closed"    1 "correct horse" tuna-badarg alice authenticate
+check "fallthrough: broker up, right pw"    0 "correct horse" tuna-fallthrough alice authenticate
+check "fallthrough: broker up, wrong pw"    1 "wrong"         tuna-fallthrough alice authenticate
+
+chmod 0666 "$SOCK"
+check "world-accessible socket refused"     1 "correct horse" tuna-test alice authenticate
+chmod 0600 "$SOCK"
+chmod 0777 /run/tuna-auth
+check "writable socket dir refused"         1 "correct horse" tuna-test alice authenticate
+chmod 0755 /run/tuna-auth
+chown 65534 "$SOCK"
+check "socket not owned by root refused"    1 "correct horse" tuna-test alice authenticate
+chown 0 "$SOCK"
+
+kill "$BROKER"; wait "$BROKER" 2>/dev/null
+rm -f "$SOCK"
+check "broker down fails"                   1 "correct horse" tuna-test alice authenticate
+check "broker down falls through to deny"   1 "correct horse" tuna-fallthrough alice authenticate
+check "broker down falls through to permit" 0 "correct horse" tuna-fallthrough-permit alice authenticate
+
+# A broker that accepts and then hangs up must not be a success, and must
+# not fall through either.
+/t/scripted_broker "$SOCK" --hangup 2>>/tmp/broker.log &
+BROKER=$!
+for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
+check "broker hangs up: fails closed"       1 "correct horse" tuna-test alice authenticate
+check "broker hangs up: no fallthrough"     1 "correct horse" tuna-fallthrough-permit alice authenticate
+kill "$BROKER"; wait "$BROKER" 2>/dev/null
+
+echo "--- broker log"; cat /tmp/broker.log
+echo "pamtester: $pass passed, $fail failed"
+[ "$fail" -eq 0 ]
