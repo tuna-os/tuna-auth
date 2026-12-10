@@ -1,0 +1,12 @@
+auth     [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so
+auth     [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_sss.so forward_pass
+auth     sufficient pam_unix.so try_first_pass nullok
+auth     required   pam_deny.so
+
+account  [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so
+account  [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_sss.so
+account  required   pam_unix.so
+
+session  [success=ok user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=bad] pam_tuna.so
+session  optional   pam_sss.so
+session  required   pam_unix.so
