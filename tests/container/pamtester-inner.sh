@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # Runs inside the container started by pamtester.sh, as root.
 set -uo pipefail
-dnf -q -y install pamtester >/dev/null 2>&1 || { echo "cannot install pamtester"; exit 2; }
+dnf -q -y install pamtester shadow-utils >/dev/null 2>&1 || { echo "cannot install pamtester"; exit 2; }
 
 SOCK=/run/tuna-auth/pam.sock
 mkdir -p -m 0755 /run/tuna-auth
@@ -24,6 +24,17 @@ EOF
 cat >/etc/pam.d/tuna-badarg <<'EOF'
 auth     required /t/pam_tuna.so sokcet=/tmp/x
 EOF
+
+# The real stack shape: broker first, then pam_unix when the broker is absent
+# or does not know the user. A broken broker is fatal (default=die).
+cat >/etc/pam.d/tuna-unix <<'EOF'
+auth     [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+auth     sufficient pam_unix.so nullok
+auth     required pam_deny.so
+account  [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+account  required pam_unix.so
+EOF
+useradd -m bob && echo 'bob:local pw' | chpasswd || { echo "cannot create bob"; exit 2; }
 
 pass=0 fail=0
 check() { # NAME EXPECT(0|1) INPUT ARGS...
@@ -52,6 +63,11 @@ check "bad module argument fails closed"    1 "correct horse" tuna-badarg alice 
 check "fallthrough: broker up, right pw"    0 "correct horse" tuna-fallthrough alice authenticate
 check "fallthrough: broker up, wrong pw"    1 "wrong"         tuna-fallthrough alice authenticate
 
+check "unix: alice via broker"              0 "correct horse" tuna-unix alice authenticate
+check "unix: local user via pam_unix"       0 "local pw"      tuna-unix bob authenticate
+check "unix: local user wrong password"     1 "wrong"         tuna-unix bob authenticate
+check "unix: broker user wrong pw, no fall" 1 "wrong"         tuna-unix alice authenticate
+
 chmod 0666 "$SOCK"
 check "world-accessible socket refused"     1 "correct horse" tuna-test alice authenticate
 chmod 0600 "$SOCK"
@@ -67,6 +83,8 @@ rm -f "$SOCK"
 check "broker down fails"                   1 "correct horse" tuna-test alice authenticate
 check "broker down falls through to deny"   1 "correct horse" tuna-fallthrough alice authenticate
 check "broker down falls through to permit" 0 "correct horse" tuna-fallthrough-permit alice authenticate
+check "unix, broker down: local user ok"    0 "local pw"      tuna-unix bob authenticate acct_mgmt
+check "unix, broker down: wrong password"   1 "wrong"         tuna-unix bob authenticate
 
 # A broker that accepts and then hangs up must not be a success, and must
 # not fall through either.
@@ -75,6 +93,7 @@ BROKER=$!
 for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
 check "broker hangs up: fails closed"       1 "correct horse" tuna-test alice authenticate
 check "broker hangs up: no fallthrough"     1 "correct horse" tuna-fallthrough-permit alice authenticate
+check "unix, broker hangs up: no fallthrough" 1 "local pw"   tuna-unix bob authenticate
 kill "$BROKER"; wait "$BROKER" 2>/dev/null
 
 echo "--- broker log"; cat /tmp/broker.log
