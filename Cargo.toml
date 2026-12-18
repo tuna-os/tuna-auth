@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tuna-auth-proto", "crates/pam_tuna"]
+members = ["crates/tuna-auth-proto", "crates/pam_tuna", "crates/tuna-idbroker"]
 
 [workspace.package]
 version = "0.1.0"
@@ -13,6 +13,11 @@ publish = false
 [workspace.dependencies]
 tuna-auth-proto = { path = "crates/tuna-auth-proto", version = "0.1.0" }
 zeroize = { version = "1.8", features = ["std"] }
+rustix = { version = "1.1", default-features = false, features = ["std", "net", "process"] }
+listenfd = "1.0"
+sd-notify = "0.5"
+serde = { version = "1", features = ["derive"] }
+toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 
 [workspace.lints.rust]
 unsafe_code = "forbid"

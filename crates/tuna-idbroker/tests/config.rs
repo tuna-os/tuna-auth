@@ -1,0 +1,129 @@
+#![allow(clippy::unwrap_used)]
+
+use tuna_idbroker::config::{Config, Kind, Rule};
+
+const GOOD: &str = r#"
+[[provider]]
+id = "home"
+kind = "oidc"
+issuer = "https://mail.example.org/"
+client_id = "tuna-login"
+domains = ["Example.org."]
+allow = ["domain:example.org", "group:family", "user:Bob@Example.org"]
+admin = ["group:admins"]
+
+[[provider]]
+id = "chat"
+kind = "matrix"
+issuer = "http://127.0.0.1:18108"
+client_id = "tuna-login"
+domains = ["chat.example.net"]
+allow = ["anyone"]
+offline_max_days = 7
+"#;
+
+fn one(s: &str) -> Result<Config, String> {
+    Config::from_sources([("test.toml", s)]).map_err(|e| e.0)
+}
+
+#[test]
+fn parses_and_normalizes() {
+    let c = one(GOOD).unwrap();
+    assert_eq!(c.providers.len(), 2);
+    let h = &c.providers[0];
+    assert_eq!(h.kind, Kind::Oidc);
+    assert_eq!(h.domains, ["example.org"]);
+    assert_eq!(h.offline_max_days, 30);
+    assert_eq!(h.allow[2], Rule::User("bob@example.org".into()));
+    assert_eq!(c.providers[1].kind, Kind::Matrix);
+    assert_eq!(c.providers[1].allow, [Rule::Anyone]);
+    assert_eq!(c.providers[1].offline_max_days, 7);
+}
+
+#[test]
+fn owner_of() {
+    let c = one(GOOD).unwrap();
+    assert_eq!(c.owner_of("alice@example.org").unwrap().id, "home");
+    assert_eq!(c.owner_of("alice@EXAMPLE.ORG").unwrap().id, "home");
+    assert_eq!(c.owner_of("alice@chat.example.net").unwrap().id, "chat");
+    assert!(c.owner_of("alice").is_none());
+    assert!(c.owner_of("@example.org").is_none());
+    assert!(c.owner_of("alice@corp.example").is_none());
+    assert!(c.owner_of("alice@sub.example.org").is_none());
+    assert!(Config::default().owner_of("alice@example.org").is_none());
+}
+
+fn with(field: &str, value: &str) -> String {
+    let base = [
+        ("id", "\"home\""),
+        ("kind", "\"oidc\""),
+        ("issuer", "\"https://mail.example.org/\""),
+        ("client_id", "\"c\""),
+        ("domains", "[\"example.org\"]"),
+        ("allow", "[\"anyone\"]"),
+    ];
+    let mut s = String::from("[[provider]]\n");
+    for (k, v) in base {
+        if k != field {
+            s += &format!("{k} = {v}\n");
+        }
+    }
+    if !value.is_empty() {
+        s += &format!("{field} = {value}\n");
+    }
+    s
+}
+
+#[test]
+fn rejects() {
+    for (field, value, why) in [
+        ("issuer", "\"http://mail.example.org/\"", "http"),
+        ("issuer", "\"https://u@mail.example.org/\"", "plain URL"),
+        ("issuer", "\"ftp://x/\"", "https"),
+        ("allow", "[]", "allow is empty"),
+        ("allow", "", "missing field `allow`"),
+        ("allow", "[\"everyone\"]", "rule"),
+        ("allow", "[\"domain:\"]", "empty value"),
+        ("admin", "[\"anyone\"]", "admin may not"),
+        ("domains", "[]", "domains is empty"),
+        ("domains", "[\"localhost\"]", "invalid domain"),
+        ("domains", "[\"-x.org\"]", "invalid domain"),
+        ("id", "\"Home\"", "id must be"),
+        ("kind", "\"saml\"", "unknown variant"),
+        ("offline_max_days", "1000", "offline_max_days"),
+        ("colour", "\"blue\"", "unknown field"),
+    ] {
+        let err = one(&with(field, value)).unwrap_err();
+        assert!(err.contains(why), "{field}={value}: {err}");
+    }
+}
+
+#[test]
+fn rejects_duplicates_across_files() {
+    let a = with("", "");
+    let err = Config::from_sources([("a.toml", a.as_str()), ("b.toml", a.as_str())]).unwrap_err();
+    assert!(err.0.contains("duplicate id"), "{err}");
+    let b = a.replace("\"home\"", "\"other\"");
+    let err = Config::from_sources([("a.toml", a.as_str()), ("b.toml", b.as_str())]).unwrap_err();
+    assert!(err.0.contains("belongs to another provider"), "{err}");
+}
+
+#[test]
+fn loopback_http_only() {
+    for ok in [
+        "http://127.0.0.1:5556/dex",
+        "http://localhost:8080",
+        "http://[::1]:1/",
+    ] {
+        one(&with("issuer", &format!("{ok:?}"))).unwrap();
+    }
+    for bad in ["http://127.0.0.1.evil.org/", "http://localhost.evil.org/"] {
+        assert!(one(&with("issuer", &format!("{bad:?}"))).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn missing_dir_is_empty() {
+    let c = Config::load_dir(std::path::Path::new("/nonexistent/tuna")).unwrap();
+    assert!(c.providers.is_empty());
+}

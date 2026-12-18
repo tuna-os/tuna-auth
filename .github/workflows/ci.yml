@@ -58,6 +58,19 @@ jobs:
       - run: sudo apt-get install -y --no-install-recommends libpam0g-dev
       - run: tests/container/pamtester.sh
 
+  systemd:
+    name: broker under systemd (units, sandbox, socket activation)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get install -y --no-install-recommends libpam0g-dev
+      - run: tests/container/systemd.sh
+
   supply-chain:
     name: cargo-deny, cargo-audit
     runs-on: ubuntu-24.04
@@ -97,7 +110,7 @@ jobs:
   # cancelled one fails the gate.
   gate:
     if: ${{ !cancelled() }}
-    needs: [rust, pamtester, supply-chain, fuzz-build]
+    needs: [rust, pamtester, systemd, supply-chain, fuzz-build]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:

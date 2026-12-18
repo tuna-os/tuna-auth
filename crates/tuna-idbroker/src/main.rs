@@ -1,0 +1,100 @@
+//! `tuna-idbroker [--config-dir DIR] [--pam-socket PATH] [--check-config]`
+//!
+//! Under systemd the PAM socket comes from socket activation
+//! (`tuna-idbroker-pam.socket`). `--pam-socket` binds one itself, for
+//! development; it is created with mode 0600.
+
+#![forbid(unsafe_code)]
+
+use std::os::unix::fs::PermissionsExt;
+use std::os::unix::net::UnixListener;
+use std::path::PathBuf;
+use std::process::ExitCode;
+use std::sync::Arc;
+
+use tuna_idbroker::config::Config;
+use tuna_idbroker::pam::Broker;
+use tuna_idbroker::{log, server};
+
+const DEFAULT_CONFIG_DIR: &str = "/etc/tuna/auth.d";
+
+struct Args {
+    config_dir: PathBuf,
+    pam_socket: Option<PathBuf>,
+    check_config: bool,
+}
+
+fn parse_args() -> Result<Args, String> {
+    let mut a = Args {
+        config_dir: PathBuf::from(DEFAULT_CONFIG_DIR),
+        pam_socket: None,
+        check_config: false,
+    };
+    let mut it = std::env::args().skip(1);
+    while let Some(arg) = it.next() {
+        match arg.as_str() {
+            "--config-dir" => a.config_dir = it.next().ok_or("--config-dir needs a value")?.into(),
+            "--pam-socket" => {
+                a.pam_socket = Some(it.next().ok_or("--pam-socket needs a value")?.into())
+            }
+            "--check-config" => a.check_config = true,
+            "--version" => {
+                println!("tuna-idbroker {}", env!("CARGO_PKG_VERSION"));
+                std::process::exit(0);
+            }
+            _ => return Err(format!("unknown argument {arg:?}")),
+        }
+    }
+    Ok(a)
+}
+
+fn pam_listener(args: &Args) -> Result<UnixListener, String> {
+    let mut fds = listenfd::ListenFd::from_env();
+    if let Some(l) = fds
+        .take_unix_listener(0)
+        .map_err(|e| format!("socket activation: {e}"))?
+    {
+        return Ok(l);
+    }
+    let path = args
+        .pam_socket
+        .as_ref()
+        .ok_or("no socket from systemd and no --pam-socket")?;
+    let _ = std::fs::remove_file(path);
+    let l = UnixListener::bind(path).map_err(|e| format!("{}: {e}", path.display()))?;
+    std::fs::set_permissions(path, std::fs::Permissions::from_mode(0o600))
+        .map_err(|e| format!("{}: {e}", path.display()))?;
+    Ok(l)
+}
+
+fn run() -> Result<(), String> {
+    let args = parse_args()?;
+    let config = Config::load_dir(&args.config_dir).map_err(|e| e.to_string())?;
+    if args.check_config {
+        println!(
+            "{}: {} provider(s) ok",
+            args.config_dir.display(),
+            config.providers.len()
+        );
+        return Ok(());
+    }
+    let listener = pam_listener(&args)?;
+    log::info(&format!(
+        "tuna-idbroker {} ready: {} provider(s)",
+        env!("CARGO_PKG_VERSION"),
+        config.providers.len()
+    ));
+    let broker = Arc::new(Broker::new(config));
+    let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
+    server::serve_pam(listener, broker).map_err(|e| e.to_string())
+}
+
+fn main() -> ExitCode {
+    match run() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(e) => {
+            log::error(&format!("tuna-idbroker: {e}"));
+            ExitCode::FAILURE
+        }
+    }
+}

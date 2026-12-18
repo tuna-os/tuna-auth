@@ -87,10 +87,19 @@ systemd themselves.
 8. **Minimal surface.** The `.so` exports only the six `pam_sm_*`
    functions and links only libc, libpam and libgcc_s (checked in CI by
    `scripts/check-shim-exports.sh`).
-9. **The broker is not root.** It runs as its own user with systemd
-   sandboxing (`ProtectSystem=strict`, `PrivateDevices`, a system-call
-   allowlist, `IPAddressDeny` except configured providers). The only root
-   helper, `tuna-idtasks`, creates home directories and nothing else.
+9. **The broker is not root.** It runs as the `tuna-idbroker` system user
+   ([dist/systemd/tuna-idbroker.service](dist/systemd/tuna-idbroker.service)):
+   no capabilities, `NoNewPrivileges`, `ProtectSystem=strict`,
+   `ProtectHome`, `PrivateDevices`, `MemoryDenyWriteExecute`, the
+   `@system-service` system-call allowlist minus `@privileged` and
+   `@resources`, `AF_UNIX`/`AF_INET`/`AF_INET6` only. `systemd-analyze
+   security` scores it 1.2 ("OK"); CI fails above 2.0. Provider addresses
+   are not known when the unit is written, so the unit denies only
+   link-local and multicast; an administrator can add a strict
+   `IPAddressDeny=any` + `IPAddressAllow=` drop-in (example in
+   `dist/`). The broker only contacts hosts named by configured issuers.
+   The only root helper, `tuna-idtasks`, creates home directories and
+   nothing else.
 10. **Identity is `(issuer, subject)`, never an email address.** UIDs are
     allocated once per `(issuer, sub)` and stored; an email can change
     owner.
@@ -146,7 +155,13 @@ For an outside reviewer. Each item names where to look.
       exists elsewhere (local, homed, SSSD).
 - [ ] Offline cache: Argon2id parameters; TPM sealing policy; rate limit
       and lockout; no PIN without a TPM.
-- [ ] The systemd unit's sandboxing (`systemd-analyze security`).
+- [ ] The systemd unit's sandboxing (`systemd-analyze security`), and
+      that the socket unit keeps the PAM socket root-only.
+- [ ] Configuration: strict parsing (unknown keys are errors), no
+      provider without an explicit allowlist, domains owned by exactly
+      one provider, HTTPS issuers (plain HTTP only on loopback).
+- [ ] A user the broker does not own gets `UserUnknown` without any
+      network traffic, for every PAM operation.
 
 ### Process
 

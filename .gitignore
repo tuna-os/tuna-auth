@@ -3,3 +3,5 @@
 /fuzz/corpus
 /fuzz/artifacts
 /fuzz/coverage
+# Re-include dist/ (units, PAM and tmpfiles snippets) over any global ignore.
+!/dist/

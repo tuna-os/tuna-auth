@@ -1,0 +1,18 @@
+[Unit]
+Description=TunaOS identity broker: PAM socket
+Documentation=https://github.com/tuna-os/tuna-auth
+
+[Socket]
+# Root-only: pam_tuna.so refuses the socket unless it is owned by root,
+# mode 0600, in a root-owned directory nobody else can write.
+ListenStream=/run/tuna-auth/pam.sock
+FileDescriptorName=pam
+SocketUser=root
+SocketGroup=root
+SocketMode=0600
+DirectoryMode=0755
+Accept=no
+Service=tuna-idbroker.service
+
+[Install]
+WantedBy=sockets.target

@@ -1,0 +1,10 @@
+# /etc/tuna/auth.d/home.toml: sign in with the household's Stalwart.
+[[provider]]
+id = "home"
+kind = "oidc"
+issuer = "https://mail.example.org/"
+client_id = "tuna-login"
+domains = ["example.org"]
+allow = ["domain:example.org"]
+admin = ["user:alice@example.org"]
+offline_max_days = 30

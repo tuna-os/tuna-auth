@@ -1,0 +1,7 @@
+# Copy to /etc/systemd/system/tuna-idbroker.service.d/ip-allowlist.conf
+# and list the addresses of your identity providers (and of DNS, if the
+# resolver is not on loopback).
+[Service]
+IPAddressDeny=any
+IPAddressAllow=localhost
+IPAddressAllow=192.0.2.10
