@@ -8,10 +8,14 @@ dependencies. The caller injects time (`SystemTime`).
 - `decide`: per-user decision (`Allow`, `AllowOffline`, `Deny(reason)`,
   `LockSession`, `RevokeAndForget`) for `Login`, `Unlock` and `Refresh` events.
 - `token_schedule`: when to refresh a token, with a skew margin.
+- `refresh`: RFC 6749 §6 (and OIDC Core §12.2) token refresh request (form body,
+  Basic header) and response/error parsing (`TokenResponse`, `InvalidGrant`,
+  `InvalidClient`, `RetryLater`). Tokens and secrets are redacted in `Debug`.
 - `revoke`: RFC 7009 revocation request (form body, Basic header) and
   response classification. Tokens and secrets are redacted in `Debug`.
 - `register`: RFC 7591 per-machine registration ("Tuna login on <hostname>")
-  request body and response parsing, with a small private JSON parser.
+  request body, response parsing, and `ClientRegistration::client_auth()`,
+  sharing a small private JSON parser.
 
 ## Policy rulings (maintainer)
 

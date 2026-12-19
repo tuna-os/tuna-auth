@@ -2,6 +2,8 @@
 //! refresh scheduling. No I/O; the caller injects the current time.
 
 mod json;
+mod oauth;
+pub mod refresh;
 pub mod register;
 pub mod revoke;
 
