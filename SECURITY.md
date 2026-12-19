@@ -30,6 +30,7 @@ reviewer.
    in at all.
    The only path for editing it is the polkit action
    `org.tunaos.auth.manage-config` (`data/polkit-1/`).
+   The rules are evaluated by `crates/tuna-auth-policy`.
 
 ### Trust boundaries
 
