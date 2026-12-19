@@ -109,6 +109,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuna-auth-lockout"
+version = "0.1.0"
+
+[[package]]
 name = "tuna-auth-policy"
 version = "0.1.0"
 
