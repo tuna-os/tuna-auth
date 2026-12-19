@@ -24,6 +24,9 @@ dependencies = [
 [[package]]
 name = "tuna-userdb"
 version = "0.1.0"
+dependencies = [
+ "tuna-auth-policy",
+]
 
 [[package]]
 name = "zeroize"
