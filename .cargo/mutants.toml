@@ -1,0 +1,19 @@
+# cargo-mutants configuration.
+#   cargo mutants -p tuna-auth-proto
+#   cargo mutants -p pam_tuna --file crates/pam_tuna/src/relay.rs
+# The codec and the relay run as root in the PAM stack and must fail closed,
+# so every surviving mutant is a test gap unless listed below with a reason.
+
+# ffi.rs needs a real libpam; the examples are not shipped code.
+exclude_globs = ["crates/pam_tuna/src/ffi.rs", "**/examples/**"]
+
+# Mutants deliberately left alive (equivalent or untestable without root):
+exclude_re = [
+    # `1 << 0` and `1 >> 0` are both 1: an equivalent mutant.
+    "replace << with >>",
+    # `!is_dir() || uid != owner` -> `&&`. Killing it needs a directory owned
+    # by a different uid than the socket while the mode bits are fine, which
+    # an unprivileged test cannot create. A non-directory (symlink, mode 0777)
+    # is still refused by the `mode & 0o022` clause.
+    "replace \\|\\| with && in check_socket",
+]
