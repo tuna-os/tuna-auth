@@ -3,7 +3,7 @@
 
 use crate::json::{self, Value};
 use std::fmt;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 /// JSON body registering this machine as its own OAuth client.
 pub fn registration_request(hostname: &str) -> String {
@@ -49,7 +49,9 @@ impl ClientRegistration {
     /// True once the client secret has expired (at the expiry instant or later).
     pub fn secret_expired(&self, now: SystemTime) -> bool {
         self.client_secret_expires_at != 0
-            && now >= UNIX_EPOCH + Duration::from_secs(self.client_secret_expires_at)
+            && now
+                .duration_since(UNIX_EPOCH)
+                .is_ok_and(|d| d.as_secs() >= self.client_secret_expires_at)
     }
 }
 
@@ -125,6 +127,7 @@ pub fn parse_registration_response(
 mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
+    use std::time::Duration;
 
     fn at(secs: u64) -> SystemTime {
         UNIX_EPOCH + Duration::from_secs(secs)
@@ -264,6 +267,15 @@ mod tests {
         assert!(!r.secret_expired(at(999)));
         assert!(r.secret_expired(at(1000)));
         assert!(r.secret_expired(at(1001)));
+    }
+
+    #[test]
+    fn secret_expired_huge_timestamp_does_not_panic() {
+        let mut r = parse_registration_response(201, r#"{"client_id":"a"}"#).unwrap();
+        for v in [u64::MAX, 10_000_000_000_000_000_000, i64::MAX as u64 + 1] {
+            r.client_secret_expires_at = v;
+            assert!(!r.secret_expired(at(1_000_000)));
+        }
     }
 
     #[test]
