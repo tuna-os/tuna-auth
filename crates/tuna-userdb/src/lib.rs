@@ -10,6 +10,7 @@ pub mod memberships;
 pub mod query;
 pub mod record;
 pub mod store;
+pub mod varlink;
 
 pub use record::{UserRecord, json_string};
 pub use store::{AllocError, UidStore};
