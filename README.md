@@ -19,7 +19,7 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 |---|---|---|
 | `pam_tuna.so` ([crates/pam_tuna](crates/pam_tuna)) | root, inside GDM's worker, `sudo`, `login` | Relays the PAM conversation to the broker over a root-only Unix socket. No network, no parsing beyond fixed framing. Fails closed. |
 | `tuna-auth-proto` ([crates/tuna-auth-proto](crates/tuna-auth-proto)) | — | The versioned, length-prefixed wire protocol both sides speak. Fuzzed. |
-| `tuna-auth-policy` ([crates/tuna-auth-policy](crates/tuna-auth-policy)) | — | Pure allowlist and admin (`wheel`) rule evaluation: owner, user, domain, `hd`, group. No I/O. |
+| `tuna-auth-policy` ([crates/tuna-auth-policy](crates/tuna-auth-policy)) | — | Pure allowlist and admin (`wheel`) rule evaluation: owner, user, domain, `hd`, group, plus `wheel` membership records for userdb `GetMemberships`. No I/O. |
 | `tuna-idbroker` (planned) | its own user, sandboxed | OIDC device and browser flows, the Matrix device grant plus `whoami`, ID-token checks, the allowlist, the offline cache, and users through the systemd userdb varlink API (no NSS module). |
 | `tuna-idtasks` (planned) | root, tiny | Creates home directories. Nothing else. |
 

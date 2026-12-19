@@ -4,6 +4,11 @@
 //! verified ID token, and asks this crate. An admin result maps to `wheel`
 //! membership, which the broker serves later through userdb `GetMemberships`.
 
+pub mod membership;
+pub use membership::{
+    ADMIN_GROUP, Membership, admin_memberships, filter_memberships, memberships_for,
+};
+
 use std::fmt;
 
 /// One allowlist or admin rule.
