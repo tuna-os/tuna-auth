@@ -94,6 +94,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuna-auth-deviceflow"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tuna-auth-selection",
+]
+
+[[package]]
 name = "tuna-auth-policy"
 version = "0.1.0"
 
