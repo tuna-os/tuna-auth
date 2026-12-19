@@ -9,8 +9,9 @@
 //! Argon2id v19 with parameters at or above the [`Floor`] is accepted.
 //!
 //! Secrets are only ever borrowed; this crate makes no copy of them that
-//! would need wiping (the Argon2 working memory is wiped by the `argon2`
-//! crate).
+//! would need wiping. The Argon2 working memory is NOT guaranteed to be
+//! wiped: `argon2`'s one-shot hashing API frees its block buffer without
+//! zeroizing it. Wiping it is left to a later slice.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
@@ -23,6 +24,8 @@ use tuna_auth_lockout::{Gate, Limiter, Policy};
 pub const MAX_BLOB: usize = 4096;
 /// Blob format version.
 pub const VERSION: u8 = 1;
+/// Largest lane count Argon2 accepts (2^24 - 1).
+const MAX_LANES: u32 = 0xFF_FFFF;
 /// Salt length in bytes.
 pub const SALT_LEN: usize = 16;
 
@@ -152,6 +155,11 @@ impl Params {
         if self.m_kib < floor.m_kib || self.t < floor.t || self.p < floor.p {
             return Err(Error::WeakParams);
         }
+        // argon2 computes `p * 8` before range-checking `p`, which overflows
+        // in debug builds; reject out-of-range lane counts first.
+        if self.p > MAX_LANES {
+            return Err(Error::WeakParams);
+        }
         argon2::Params::new(self.m_kib, self.t, self.p, None).map_err(|_| Error::WeakParams)?;
         Ok(())
     }
@@ -255,6 +263,11 @@ impl Verifier {
         {
             return Err(Error::WrongAlgorithm);
         }
+        // Pre-check `p`: argon2's parameter conversion overflows on huge values.
+        match parsed.params.get_decimal("p") {
+            Some(p) if p <= MAX_LANES => {}
+            _ => return Err(Error::WeakParams),
+        }
         let ap = argon2::Params::try_from(&parsed).map_err(|_| Error::WeakParams)?;
         Params {
             m_kib: ap.m_cost(),
@@ -356,6 +369,25 @@ mod tests {
 
     fn enrolled(kind: Factor) -> Verifier {
         Verifier::enroll(b"local pw", kind, tiny(), fixed).unwrap()
+    }
+
+    #[test]
+    fn huge_lane_count_is_rejected_without_panic() {
+        for p in [0x100_0000u32, 536_870_912, u32::MAX] {
+            assert_eq!(
+                Params::new_with_floor(8, 1, p, &TINY),
+                Err(Error::WeakParams)
+            );
+            let blob = [
+                &[VERSION, 1][..],
+                format!(
+                    "$argon2id$v=19$m=8,t=1,p={p}$AAECAwQFBgcICQoLDA0ODw$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+                )
+                .as_bytes(),
+            ]
+            .concat();
+            assert!(Verifier::from_bytes_with_floor(&blob, &TINY).is_err());
+        }
     }
 
     #[test]
