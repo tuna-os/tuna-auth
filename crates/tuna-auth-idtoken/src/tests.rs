@@ -212,3 +212,27 @@ fn nonce() {
     );
     assert!(validate_claims(p.as_bytes(), &val(None)).is_ok());
 }
+
+#[test]
+fn null_optional_claims_are_absent() {
+    let c = check(r#","email":null,"preferred_username":"","azp":null,"nbf":null"#).unwrap();
+    assert_eq!((c.email, c.preferred_username), (None, None));
+    let c = check(r#","email":"","preferred_username":null"#).unwrap();
+    assert_eq!((c.email, c.preferred_username), (None, None));
+}
+
+#[test]
+fn null_required_claims_still_rejected() {
+    assert_eq!(check(r#","sub":null"#), Err(Error::BadClaim("sub")));
+    assert_eq!(check(r#","azp":"""#), Err(Error::BadClaim("azp")));
+}
+
+#[test]
+fn header_null_kid_ok_and_crit_rejected() {
+    let h = validate_header(br#"{"alg":"RS256","kid":null}"#, &[Alg::Rs256]).unwrap();
+    assert_eq!(h.kid, None);
+    assert_eq!(
+        validate_header(br#"{"alg":"RS256","crit":["exp"],"exp":1}"#, &[Alg::Rs256]),
+        Err(Error::BadClaim("crit"))
+    );
+}

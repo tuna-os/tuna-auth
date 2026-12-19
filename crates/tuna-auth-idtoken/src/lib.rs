@@ -211,8 +211,12 @@ pub fn validate_header(header: &[u8], allowed: &[Alg]) -> Result<Header, Error> 
         .and_then(Alg::from_name)
         .filter(|a| allowed.contains(a))
         .ok_or(Error::Algorithm)?;
+    // RFC 7515 §4.1.11: we understand no `crit` extensions, so any is fatal.
+    if m.get("crit").is_some_and(|v| !v.is_null()) {
+        return Err(Error::BadClaim("crit"));
+    }
     let kid = match m.get("kid") {
-        None => None,
+        None | Some(Value::Null) => None,
         Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
         Some(_) => return Err(Error::BadClaim("kid")),
     };
@@ -221,7 +225,7 @@ pub fn validate_header(header: &[u8], allowed: &[Alg]) -> Result<Header, Error> 
 
 fn num(m: &serde_json::Map<String, Value>, name: &'static str) -> Result<Option<u64>, Error> {
     match m.get(name) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(v) => v
             .as_u64()
             .or_else(|| {
@@ -235,9 +239,21 @@ fn num(m: &serde_json::Map<String, Value>, name: &'static str) -> Result<Option<
     }
 }
 
+/// Optional string claim: absent, `null` and `""` all mean "not provided".
+fn lenient(
+    m: &serde_json::Map<String, Value>,
+    name: &'static str,
+) -> Result<Option<String>, Error> {
+    match m.get(name) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(s)) if s.is_empty() => Ok(None),
+        _ => string(m, name),
+    }
+}
+
 fn string(m: &serde_json::Map<String, Value>, name: &'static str) -> Result<Option<String>, Error> {
     match m.get(name) {
-        None => Ok(None),
+        None | Some(Value::Null) => Ok(None),
         Some(Value::String(s)) if !s.is_empty() => Ok(Some(s.clone())),
         Some(_) => Err(Error::BadClaim(name)),
     }
@@ -300,8 +316,8 @@ pub fn validate_claims(payload: &[u8], v: &Validation<'_>) -> Result<Claims, Err
         sub: string(&m, "sub")?.ok_or(Error::BadClaim("sub"))?,
         exp,
         iat,
-        preferred_username: string(&m, "preferred_username")?,
-        email: string(&m, "email")?,
+        preferred_username: lenient(&m, "preferred_username")?,
+        email: lenient(&m, "email")?,
     })
 }
 
