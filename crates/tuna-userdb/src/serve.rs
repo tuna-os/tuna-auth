@@ -8,7 +8,8 @@ use crate::varlink::Directory;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::os::unix::net::UnixListener;
 use std::sync::Arc;
-use std::time::Duration;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::time::{Duration, Instant};
 
 /// Largest request accepted, terminator excluded.
 pub const MAX_REQUEST: usize = 64 * 1024;
@@ -51,14 +52,79 @@ pub fn serve_connection<S: Read + Write>(dir: &Directory, mut stream: S) -> io::
     }
 }
 
-/// Accept clients on `listener` forever, one thread each. Returns only on an
-/// accept error.
+/// Most clients served at once; further connections are closed at once.
+pub const MAX_CONNECTIONS: usize = 64;
+/// Longest a single connection may live, however it trickles bytes.
+pub const MAX_LIFETIME: Duration = Duration::from_secs(120);
+
+/// A stream that fails with `TimedOut` once its deadline has passed.
+struct Deadline<S> {
+    inner: S,
+    end: Instant,
+}
+
+impl<S> Deadline<S> {
+    fn check(&self) -> io::Result<()> {
+        if Instant::now() >= self.end {
+            Err(io::ErrorKind::TimedOut.into())
+        } else {
+            Ok(())
+        }
+    }
+}
+
+impl<S: Read> Read for Deadline<S> {
+    fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+        self.check()?;
+        self.inner.read(buf)
+    }
+}
+
+impl<S: Write> Write for Deadline<S> {
+    fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+        self.check()?;
+        self.inner.write(buf)
+    }
+    fn flush(&mut self) -> io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+/// Frees a connection slot when dropped.
+struct Slot(Arc<AtomicUsize>);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        self.0.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+/// Accept clients on `listener` forever, one thread each, at most
+/// [`MAX_CONNECTIONS`] at a time. Returns only on an accept error.
 pub fn serve(listener: &UnixListener, dir: Arc<Directory>) -> io::Result<()> {
+    serve_limited(listener, dir, MAX_CONNECTIONS)
+}
+
+fn serve_limited(listener: &UnixListener, dir: Arc<Directory>, max: usize) -> io::Result<()> {
+    let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, _) = listener.accept()?;
+        if active.fetch_add(1, Ordering::SeqCst) >= max {
+            active.fetch_sub(1, Ordering::SeqCst);
+            continue; // over the cap: drop (close) the connection
+        }
+        let slot = Slot(Arc::clone(&active));
         let dir = Arc::clone(&dir);
-        std::thread::spawn(move || {
-            if stream.set_read_timeout(Some(IDLE_TIMEOUT)).is_ok() {
+        // A failed spawn drops the closure, the stream and the slot.
+        let _ = std::thread::Builder::new().spawn(move || {
+            let _slot = slot;
+            if stream.set_read_timeout(Some(IDLE_TIMEOUT)).is_ok()
+                && stream.set_write_timeout(Some(IDLE_TIMEOUT)).is_ok()
+            {
+                let stream = Deadline {
+                    inner: stream,
+                    end: Instant::now() + MAX_LIFETIME,
+                };
                 // A broken client only ends its own connection.
                 let _ = serve_connection(&dir, stream);
             }
@@ -138,5 +204,39 @@ mod tests {
         BufReader::new(&c).read_until(0, &mut msg).unwrap();
         let _ = std::fs::remove_file(&path);
         assert!(String::from_utf8(msg).unwrap().contains("alice"));
+    }
+
+    #[test]
+    fn connections_over_the_cap_are_closed() {
+        let path =
+            std::env::temp_dir().join(format!("tuna-userdb-cap-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let d = Arc::new(dir());
+        std::thread::spawn(move || serve_limited(&listener, d, 1));
+        // First client takes the only slot; prove it is being served.
+        let mut a = UnixStream::connect(&path).unwrap();
+        a.write_all(REQ).unwrap();
+        let mut msg = Vec::new();
+        BufReader::new(&a).read_until(0, &mut msg).unwrap();
+        // Second client is closed without a reply.
+        let mut b = UnixStream::connect(&path).unwrap();
+        let mut rest = Vec::new();
+        assert_eq!(b.read_to_end(&mut rest).unwrap(), 0);
+        // Freeing the slot lets a new client in.
+        drop(a);
+        let mut ok = false;
+        for _ in 0..50 {
+            let mut c = UnixStream::connect(&path).unwrap();
+            c.write_all(REQ).unwrap();
+            let mut m = Vec::new();
+            if BufReader::new(&c).read_until(0, &mut m).unwrap() > 0 {
+                ok = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        let _ = std::fs::remove_file(&path);
+        assert!(ok);
     }
 }
