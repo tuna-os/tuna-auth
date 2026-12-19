@@ -1,14 +1,16 @@
-//! Pure logic for serving IdP users through `io.systemd.UserDatabase`.
+//! Logic for serving IdP users through `io.systemd.UserDatabase`.
 //!
-//! Two parts, no sockets: a persistent UID allocator for the fixed range
+//! Three parts: a persistent UID allocator for the fixed range
 //! [`UID_MIN`]..=[`UID_MAX`] (once per issuer and subject), and builders for
-//! the JSON user records the broker will serve. Homes are plain directories
+//! the JSON user records the broker will serve, plus the Varlink socket
+//! framing ([`serve`]). Homes are plain directories
 //! (made by tuna-idtasks); no systemd-homed records are produced.
 
 pub mod group;
 pub mod memberships;
 pub mod query;
 pub mod record;
+pub mod serve;
 pub mod store;
 pub mod varlink;
 
