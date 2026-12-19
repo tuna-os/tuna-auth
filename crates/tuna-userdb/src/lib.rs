@@ -5,6 +5,7 @@
 //! the JSON user records the broker will serve. Homes are plain directories
 //! (made by tuna-idtasks); no systemd-homed records are produced.
 
+pub mod query;
 pub mod record;
 pub mod store;
 
