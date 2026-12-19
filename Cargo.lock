@@ -124,6 +124,13 @@ name = "tuna-auth-session"
 version = "0.1.0"
 
 [[package]]
+name = "tuna-idtasks"
+version = "0.1.0"
+dependencies = [
+ "tuna-userdb",
+]
+
+[[package]]
 name = "tuna-userdb"
 version = "0.1.0"
 dependencies = [

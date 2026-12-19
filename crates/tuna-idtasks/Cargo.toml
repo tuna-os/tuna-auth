@@ -1,0 +1,15 @@
+[package]
+name = "tuna-idtasks"
+description = "Root helper that creates plain user home directories for tuna-idbroker"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tuna-userdb = { path = "../tuna-userdb", version = "0.1.0" }

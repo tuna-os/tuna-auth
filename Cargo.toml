@@ -1,6 +1,6 @@
 [workspace]
 resolver = "3"
-members = ["crates/tuna-auth-proto", "crates/pam_tuna", "crates/tuna-auth-policy", "crates/tuna-auth-selection", "crates/tuna-auth-session", "crates/tuna-auth-deviceflow", "crates/tuna-userdb"]
+members = ["crates/tuna-auth-proto", "crates/pam_tuna", "crates/tuna-auth-policy", "crates/tuna-auth-selection", "crates/tuna-auth-session", "crates/tuna-auth-deviceflow", "crates/tuna-userdb", "crates/tuna-idtasks"]
 
 [workspace.package]
 version = "0.1.0"
