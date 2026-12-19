@@ -21,7 +21,7 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 | `tuna-auth-proto` ([crates/tuna-auth-proto](crates/tuna-auth-proto)) | — | The versioned, length-prefixed wire protocol both sides speak. Fuzzed. |
 | `tuna-auth-policy` ([crates/tuna-auth-policy](crates/tuna-auth-policy)) | — | Pure allowlist and admin (`wheel`) rule evaluation: owner, user, domain, `hd`, group, plus `wheel` membership records for userdb `GetMemberships`. No I/O. |
 | `tuna-idbroker` (planned) | its own user, sandboxed | OIDC device and browser flows, the Matrix device grant plus `whoami`, ID-token checks, the allowlist, the offline cache, and users through the systemd userdb varlink API (no NSS module). Takes allowlist, admin and `GetMemberships` decisions from [`tuna-auth-policy`](crates/tuna-auth-policy/README.md). |
-| `tuna-idtasks` (planned) | root, tiny | Creates home directories. Nothing else. |
+| `tuna-idtasks` ([crates/tuna-idtasks](crates/tuna-idtasks)) | root, tiny | Creates plain user home directories from `/etc/skel` (`0700`, `(uid, uid)`, SELinux `restorecon`). Nothing else. |
 
 Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered by `credentialsd` plus the Credential portal, not by this repo (status: decided, not shipped).
 
