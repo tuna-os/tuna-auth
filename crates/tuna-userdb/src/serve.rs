@@ -228,9 +228,12 @@ mod tests {
         let mut ok = false;
         for _ in 0..50 {
             let mut c = UnixStream::connect(&path).unwrap();
-            c.write_all(REQ).unwrap();
-            let mut m = Vec::new();
-            if BufReader::new(&c).read_until(0, &mut m).unwrap() > 0 {
+            // A connection refused over the cap may reset or break the pipe.
+            let served = c.write_all(REQ).is_ok()
+                && BufReader::new(&c)
+                    .read_until(0, &mut Vec::new())
+                    .is_ok_and(|n| n > 0);
+            if served {
                 ok = true;
                 break;
             }
