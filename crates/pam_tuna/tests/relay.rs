@@ -383,3 +383,127 @@ fn rand_suffix() -> u64 {
     static N: AtomicU64 = AtomicU64::new(0);
     N.fetch_add(1, Ordering::Relaxed)
 }
+
+// ------------------------------------------------ mutation-testing coverage
+
+#[test]
+fn error_messages_name_the_problem() {
+    let e = Options::parse(["bogus"]).unwrap_err();
+    assert!(e.to_string().contains("bogus"));
+    let u = RelayError::Untrusted("why-not".into());
+    assert!(u.to_string().contains("why-not"));
+    let v = RelayError::Violation("out-of-order");
+    assert!(v.to_string().contains("out-of-order"));
+    let io = RelayError::Io(std::io::Error::other("disk-gone"));
+    assert!(io.to_string().contains("disk-gone"));
+    let p = RelayError::Protocol(proto::Error::Truncated);
+    assert!(!p.to_string().is_empty());
+}
+
+#[test]
+fn timeout_range_is_one_to_3600() {
+    assert_eq!(Options::parse(["timeout=1"]).unwrap().timeout.as_secs(), 1);
+    assert_eq!(
+        Options::parse(["timeout=3600"]).unwrap().timeout.as_secs(),
+        3600
+    );
+    for bad in ["timeout=0", "timeout=3601", "timeout=-1", "timeout="] {
+        assert!(Options::parse([bad]).is_err(), "{bad}");
+    }
+}
+
+#[test]
+fn custom_json_index_is_capped_at_u8() {
+    let names = |at: usize| {
+        let mut v: Vec<String> = (0..300).map(|i| format!("ext{i}")).collect();
+        v[at] = relay::GDM_CUSTOM_JSON.into();
+        v.join(" ")
+    };
+    assert_eq!(custom_json_type(Some(&names(255))), Some(255));
+    assert_eq!(custom_json_type(Some(&names(256))), None);
+    assert_eq!(custom_json_type(Some(&names(0))), Some(0));
+}
+
+#[test]
+fn user_name_length_bounds() {
+    let contacts = |user: &str| {
+        let mut pam = FakePam {
+            user: Some(user.into()),
+            ..Default::default()
+        };
+        let mut connected = false;
+        let (code, _) = relay::run::<UnixStream>(PamOp::Authenticate, 0, &mut pam, || {
+            connected = true;
+            Err(RelayError::Unavailable(std::io::Error::other("stop")))
+        });
+        (connected, code)
+    };
+    assert_eq!(contacts(""), (false, PamCode::UserUnknown));
+    assert_eq!(contacts("u"), (true, PamCode::AuthInfoUnavail));
+    assert_eq!(contacts(&"u".repeat(256)), (true, PamCode::AuthInfoUnavail));
+    assert_eq!(contacts(&"u".repeat(257)), (false, PamCode::UserUnknown));
+}
+
+#[test]
+fn answer_to_an_informational_prompt_is_dropped() {
+    for p in [Prompt::Info("hi".into()), Prompt::Error("no".into())] {
+        let p2 = p.clone();
+        let (s, h) = broker(move |b| {
+            recv(b);
+            send(b, BrokerMsg::Prompt(p2));
+            assert_eq!(recv(b), ClientMsg::Reply(Reply::None));
+            send(b, BrokerMsg::Verdict(Verdict::Success));
+        });
+        let mut pam = alice();
+        pam.answers = vec![Ok(Some(Secret::from("leak")))];
+        let (code, _) = run(&mut pam, s);
+        h.join().unwrap();
+        assert_eq!(code, PamCode::Success, "{p:?}");
+    }
+}
+
+#[test]
+fn last_allowed_prompt_round_still_gets_a_verdict() {
+    let rounds = relay::MAX_ROUNDS - 1;
+    let (s, h) = broker(move |b| {
+        recv(b);
+        for _ in 0..rounds {
+            send(b, BrokerMsg::Prompt(Prompt::Info("x".into())));
+            recv(b);
+        }
+        send(b, BrokerMsg::Verdict(Verdict::Success));
+    });
+    let mut pam = alice();
+    pam.answers = (0..rounds).map(|_| Ok(None)).collect();
+    let (code, err) = run(&mut pam, s);
+    h.join().unwrap();
+    assert_eq!(code, PamCode::Success, "{err:?}");
+}
+
+#[test]
+fn socket_mode_and_directory_bits_each_matter() {
+    let dir = tempdir();
+    let path = dir.join("pam.sock");
+    let _l = UnixListener::bind(&path).unwrap();
+    let mode = |p: &std::path::Path, m| {
+        std::fs::set_permissions(p, std::fs::Permissions::from_mode(m)).unwrap()
+    };
+    mode(&dir, 0o755);
+    mode(&path, 0o700);
+    check_socket(&path, uid()).unwrap();
+    for m in [0o070, 0o007, 0o040, 0o004, 0o020, 0o002] {
+        mode(&path, 0o600 | m);
+        assert!(check_socket(&path, uid()).is_err(), "socket {m:o}");
+    }
+    mode(&path, 0o600);
+    mode(&dir, 0o750);
+    check_socket(&path, uid()).unwrap();
+    mode(&dir, 0o705);
+    check_socket(&path, uid()).unwrap();
+    for m in [0o775, 0o757, 0o720, 0o702] {
+        mode(&dir, m);
+        assert!(check_socket(&path, uid()).is_err(), "dir {m:o}");
+    }
+    mode(&dir, 0o755);
+    std::fs::remove_dir_all(&dir).unwrap();
+}
