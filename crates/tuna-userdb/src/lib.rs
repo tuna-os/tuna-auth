@@ -6,6 +6,7 @@
 //! (made by tuna-idtasks); no systemd-homed records are produced.
 
 pub mod group;
+pub mod memberships;
 pub mod query;
 pub mod record;
 pub mod store;
