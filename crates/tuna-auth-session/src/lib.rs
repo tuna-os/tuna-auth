@@ -1,6 +1,10 @@
 //! Pure session lifecycle: broker connectivity, per-user decisions and token
 //! refresh scheduling. No I/O; the caller injects the current time.
 
+mod json;
+pub mod register;
+pub mod revoke;
+
 use std::time::{Duration, SystemTime};
 
 const DAY: Duration = Duration::from_secs(24 * 60 * 60);
