@@ -12,7 +12,7 @@ fn read(rel: &str) -> String {
 
 #[test]
 fn policy_defaults_are_locked_down() {
-    let p = read("dist/polkit-1/actions/org.tunaos.auth.policy");
+    let p = read("data/polkit-1/actions/org.tunaos.auth.policy");
     assert!(p.contains(&format!("<action id=\"{ACTION}\">")));
     assert!(p.contains("<allow_any>no</allow_any>"));
     assert!(p.contains("<allow_inactive>no</allow_inactive>"));
@@ -21,7 +21,7 @@ fn policy_defaults_are_locked_down() {
 
 #[test]
 fn rules_name_action_and_never_grant() {
-    let r = read("dist/polkit-1/rules.d/50-tuna-auth.rules");
+    let r = read("data/polkit-1/rules.d/50-tuna-auth.rules");
     assert!(r.contains(ACTION));
     assert!(r.contains("polkit.Result.NO"));
     assert!(!r.contains("polkit.Result.YES"));
