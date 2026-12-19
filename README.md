@@ -23,6 +23,8 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 | `tuna-idbroker` (planned) | its own user, sandboxed | OIDC device and browser flows, the Matrix device grant plus `whoami`, ID-token checks, the allowlist, the offline cache, and users through the systemd userdb varlink API (no NSS module). Takes allowlist, admin and `GetMemberships` decisions from [`tuna-auth-policy`](crates/tuna-auth-policy/README.md). |
 | `tuna-idtasks` (planned) | root, tiny | Creates home directories. Nothing else. |
 
+Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered by `credentialsd` plus the Credential portal, not by this repo (status: decided, not shipped).
+
 The login prompt uses the `authSelection` JSON on GDM's
 `gdm-switchable-auth` service, the format SSSD defined and gnome-shell 51
 draws. The broker builds it; the shim passes it through as opaque bytes.
