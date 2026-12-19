@@ -263,10 +263,21 @@ impl Verifier {
         {
             return Err(Error::WrongAlgorithm);
         }
-        // Pre-check `p`: argon2's parameter conversion overflows on huge values.
-        match parsed.params.get_decimal("p") {
-            Some(p) if p <= MAX_LANES => {}
-            _ => return Err(Error::WeakParams),
+        // argon2's parameter conversion overflows on huge `p`, and PHC strings
+        // may repeat a name (the last one wins there). Reject duplicates and
+        // pre-check every `p` before converting.
+        let mut seen: Vec<&str> = Vec::new();
+        for (name, value) in parsed.params.iter() {
+            if seen.contains(&name.as_str()) {
+                return Err(Error::Malformed);
+            }
+            seen.push(name.as_str());
+            if name.as_str() == "p" {
+                match value.decimal() {
+                    Ok(p) if p <= MAX_LANES => {}
+                    _ => return Err(Error::WeakParams),
+                }
+            }
         }
         let ap = argon2::Params::try_from(&parsed).map_err(|_| Error::WeakParams)?;
         Params {
@@ -369,6 +380,25 @@ mod tests {
 
     fn enrolled(kind: Factor) -> Verifier {
         Verifier::enroll(b"local pw", kind, tiny(), fixed).unwrap()
+    }
+
+    #[test]
+    fn duplicate_params_are_rejected_without_panic() {
+        for params in [
+            "m=8,t=1,p=1,p=536870912",
+            "m=8,t=1,p=536870912,p=1",
+            "m=8,m=8,t=1,p=1",
+        ] {
+            let blob = [
+                &[VERSION, 1][..],
+                format!(
+                    "$argon2id$v=19${params}$AAECAwQFBgcICQoLDA0ODw$AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8"
+                )
+                .as_bytes(),
+            ]
+            .concat();
+            assert!(Verifier::from_bytes_with_floor(&blob, &TINY).is_err());
+        }
     }
 
     #[test]
