@@ -28,6 +28,8 @@ reviewer.
    record could grant `wheel` (admin) membership.
 5. **The provider and allowlist configuration**, which decides who may log
    in at all.
+   The only path for editing it is the polkit action
+   `org.tunaos.auth.manage-config` (`data/polkit-1/`).
 
 ### Trust boundaries
 
