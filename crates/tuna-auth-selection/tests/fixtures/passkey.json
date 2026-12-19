@@ -1,0 +1,1 @@
+{"authSelection":{"mechanisms":{"passkey":{"name":"Passkey","role":"passkey","selectable":true,"initPrompt":"Insert your passkey device, then press ENTER.","pinRequest":true,"pinAttempts":8,"pinPrompt":"Passkey PIN","touchPrompt":"Touch your passkey device now."}},"priority":["passkey"]}}

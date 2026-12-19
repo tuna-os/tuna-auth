@@ -1,0 +1,1 @@
+{"authSelection":{"mechanisms":{"eidp":{"name":"Web Login","role":"eidp","selectable":true,"initPrompt":"Log in online with another device","linkPrompt":"Log In","uri":"https://idp.example.com/device","code":"1234-5678","timeout":300},"password":{"name":"Password","role":"password","selectable":true,"initPrompt":"Password"}},"priority":["eidp","password"]}}
