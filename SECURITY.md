@@ -148,7 +148,8 @@ For an outside reviewer. Each item names where to look.
       for everything else; no record can claim a UID or name that already
       exists elsewhere (local, homed, SSSD).
 - [ ] Offline cache: Argon2id parameters; TPM sealing policy; rate limit
-      and lockout; no PIN without a TPM.
+      and lockout; no PIN without a TPM. (Verifier and parameter floor:
+      `crates/tuna-auth-offline`; limiter: `crates/tuna-auth-lockout`.)
 - [ ] The systemd unit's sandboxing (`systemd-analyze security`).
 
 ### Process

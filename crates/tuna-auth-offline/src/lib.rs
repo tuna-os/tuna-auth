@@ -1,0 +1,460 @@
+//! Offline verifier for the local password and PIN lock-screen factors.
+//!
+//! Pure: no sockets, no file I/O, no clock reads (the caller passes `now`),
+//! no TPM. The broker passes bytes in and persists the bytes
+//! [`Verifier::to_bytes`] returns. Guesses go through [`attempt`], which asks
+//! the [`tuna_auth_lockout::Limiter`] before it spends an Argon2id hash.
+//!
+//! Blob layout: `[version: u8][factor: u8][PHC string, UTF-8]`. Only
+//! Argon2id v19 with parameters at or above the [`Floor`] is accepted.
+//!
+//! Secrets are only ever borrowed; this crate makes no copy of them that
+//! would need wiping (the Argon2 working memory is wiped by the `argon2`
+//! crate).
+
+use std::fmt;
+use std::time::{Duration, SystemTime};
+
+use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
+use argon2::{Algorithm, Argon2, Version};
+use tuna_auth_lockout::{Gate, Limiter, Policy};
+
+/// Largest blob [`Verifier::from_bytes`] looks at.
+pub const MAX_BLOB: usize = 4096;
+/// Blob format version.
+pub const VERSION: u8 = 1;
+/// Salt length in bytes.
+pub const SALT_LEN: usize = 16;
+
+/// Which factor a verifier protects.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Factor {
+    /// The local password.
+    Password,
+    /// A PIN. Only offered when the broker has a TPM-sealed key
+    /// (SECURITY.md: "no PIN without a TPM"): a short PIN is brute-forceable
+    /// from a stolen hash, so the TPM must rate-limit it in hardware. The
+    /// sealing itself is a later broker slice; here it only sets
+    /// [`Verifier::requires_tpm`].
+    Pin,
+}
+
+impl Factor {
+    fn byte(self) -> u8 {
+        match self {
+            Factor::Password => 1,
+            Factor::Pin => 2,
+        }
+    }
+    fn from_byte(b: u8) -> Option<Self> {
+        match b {
+            1 => Some(Factor::Password),
+            2 => Some(Factor::Pin),
+            _ => None,
+        }
+    }
+}
+
+/// Errors. Never carry secret material.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Error {
+    /// Blob longer than [`MAX_BLOB`].
+    TooLarge,
+    /// Blob empty, truncated or not UTF-8 / PHC.
+    Malformed,
+    /// Unknown blob version.
+    UnknownVersion,
+    /// Unknown factor byte.
+    UnknownFactor,
+    /// Algorithm other than argon2id, or not version 0x13.
+    WrongAlgorithm,
+    /// Parameters below the floor.
+    WeakParams,
+    /// Salt shorter than [`SALT_LEN`].
+    WeakSalt,
+    /// The hasher or the random source failed.
+    Hash,
+}
+
+impl fmt::Display for Error {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Error::TooLarge => "verifier blob too large",
+            Error::Malformed => "malformed verifier blob",
+            Error::UnknownVersion => "unknown verifier version",
+            Error::UnknownFactor => "unknown factor",
+            Error::WrongAlgorithm => "algorithm is not argon2id v19",
+            Error::WeakParams => "argon2 parameters below the floor",
+            Error::WeakSalt => "salt too short",
+            Error::Hash => "hashing failed",
+        })
+    }
+}
+
+impl std::error::Error for Error {}
+
+/// Minimum acceptable Argon2id parameters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Floor {
+    /// Memory in KiB.
+    pub m_kib: u32,
+    /// Iterations.
+    pub t: u32,
+    /// Lanes.
+    pub p: u32,
+}
+
+impl Floor {
+    /// Production floor: OWASP's minimum Argon2id configuration
+    /// (19 MiB, t=2, p=1).
+    pub const PRODUCTION: Floor = Floor {
+        m_kib: 19 * 1024,
+        t: 2,
+        p: 1,
+    };
+}
+
+/// Argon2id cost parameters. Construct with [`Params::new`] (checked against
+/// [`Floor::PRODUCTION`]) or [`Params::default`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Params {
+    m_kib: u32,
+    t: u32,
+    p: u32,
+}
+
+impl Default for Params {
+    /// 64 MiB, t=3, p=1.
+    fn default() -> Self {
+        Self {
+            m_kib: 64 * 1024,
+            t: 3,
+            p: 1,
+        }
+    }
+}
+
+impl Params {
+    /// Checked against the production floor.
+    pub fn new(m_kib: u32, t: u32, p: u32) -> Result<Self, Error> {
+        Self::new_with_floor(m_kib, t, p, &Floor::PRODUCTION)
+    }
+
+    /// Checked against a caller-chosen floor (tests use a tiny one).
+    pub fn new_with_floor(m_kib: u32, t: u32, p: u32, floor: &Floor) -> Result<Self, Error> {
+        let s = Self { m_kib, t, p };
+        s.validate(floor)?;
+        Ok(s)
+    }
+
+    /// Reject values below `floor`, or values Argon2 itself refuses.
+    pub fn validate(&self, floor: &Floor) -> Result<(), Error> {
+        if self.m_kib < floor.m_kib || self.t < floor.t || self.p < floor.p {
+            return Err(Error::WeakParams);
+        }
+        argon2::Params::new(self.m_kib, self.t, self.p, None).map_err(|_| Error::WeakParams)?;
+        Ok(())
+    }
+
+    /// Memory in KiB.
+    pub fn m_kib(&self) -> u32 {
+        self.m_kib
+    }
+    /// Iterations.
+    pub fn t(&self) -> u32 {
+        self.t
+    }
+    /// Lanes.
+    pub fn p(&self) -> u32 {
+        self.p
+    }
+}
+
+/// A stored offline verifier: factor kind plus an Argon2id PHC string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Verifier {
+    factor: Factor,
+    phc: String,
+}
+
+impl Verifier {
+    /// Enrol `secret`, taking the salt from `fill` (called once with a
+    /// 16-byte buffer to fill with random bytes).
+    pub fn enroll(
+        secret: &[u8],
+        factor: Factor,
+        params: Params,
+        mut fill: impl FnMut(&mut [u8]),
+    ) -> Result<Self, Error> {
+        let mut salt = [0u8; SALT_LEN];
+        fill(&mut salt);
+        let ap = argon2::Params::new(params.m_kib, params.t, params.p, None)
+            .map_err(|_| Error::WeakParams)?;
+        let salt = SaltString::encode_b64(&salt).map_err(|_| Error::Hash)?;
+        let phc = Argon2::new(Algorithm::Argon2id, Version::V0x13, ap)
+            .hash_password(secret, &salt)
+            .map_err(|_| Error::Hash)?
+            .to_string();
+        Ok(Self { factor, phc })
+    }
+
+    /// Enrol with a salt from the operating system's random source.
+    pub fn enroll_random(secret: &[u8], factor: Factor, params: Params) -> Result<Self, Error> {
+        let mut failed = false;
+        let v = Self::enroll(secret, factor, params, |b| {
+            failed = getrandom::fill(b).is_err()
+        });
+        if failed { Err(Error::Hash) } else { v }
+    }
+
+    /// Which factor this protects.
+    pub fn factor(&self) -> Factor {
+        self.factor
+    }
+
+    /// Always true for a PIN, never for a password: the broker must not
+    /// offer a PIN without a TPM-sealed key.
+    pub fn requires_tpm(&self) -> bool {
+        self.factor == Factor::Pin
+    }
+
+    /// The PHC string.
+    pub fn phc(&self) -> &str {
+        &self.phc
+    }
+
+    /// Serialise for persistence.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut v = Vec::with_capacity(2 + self.phc.len());
+        v.push(VERSION);
+        v.push(self.factor.byte());
+        v.extend_from_slice(self.phc.as_bytes());
+        v
+    }
+
+    /// Parse with the production floor.
+    pub fn from_bytes(b: &[u8]) -> Result<Self, Error> {
+        Self::from_bytes_with_floor(b, &Floor::PRODUCTION)
+    }
+
+    /// Parse with a caller-chosen floor (tests). Never panics.
+    pub fn from_bytes_with_floor(b: &[u8], floor: &Floor) -> Result<Self, Error> {
+        if b.len() > MAX_BLOB {
+            return Err(Error::TooLarge);
+        }
+        let [version, factor, rest @ ..] = b else {
+            return Err(Error::Malformed);
+        };
+        if *version != VERSION {
+            return Err(Error::UnknownVersion);
+        }
+        let factor = Factor::from_byte(*factor).ok_or(Error::UnknownFactor)?;
+        let phc = std::str::from_utf8(rest).map_err(|_| Error::Malformed)?;
+        let parsed = PasswordHash::new(phc).map_err(|_| Error::Malformed)?;
+        if parsed.algorithm.as_str() != "argon2id" || parsed.version != Some(Version::V0x13 as u32)
+        {
+            return Err(Error::WrongAlgorithm);
+        }
+        let ap = argon2::Params::try_from(&parsed).map_err(|_| Error::WeakParams)?;
+        Params {
+            m_kib: ap.m_cost(),
+            t: ap.t_cost(),
+            p: ap.p_cost(),
+        }
+        .validate(floor)?;
+        let salt = parsed.salt.ok_or(Error::Malformed)?;
+        let mut buf = [0u8; 64];
+        let salt = salt.decode_b64(&mut buf).map_err(|_| Error::Malformed)?;
+        if salt.len() < SALT_LEN {
+            return Err(Error::WeakSalt);
+        }
+        // `enroll` always produces a 32-byte tag; a shorter one is truncation.
+        if parsed.hash.map(|h| h.len()) != Some(32) {
+            return Err(Error::Malformed);
+        }
+        Ok(Self {
+            factor,
+            phc: phc.to_owned(),
+        })
+    }
+
+    /// Check a guess. The hash comparison is constant-time.
+    pub fn verify(&self, secret: &[u8]) -> bool {
+        let Ok(parsed) = PasswordHash::new(&self.phc) else {
+            return false;
+        };
+        Argon2::default().verify_password(secret, &parsed).is_ok()
+    }
+}
+
+/// Result of [`attempt`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Attempt {
+    /// Correct; the limiter was cleared.
+    Success,
+    /// Wrong; the failure was recorded.
+    Failure,
+    /// Too soon; nothing was verified or recorded.
+    Wait(Duration),
+    /// Locked out; nothing was verified or recorded.
+    Locked(Duration),
+}
+
+/// Try `secret` under the default lockout [`Policy`].
+pub fn attempt(
+    limiter: &mut Limiter,
+    verifier: &Verifier,
+    secret: &[u8],
+    now: SystemTime,
+) -> Attempt {
+    attempt_with_policy(limiter, &Policy::default(), verifier, secret, now)
+}
+
+/// Like [`attempt`] with an explicit policy. Asks the limiter first and runs
+/// no Argon2 when it refuses.
+pub fn attempt_with_policy(
+    limiter: &mut Limiter,
+    policy: &Policy,
+    verifier: &Verifier,
+    secret: &[u8],
+    now: SystemTime,
+) -> Attempt {
+    match limiter.gate(now) {
+        Gate::Wait(d) => return Attempt::Wait(d),
+        Gate::Locked(d) => return Attempt::Locked(d),
+        Gate::Allow => {}
+    }
+    if verifier.verify(secret) {
+        limiter.record_success();
+        Attempt::Success
+    } else {
+        limiter.record_failure(now, policy);
+        Attempt::Failure
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests {
+    use super::*;
+
+    const TINY: Floor = Floor {
+        m_kib: 8,
+        t: 1,
+        p: 1,
+    };
+
+    fn tiny() -> Params {
+        Params::new_with_floor(8, 1, 1, &TINY).unwrap()
+    }
+
+    fn fixed(b: &mut [u8]) {
+        for (i, x) in b.iter_mut().enumerate() {
+            *x = i as u8;
+        }
+    }
+
+    fn enrolled(kind: Factor) -> Verifier {
+        Verifier::enroll(b"local pw", kind, tiny(), fixed).unwrap()
+    }
+
+    #[test]
+    fn enroll_then_verify() {
+        let v = enrolled(Factor::Password);
+        assert!(v.verify(b"local pw"));
+        assert!(!v.verify(b"local px"));
+        assert!(!v.verify(b""));
+    }
+
+    #[test]
+    fn known_answer() {
+        let v = enrolled(Factor::Password);
+        assert_eq!(v.phc(), KAT);
+        let mut blob = vec![1, 1];
+        blob.extend_from_slice(KAT.as_bytes());
+        assert_eq!(v.to_bytes(), blob);
+    }
+
+    #[test]
+    fn round_trip() {
+        let v = enrolled(Factor::Pin);
+        let back = Verifier::from_bytes_with_floor(&v.to_bytes(), &TINY).unwrap();
+        assert_eq!(back, v);
+        assert!(back.verify(b"local pw"));
+        assert!(back.requires_tpm());
+        assert!(!enrolled(Factor::Password).requires_tpm());
+    }
+
+    #[test]
+    fn rejects_bad_blobs() {
+        let good = enrolled(Factor::Password).to_bytes();
+        let f = |b: &[u8]| Verifier::from_bytes_with_floor(b, &TINY);
+        assert_eq!(f(&[]), Err(Error::Malformed));
+        assert_eq!(f(&[1]), Err(Error::Malformed));
+        for n in 2..good.len() {
+            assert!(f(&good[..n]).is_err(), "truncated at {n}");
+        }
+        assert_eq!(f(&vec![1; MAX_BLOB + 1]), Err(Error::TooLarge));
+        let mut b = good.clone();
+        b[0] = 9;
+        assert_eq!(f(&b), Err(Error::UnknownVersion));
+        b = good.clone();
+        b[1] = 9;
+        assert_eq!(f(&b), Err(Error::UnknownFactor));
+        for alg in ["argon2i", "argon2d"] {
+            let s = String::from_utf8(good[2..].to_vec())
+                .unwrap()
+                .replacen("argon2id", alg, 1);
+            let mut b = vec![1, 1];
+            b.extend_from_slice(s.as_bytes());
+            assert_eq!(f(&b), Err(Error::WrongAlgorithm));
+        }
+        // Weak parameters: tiny params fail the production floor.
+        assert_eq!(Verifier::from_bytes(&good), Err(Error::WeakParams));
+        assert_eq!(f(b"\x01\x01garbage\xff"), Err(Error::Malformed));
+    }
+
+    #[test]
+    fn production_floor() {
+        assert!(Params::default().validate(&Floor::PRODUCTION).is_ok());
+        assert!(Params::new(64 * 1024, 3, 1).is_ok());
+        assert_eq!(Params::new(1024, 3, 1), Err(Error::WeakParams));
+        assert_eq!(Params::new(64 * 1024, 1, 1), Err(Error::WeakParams));
+        assert_eq!(Params::new(64 * 1024, 3, 0), Err(Error::WeakParams));
+    }
+
+    #[test]
+    fn attempt_gates_before_hashing() {
+        let v = enrolled(Factor::Password);
+        let mut l = Limiter::new();
+        let p = Policy {
+            free_attempts: 0,
+            lockout_after: 2,
+            ..Policy::default()
+        };
+        let t0 = SystemTime::UNIX_EPOCH + Duration::from_secs(1_000_000);
+        assert_eq!(
+            attempt_with_policy(&mut l, &p, &v, b"no", t0),
+            Attempt::Failure
+        );
+        let t1 = t0 + Duration::from_secs(5);
+        assert_eq!(
+            attempt_with_policy(&mut l, &p, &v, b"no", t1),
+            Attempt::Failure
+        );
+        // Locked: even the right secret is refused and nothing is recorded.
+        let before = l;
+        let r = attempt_with_policy(&mut l, &p, &v, b"local pw", t1 + Duration::from_secs(1));
+        assert!(matches!(r, Attempt::Locked(_)));
+        assert_eq!(l, before);
+        // After the lockout the right secret works and clears the limiter.
+        let later = t0 + Duration::from_secs(3600);
+        assert_eq!(
+            attempt_with_policy(&mut l, &p, &v, b"local pw", later),
+            Attempt::Success
+        );
+        assert_eq!(l, Limiter::new());
+    }
+
+    const KAT: &str = "$argon2id$v=19$m=8,t=1,p=1$AAECAwQFBgcICQoLDA0ODw$8qekOXwEXeccdzGzsaeSoECRh/J9Te2coFykTlrAZ/o";
+}
