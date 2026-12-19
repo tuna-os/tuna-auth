@@ -1,0 +1,16 @@
+[package]
+name = "tuna-auth-deviceflow"
+description = "Pure RFC 8628 device-flow parser and polling state machine producing the eidp authSelection mechanism"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+serde_json = "1"
+tuna-auth-selection = { path = "../tuna-auth-selection", version = "0.1.0" }
