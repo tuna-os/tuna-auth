@@ -8,6 +8,10 @@ dependencies. The caller injects time (`SystemTime`).
 - `decide`: per-user decision (`Allow`, `AllowOffline`, `Deny(reason)`,
   `LockSession`, `RevokeAndForget`) for `Login`, `Unlock` and `Refresh` events.
 - `token_schedule`: when to refresh a token, with a skew margin.
+- `revoke`: RFC 7009 revocation request (form body, Basic header) and
+  response classification. Tokens and secrets are redacted in `Debug`.
+- `register`: RFC 7591 per-machine registration ("Tuna login on <hostname>")
+  request body and response parsing, with a small private JSON parser.
 
 ## Policy rulings (maintainer)
 
@@ -25,5 +29,6 @@ revocation itself later.
 
 ## Out of scope (follow-ups)
 
-RFC 7591 per-machine client registration, the actual RFC 7009 HTTP call, the
-Google fixed client, and wiring into `tuna-idbroker`.
+The HTTP transport (including the actual RFC 7009 call), persisting the
+registration, the Google fixed client (needs an owner-registered Google Cloud
+project), and wiring into `tuna-idbroker`.
