@@ -28,6 +28,22 @@ impl Value {
     }
 }
 
+pub(crate) fn opt_str(v: &Value, key: &str) -> Result<Option<String>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Str(s)) => Ok(Some(s.clone())),
+        Some(_) => Err(format!("{key} is not a string")),
+    }
+}
+
+pub(crate) fn opt_u64(v: &Value, key: &str) -> Result<Option<u64>, String> {
+    match v.get(key) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::Num(n)) if *n >= 0.0 && n.fract() == 0.0 && *n < 1.8e19 => Ok(Some(*n as u64)),
+        Some(_) => Err(format!("{key} is not a non-negative integer")),
+    }
+}
+
 /// Parses a complete JSON document; trailing non-whitespace is an error.
 pub(crate) fn parse(input: &str) -> Result<Value, String> {
     let mut p = Parser {

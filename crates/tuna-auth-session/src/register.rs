@@ -2,6 +2,7 @@
 //! parsing. No I/O; the broker performs the HTTP call.
 
 use crate::json::{self, Value};
+use crate::oauth::ClientAuth;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -53,6 +54,20 @@ impl ClientRegistration {
                 .duration_since(UNIX_EPOCH)
                 .is_ok_and(|d| d.as_secs() >= self.client_secret_expires_at)
     }
+
+    /// Client authentication credentials derived from this registration
+    /// (confidential when a non-empty `client_secret` was issued, otherwise public).
+    pub fn client_auth(&self) -> ClientAuth {
+        match self.client_secret.as_deref().filter(|s| !s.is_empty()) {
+            Some(secret) => ClientAuth::Basic {
+                client_id: self.client_id.clone(),
+                client_secret: secret.to_owned(),
+            },
+            None => ClientAuth::Public {
+                client_id: self.client_id.clone(),
+            },
+        }
+    }
 }
 
 /// Why a registration failed.
@@ -70,13 +85,7 @@ pub enum RegistrationError {
 }
 
 fn opt_str(v: &Value, key: &str) -> Result<Option<String>, RegistrationError> {
-    match v.get(key) {
-        None | Some(Value::Null) => Ok(None),
-        Some(Value::Str(s)) => Ok(Some(s.clone())),
-        Some(_) => Err(RegistrationError::Malformed(format!(
-            "{key} is not a string"
-        ))),
-    }
+    json::opt_str(v, key).map_err(RegistrationError::Malformed)
 }
 
 /// Parses the registration endpoint reply.
@@ -105,15 +114,9 @@ pub fn parse_registration_response(
     let client_id = opt_str(&v, "client_id")?
         .filter(|s| !s.is_empty())
         .ok_or(RegistrationError::MissingClientId)?;
-    let expires = match v.get("client_secret_expires_at") {
-        None | Some(Value::Null) => 0,
-        Some(Value::Num(n)) if *n >= 0.0 && n.fract() == 0.0 && *n < 1.8e19 => *n as u64,
-        Some(_) => {
-            return Err(RegistrationError::Malformed(
-                "client_secret_expires_at is not a non-negative integer".into(),
-            ));
-        }
-    };
+    let expires = json::opt_u64(&v, "client_secret_expires_at")
+        .map_err(RegistrationError::Malformed)?
+        .unwrap_or(0);
     Ok(ClientRegistration {
         client_id,
         client_secret: opt_str(&v, "client_secret")?,
@@ -287,6 +290,36 @@ mod tests {
         .unwrap();
         let d = format!("{r:?}");
         assert!(!d.contains("hunter2") && !d.contains("tok123"));
+    }
+
+    #[test]
+    fn client_auth_matches_secret_presence() {
+        let public = parse_registration_response(201, r#"{"client_id":"a"}"#).unwrap();
+        assert_eq!(
+            public.client_auth(),
+            ClientAuth::Public {
+                client_id: "a".into()
+            }
+        );
+
+        let empty_secret =
+            parse_registration_response(201, r#"{"client_id":"a","client_secret":""}"#).unwrap();
+        assert_eq!(
+            empty_secret.client_auth(),
+            ClientAuth::Public {
+                client_id: "a".into()
+            }
+        );
+
+        let basic =
+            parse_registration_response(201, r#"{"client_id":"a","client_secret":"s"}"#).unwrap();
+        assert_eq!(
+            basic.client_auth(),
+            ClientAuth::Basic {
+                client_id: "a".into(),
+                client_secret: "s".into(),
+            }
+        );
     }
 
     #[test]
