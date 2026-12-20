@@ -25,6 +25,8 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 
 Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered by `credentialsd` plus the Credential portal, not by this repo (status: decided, not shipped).
 
+Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). The live runs are not done yet.
+
 The login prompt uses the `authSelection` JSON on GDM's
 `gdm-switchable-auth` service, the format SSSD defined and gnome-shell 51
 draws. The broker builds it; the shim passes it through as opaque bytes.
