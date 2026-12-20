@@ -49,7 +49,15 @@ Throwaway realms and accounts only. Never join a real domain.
   auth    sufficient pam_sss.so
   auth    sufficient pam_unix.so nullok
   auth    required   pam_deny.so
+  account [success=done user_unknown=ignore authinfo_unavail=ignore default=die] pam_tuna.so
+  account [default=ignore success=ok] pam_sss.so
+  account required   pam_unix.so
   ```
+
+  (Without `account` lines Linux-PAM uses `/etc/pam.d/other`, which denies, so
+  `acct_mgmt` would always fail.) Keep `pam_sss` ahead of `pam_unix` in
+  `account` so directory users are not rejected for lacking a local shadow entry;
+  adjust if the first run shows otherwise.
 
   Put it in `/etc/pam.d/tuna-sssd` for pamtester runs, and use the real
   `gdm-password` / `login` stacks for C1's second half.
@@ -115,7 +123,7 @@ and the capture holds no packet to a provider or IdP caused by the call (only
 the unix socket to the broker; DNS or Kerberos traffic must come from `pam_sss`
 in the full stack, not from the `pam_tuna`-only stack).
 
-## C3: broker down or broken does not block directory logins
+## C3: broker down does not block directory logins; broken fails closed
 
 In-container proxy (in CI): `tests/container/pamtester-inner.sh`, checks
 "broker down falls through to permit" and "broker hangs up: no fallthrough".
@@ -123,15 +131,27 @@ In-container proxy (in CI): `tests/container/pamtester-inner.sh`, checks
 Live:
 
 ```sh
-sudo systemctl stop tuna-idbroker      # down
+# down: service stopped, socket absent or refusing -> PAM_AUTHINFO_UNAVAIL
+sudo systemctl stop tuna-idbroker
 printf '%s\n' "$IPAUSER_PW" | pamtester tuna-sssd ipauser@ipa.tunatest.lan authenticate
-sudo systemctl start tuna-idbroker; sudo kill -STOP "$(pidof tuna-idbroker)"   # hung
-printf '%s\n' "$IPAUSER_PW" | timeout 30 pamtester tuna-sssd ipauser@ipa.tunatest.lan authenticate
+# a socket that exists but nobody listens on is the same case
+sudo systemctl start tuna-idbroker
+# hung: SIGSTOP leaves the socket in the kernel backlog, so pam_tuna blocks in
+# read (DEFAULT_TIMEOUT 900s). This must NOT be expected to fall through.
+sudo kill -STOP "$(pidof tuna-idbroker)"
+printf '%s\n' "$IPAUSER_PW" | timeout 30 pamtester tuna-sssd ipauser@ipa.tunatest.lan authenticate; echo "rc=$?"
 sudo kill -CONT "$(pidof tuna-idbroker)"
 ```
 
-Pass: the directory login succeeds in both cases. A broker user must fail
-closed when the broker is broken (never succeed without the broker).
+Pass: with the broker stopped or not listening, the directory login succeeds
+(`authinfo_unavail=ignore` reaches `pam_sss`). A broker that is hung or hangs up
+mid-request maps to `PAM_SYSTEM_ERR`, which hits `default=die`: the login fails
+closed, it is not a fallthrough (CI check "unix, broker hangs up: no
+fallthrough"). For the hung case, record only that the attempt never succeeds
+(`timeout` rc 124 or non-zero pamtester); it must not succeed without the
+broker. A broker user must fail closed whenever the broker is broken.
+Whether a hung broker should also let directory logins through is a design
+question (it needs a shorter `pam_tuna` timeout) and is out of scope here.
 
 ## C4: no name or UID collisions
 
