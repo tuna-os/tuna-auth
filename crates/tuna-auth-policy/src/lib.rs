@@ -5,9 +5,11 @@
 //! membership, which the broker serves later through userdb `GetMemberships`.
 
 pub mod membership;
+pub mod sssd;
 pub use membership::{
     ADMIN_GROUP, Membership, admin_memberships, filter_memberships, memberships_for,
 };
+pub use sssd::{DomainConflict, check_sssd_overlap, sssd_domains};
 
 use std::fmt;
 

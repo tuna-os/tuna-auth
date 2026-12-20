@@ -30,3 +30,13 @@ no dependencies. `tuna-idbroker` takes all of these decisions from this crate.
 5. **Portal grants** are out of scope. They belong to tuna-os/tuna-desktop#1548.
 6. **Enablement.** None of this is enabled in any image until the
    tuna-os/tuna-desktop#1695 security review is done.
+7. **One owner per domain (SSSD coexistence, C5).** At start-up,
+   `tuna-idbroker` must read `/etc/sssd/sssd.conf` (a missing file is the
+   empty string) and call
+   `check_sssd_overlap(sssd_conf: &str, provider_domains: &[S]) -> Result<(), DomainConflict>`
+   with every domain its providers own. On `Err` it must log the error, which
+   names every conflicting domain, and refuse to start. SSSD's names are the
+   `[sssd] domains=` list and, per `[domain/X]` section, `X`, `ipa_domain`,
+   `ad_domain`, `krb5_realm` and `dns_discovery_domain`. Comparison ignores
+   case and a trailing dot. Unparsable lines are skipped, not fatal. See
+   [docs/test-plan-sssd.md](../../docs/test-plan-sssd.md).
