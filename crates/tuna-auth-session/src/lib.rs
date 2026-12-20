@@ -1,5 +1,11 @@
 //! Pure session lifecycle: broker connectivity, per-user decisions and token
 //! refresh scheduling. No I/O; the caller injects the current time.
+//!
+//! [`register::ClientRegistration::to_stored`] / `from_stored` define the
+//! stored client-registration record. The broker writes it atomically with
+//! mode 0600 under its state directory. The HTTP calls, driving
+//! `Connectivity`/`decide()` and sending `LockSession` remain for
+//! `tuna-idbroker` (PR #3).
 
 mod json;
 mod oauth;
