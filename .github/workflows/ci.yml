@@ -68,7 +68,7 @@ jobs:
           persist-credentials: false
       - run: rustup show active-toolchain || rustup toolchain install
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-      - run: sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+      - run: sudo apt-get update && sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
       - name: Run TPM tests against swtpm
         env:
           TUNA_AUTH_TPM_TCTI: swtpm:host=127.0.0.1,port=2321
@@ -93,7 +93,7 @@ jobs:
             exit 1
           fi
           cargo clippy -p tuna-auth-offline --features tpm --all-targets --locked -- -D warnings
-          cargo test -p tuna-auth-offline --features tpm --locked -- --ignored
+          cargo test -p tuna-auth-offline --features tpm --locked -- --ignored --test-threads=1
 
   supply-chain:
     name: cargo-deny, cargo-audit

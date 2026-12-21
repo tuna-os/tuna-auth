@@ -593,42 +593,6 @@ mod tests {
         Params::new_with_floor(8, 1, 1, &TINY).unwrap()
     }
 
-    #[cfg(all(test, feature = "tpm"))]
-    #[allow(clippy::unwrap_used)]
-    mod tpm_tests {
-        use super::*;
-
-        fn tpm() -> TpmSealer {
-            let tcti = std::env::var("TUNA_AUTH_TPM_TCTI")
-                .expect("set TUNA_AUTH_TPM_TCTI to an available TPM TCTI");
-            TpmSealer::new(tcti).unwrap()
-        }
-
-        #[test]
-        #[ignore = "requires a TPM; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
-        fn tpm_sealer_round_trips() {
-            let sealer = tpm();
-            let sealed = sealer.seal(b"offline verifier").unwrap();
-            assert_eq!(sealer.unseal(&sealed).unwrap(), b"offline verifier");
-        }
-
-        #[test]
-        #[ignore = "requires a TPM; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
-        fn tpm_sealer_rejects_tampering() {
-            let sealer = tpm();
-            let mut sealed = sealer.seal(b"offline verifier").unwrap();
-            let last = sealed.len() - 1;
-            sealed[last] ^= 1;
-            assert_eq!(sealer.unseal(&sealed), Err(SealError::InvalidBlob));
-        }
-
-        #[test]
-        #[ignore = "requires a TPM; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
-        fn tpm_sealer_does_not_allow_pin_authentication() {
-            assert!(!pin_allowed(&tpm()));
-        }
-    }
-
     fn fixed(b: &mut [u8]) {
         for (i, x) in b.iter_mut().enumerate() {
             *x = i as u8;

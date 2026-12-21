@@ -149,11 +149,14 @@ For an outside reviewer. Each item names where to look.
       exists elsewhere (local, homed, SSSD).
 - [ ] Offline cache: Argon2id parameters; TPM sealing policy; rate limit
       and lockout; no PIN without DA-protected TPM authorization. The PCR 7
-      TPM sealer exists behind the opt-in `tpm` feature and leaves `noDA` clear
-      so the TPM applies dictionary-attack lockout; swtpm CI covers round-trip,
-      tampering, and PCR-policy rejection. Broker wiring (`/dev/tpmrm0`
-      `DeviceAllow`, selecting the sealer from `hsm_type`) remains. (Verifier
-      and parameter floor:
+      TPM sealer exists behind the opt-in `tpm` feature and leaves `noDA` clear,
+      but its current PCR policy has no authorization value and `pin_allowed`
+      remains false. A later slice must bind the PIN as the sealed object's
+      authorization value with `PolicyPCR` plus `PolicyAuthValue`, so the TPM
+      dictionary-attack lockout counts PIN failures. swtpm CI covers
+      round-trip, tampering, and PCR-policy rejection. PIN authorization and
+      broker wiring (`/dev/tpmrm0` `DeviceAllow`, selecting the sealer from
+      `hsm_type`) remain. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
       `crates/tuna-auth-lockout`.)
