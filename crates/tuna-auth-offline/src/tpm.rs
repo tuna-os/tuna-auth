@@ -27,8 +27,10 @@ const MAX_TPM_BLOB: usize = MAX_BLOB + 2048;
 
 /// TPM-backed sealer using the SHA-256 PCR bank's PCR 7 policy.
 ///
-/// The object does not set the TPM `noDA` attribute, so TPM dictionary-attack
-/// protection applies to failed unseal attempts.
+/// The object leaves `noDA` unset but is accessed through a PCR policy without
+/// an authorization value. Failed PCR policy checks do not trigger TPM
+/// dictionary-attack protection, so this sealer does not allow PIN
+/// authentication.
 #[derive(Debug)]
 pub struct TpmSealer {
     tcti: String,
@@ -248,6 +250,20 @@ impl Sealer for TpmSealer {
     }
 
     fn hardware_lockout(&self) -> bool {
-        true
+        false
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn pcr_policy_sealer_does_not_claim_hardware_lockout() {
+        let sealer = TpmSealer {
+            tcti: TpmSealer::DEFAULT_TCTI.to_owned(),
+        };
+        assert!(!sealer.hardware_lockout());
+        assert!(!crate::pin_allowed(&sealer));
     }
 }

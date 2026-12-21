@@ -624,8 +624,8 @@ mod tests {
 
         #[test]
         #[ignore = "requires a TPM; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
-        fn tpm_sealer_uses_hardware_lockout() {
-            assert!(tpm().hardware_lockout());
+        fn tpm_sealer_does_not_allow_pin_authentication() {
+            assert!(!pin_allowed(&tpm()));
         }
     }
 
