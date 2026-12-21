@@ -7,7 +7,7 @@ use tss_esapi::attributes::ObjectAttributesBuilder;
 use tss_esapi::constants::SessionType;
 use tss_esapi::interface_types::algorithm::{HashingAlgorithm, PublicAlgorithm};
 use tss_esapi::interface_types::resource_handles::Hierarchy;
-use tss_esapi::interface_types::session_handles::PolicySession;
+use tss_esapi::interface_types::session_handles::{AuthSession, PolicySession};
 use tss_esapi::structures::{
     Digest, KeyedHashScheme, PcrSelectionList, PcrSlot, Private, PublicBuilder,
     PublicKeyedHashParameters, SensitiveData,
@@ -97,7 +97,9 @@ impl TpmSealer {
         )
         .map_err(|_| SealError::Tpm)?;
         context
-            .create_primary(Hierarchy::Owner, public, None, None, None, None)
+            .execute_with_session(Some(AuthSession::Password), |ctx| {
+                ctx.create_primary(Hierarchy::Owner, public, None, None, None, None)
+            })
             .map(|primary| primary.key_handle)
             .map_err(|_| SealError::Tpm)
     }
@@ -123,7 +125,9 @@ impl TpmSealer {
         let sensitive = SensitiveData::try_from(key).map_err(|_| SealError::TooLarge)?;
         let primary = Self::primary(context)?;
         let created = context
-            .create(primary, public, None, Some(sensitive), None, None)
+            .execute_with_session(Some(AuthSession::Password), |ctx| {
+                ctx.create(primary, public, None, Some(sensitive), None, None)
+            })
             .map_err(|_| SealError::Tpm)?;
         let public = created.out_public.marshall().map_err(|_| SealError::Tpm)?;
         Ok((public, created.out_private.value().to_vec()))
@@ -139,7 +143,9 @@ impl TpmSealer {
         let private = Private::try_from(private).map_err(|_| SealError::InvalidBlob)?;
         let primary = Self::primary(context)?;
         let object = context
-            .load(primary, private, public)
+            .execute_with_session(Some(AuthSession::Password), |ctx| {
+                ctx.load(primary, private, public)
+            })
             .map_err(|_| SealError::InvalidBlob)?;
         let session = context
             .start_auth_session(
@@ -260,7 +266,6 @@ mod tests {
     use super::*;
     use tss_esapi::handles::PcrHandle;
     use tss_esapi::interface_types::algorithm::HashingAlgorithm;
-    use tss_esapi::interface_types::session_handles::AuthSession;
     use tss_esapi::structures::{Digest, DigestValues};
 
     #[test]
