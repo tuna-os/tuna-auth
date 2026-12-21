@@ -29,6 +29,8 @@ pub const MAX_BLOB: usize = 4096;
 pub const VERSION: u8 = 1;
 /// Largest sealed verifier blob.
 pub const MAX_SEALED_BLOB: usize = MAX_BLOB + 1 + 12 + 16;
+/// Default maximum age of an offline cache entry, in days.
+pub const DEFAULT_OFFLINE_MAX_DAYS: u32 = 14;
 const SOFT_SEAL_VERSION: u8 = 1;
 const SOFT_SEAL_AAD: &[u8] = b"tuna-auth-offline soft sealer v1";
 /// Largest lane count Argon2 accepts (2^24 - 1).
@@ -66,6 +68,9 @@ pub trait Sealer {
 
     /// Authenticate and decrypt a verifier blob.
     fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError>;
+
+    /// Whether this sealer provides hardware dictionary-attack lockout.
+    fn hardware_lockout(&self) -> bool;
 }
 
 /// Software sealer using ChaCha20-Poly1305 and a caller-managed 256-bit key.
@@ -138,6 +143,18 @@ impl Sealer for SoftSealer {
             )
             .map_err(|_| SealError::InvalidBlob)
     }
+
+    fn hardware_lockout(&self) -> bool {
+        false
+    }
+}
+
+/// Whether a PIN may be offered with this sealer.
+///
+/// A PIN is short enough to brute-force from a stolen verifier unless the
+/// sealer provides hardware dictionary-attack lockout.
+pub fn pin_allowed(sealer: &impl Sealer) -> bool {
+    sealer.hardware_lockout()
 }
 
 /// Persisted metadata for a user's offline verifier.
@@ -174,6 +191,53 @@ impl OfflineCache {
     /// The sealed verifier blob.
     pub fn sealed_verifier(&self) -> &[u8] {
         &self.sealed_verifier
+    }
+}
+
+/// Current reachability and account status reported by the identity provider.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ProviderStatus {
+    /// The provider is reachable and the account is enabled.
+    Active,
+    /// The provider is reachable and the account is disabled or deleted.
+    Disabled,
+    /// The provider could not be reached.
+    Unreachable,
+}
+
+/// Result of applying the offline-access policy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum OfflineDecision {
+    /// Continue authentication against the reachable provider.
+    UseOnline,
+    /// The provider is unreachable; use the still-valid cached verifier.
+    AllowOffline,
+    /// Deny because no valid offline cache is available.
+    Deny,
+    /// Deny and remove cached credentials because the provider disabled them.
+    DenyAndInvalidate,
+}
+
+/// Decide whether authentication may use the online provider or offline cache.
+///
+/// A reachable provider always takes precedence. An unreachable provider may
+/// use the cache only within [`DEFAULT_OFFLINE_MAX_DAYS`]; a disabled or
+/// deleted account always denies and invalidates it.
+pub fn offline_decision(
+    cache: &OfflineCache,
+    now: SystemTime,
+    provider: ProviderStatus,
+) -> OfflineDecision {
+    match provider {
+        ProviderStatus::Active => OfflineDecision::UseOnline,
+        ProviderStatus::Disabled => OfflineDecision::DenyAndInvalidate,
+        ProviderStatus::Unreachable => {
+            if cache.is_valid_at(now, DEFAULT_OFFLINE_MAX_DAYS) {
+                OfflineDecision::AllowOffline
+            } else {
+                OfflineDecision::Deny
+            }
+        }
     }
 }
 
@@ -598,6 +662,39 @@ mod tests {
         assert!(cache.is_valid_at(within_limit, 7));
         assert!(!cache.is_valid_at(expired, 7));
         assert!(!cache.is_valid_at(checked - Duration::from_secs(1), 7));
+    }
+
+    #[test]
+    fn offline_decision_requires_active_provider_or_fresh_cache() {
+        let checked = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let fresh_cache = OfflineCache::new(checked, vec![1, 2, 3]);
+        let now = checked + Duration::from_secs(1);
+        let expired_cache = OfflineCache::new(checked, vec![1, 2, 3]);
+        let expired_now =
+            checked + Duration::from_secs(u64::from(DEFAULT_OFFLINE_MAX_DAYS) * 86_400 + 1);
+
+        assert_eq!(
+            offline_decision(&fresh_cache, now, ProviderStatus::Disabled),
+            OfflineDecision::DenyAndInvalidate
+        );
+        assert_eq!(
+            offline_decision(&fresh_cache, now, ProviderStatus::Unreachable),
+            OfflineDecision::AllowOffline
+        );
+        assert_eq!(
+            offline_decision(&expired_cache, expired_now, ProviderStatus::Unreachable),
+            OfflineDecision::Deny
+        );
+        assert_eq!(
+            offline_decision(&fresh_cache, now, ProviderStatus::Active),
+            OfflineDecision::UseOnline
+        );
+    }
+
+    #[test]
+    fn soft_sealer_never_allows_a_pin() {
+        let sealer = SoftSealer::new([7; 32]);
+        assert!(!pin_allowed(&sealer));
     }
 
     #[test]

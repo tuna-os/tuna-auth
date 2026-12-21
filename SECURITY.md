@@ -149,7 +149,9 @@ For an outside reviewer. Each item names where to look.
       exists elsewhere (local, homed, SSSD).
 - [ ] Offline cache: Argon2id parameters; TPM sealing policy; rate limit
       and lockout; no PIN without a TPM. (Verifier and parameter floor:
-      `crates/tuna-auth-offline`; limiter: `crates/tuna-auth-lockout`.)
+      `crates/tuna-auth-offline`; offline-access decisions:
+      [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
+      `crates/tuna-auth-lockout`.)
 - [ ] Conversation driver (offer, lock-screen filter, lockout-gated secret
       check, device-flow tokens never `Success`): `crates/tuna-auth-conversation`.
 - [ ] The systemd unit's sandboxing (`systemd-analyze security`).
