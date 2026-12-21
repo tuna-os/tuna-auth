@@ -1,7 +1,7 @@
 # Offline authentication policy
 
-**Status: decided, not shipped.** tuna-auth is enabled in no TunaOS image
-until the outside security review in
+**Status: decided, opt-in only.** tuna-auth is enabled in no TunaOS image
+until the external security review in
 [tuna-os/tuna-desktop#1695](https://github.com/tuna-os/tuna-desktop/issues/1695)
 passes. This policy is implemented as pure decision logic in
 `crates/tuna-auth-offline`; wiring it into the broker remains future work.
@@ -18,10 +18,14 @@ passes. This policy is implemented as pure decision logic in
   always-on `force_access_check_with_provider` policy.
 - When the provider is unreachable, allow the offline verifier only while its
   cache entry remains within `offline_max_days`; otherwise deny.
-- A TPM-backed sealer must bind to PCR 7 (Secure Boot state), matching Ohio's
-  disk-unlock policy. A software (`soft`) sealer may protect the password
-  verifier, but does not provide hardware dictionary-attack lockout, so PIN
-  authentication is never offered with it (`hsm_type=soft` precedent).
-- The TPM-backed sealer (`tss-esapi` or `kanidm-hsm-crypto`) and PIN
-  dictionary-attack lockout are a later slice. Nothing here adds TPM
-  dependencies or broker wiring.
+- The TPM-backed sealer binds to PCR 7 (Secure Boot state), matching Ohio's
+  disk-unlock policy. The opt-in `tpm` feature in `crates/tuna-auth-offline`
+  uses `tss-esapi`; its sealed object leaves TPM dictionary-attack lockout
+  enabled. The feature is off by default. A software (`soft`) sealer may
+  protect the password verifier, but does not provide hardware
+  dictionary-attack lockout, so PIN authentication is never offered with it
+  (`hsm_type=soft` precedent).
+- Run the ignored TPM integration tests against swtpm with
+  `TUNA_AUTH_TPM_TCTI=swtpm:host=localhost,port=2321 cargo test -p tuna-auth-offline --features tpm -- --ignored`.
+  Automated swtpm CI coverage and broker wiring (`/dev/tpmrm0` `DeviceAllow`
+  and selecting the sealer from `hsm_type`) remain future work.

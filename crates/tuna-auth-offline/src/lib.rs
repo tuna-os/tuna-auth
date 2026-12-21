@@ -1,7 +1,8 @@
 //! Offline verifier for the local password and PIN lock-screen factors.
 //!
-//! Pure: no sockets, no file I/O, no clock reads (the caller passes `now`),
-//! no TPM. The broker passes bytes in and persists the bytes
+//! Core policy and verifier logic is pure: no sockets, no file I/O, and no
+//! clock reads (the caller passes `now`). The optional `tpm` feature adds a
+//! TPM-backed [`Sealer`]. The broker passes bytes in and persists the bytes
 //! [`Verifier::to_bytes`] returns. Guesses go through [`attempt`], which asks
 //! the [`tuna_auth_lockout::Limiter`] before it spends an Argon2id hash.
 //!
@@ -38,7 +39,7 @@ const MAX_LANES: u32 = 0xFF_FFFF;
 /// Salt length in bytes.
 pub const SALT_LEN: usize = 16;
 
-/// Errors returned by the software sealer.
+/// Errors returned by a sealer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealError {
     /// The plaintext or sealed blob exceeds the supported size.
@@ -47,6 +48,8 @@ pub enum SealError {
     Random,
     /// The blob is malformed, uses an unknown version, or failed authentication.
     InvalidBlob,
+    /// The TPM is unavailable or rejected an operation.
+    Tpm,
 }
 
 impl fmt::Display for SealError {
@@ -55,11 +58,17 @@ impl fmt::Display for SealError {
             SealError::TooLarge => "sealed blob too large",
             SealError::Random => "could not generate sealing nonce",
             SealError::InvalidBlob => "invalid sealed blob",
+            SealError::Tpm => "TPM operation failed",
         })
     }
 }
 
 impl std::error::Error for SealError {}
+
+#[cfg(feature = "tpm")]
+mod tpm;
+#[cfg(feature = "tpm")]
+pub use tpm::TpmSealer;
 
 /// Authenticated encryption interface for offline verifier blobs.
 pub trait Sealer {
@@ -582,6 +591,42 @@ mod tests {
 
     fn tiny() -> Params {
         Params::new_with_floor(8, 1, 1, &TINY).unwrap()
+    }
+
+    #[cfg(all(test, feature = "tpm"))]
+    #[allow(clippy::unwrap_used)]
+    mod tpm_tests {
+        use super::*;
+
+        fn tpm() -> TpmSealer {
+            let tcti = std::env::var("TUNA_AUTH_TPM_TCTI")
+                .expect("set TUNA_AUTH_TPM_TCTI to an available TPM TCTI");
+            TpmSealer::new(tcti).unwrap()
+        }
+
+        #[test]
+        #[ignore = "requires a TPM; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
+        fn tpm_sealer_round_trips() {
+            let sealer = tpm();
+            let sealed = sealer.seal(b"offline verifier").unwrap();
+            assert_eq!(sealer.unseal(&sealed).unwrap(), b"offline verifier");
+        }
+
+        #[test]
+        #[ignore = "requires a TPM; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
+        fn tpm_sealer_rejects_tampering() {
+            let sealer = tpm();
+            let mut sealed = sealer.seal(b"offline verifier").unwrap();
+            let last = sealed.len() - 1;
+            sealed[last] ^= 1;
+            assert_eq!(sealer.unseal(&sealed), Err(SealError::InvalidBlob));
+        }
+
+        #[test]
+        #[ignore = "requires a TPM; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
+        fn tpm_sealer_uses_hardware_lockout() {
+            assert!(tpm().hardware_lockout());
+        }
     }
 
     fn fixed(b: &mut [u8]) {
