@@ -1,7 +1,8 @@
 //! Offline verifier for the local password and PIN lock-screen factors.
 //!
-//! Pure: no sockets, no file I/O, no clock reads (the caller passes `now`),
-//! no TPM. The broker passes bytes in and persists the bytes
+//! Core policy and verifier logic is pure: no sockets, no file I/O, and no
+//! clock reads (the caller passes `now`). The optional `tpm` feature adds a
+//! TPM-backed [`Sealer`]. The broker passes bytes in and persists the bytes
 //! [`Verifier::to_bytes`] returns. Guesses go through [`attempt`], which asks
 //! the [`tuna_auth_lockout::Limiter`] before it spends an Argon2id hash.
 //!
@@ -38,7 +39,7 @@ const MAX_LANES: u32 = 0xFF_FFFF;
 /// Salt length in bytes.
 pub const SALT_LEN: usize = 16;
 
-/// Errors returned by the software sealer.
+/// Errors returned by a sealer.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SealError {
     /// The plaintext or sealed blob exceeds the supported size.
@@ -47,6 +48,8 @@ pub enum SealError {
     Random,
     /// The blob is malformed, uses an unknown version, or failed authentication.
     InvalidBlob,
+    /// The TPM is unavailable or rejected an operation.
+    Tpm,
 }
 
 impl fmt::Display for SealError {
@@ -55,11 +58,17 @@ impl fmt::Display for SealError {
             SealError::TooLarge => "sealed blob too large",
             SealError::Random => "could not generate sealing nonce",
             SealError::InvalidBlob => "invalid sealed blob",
+            SealError::Tpm => "TPM operation failed",
         })
     }
 }
 
 impl std::error::Error for SealError {}
+
+#[cfg(feature = "tpm")]
+mod tpm;
+#[cfg(feature = "tpm")]
+pub use tpm::TpmSealer;
 
 /// Authenticated encryption interface for offline verifier blobs.
 pub trait Sealer {
