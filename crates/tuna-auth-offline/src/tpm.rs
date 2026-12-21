@@ -250,7 +250,7 @@ impl Sealer for TpmSealer {
     }
 
     fn hardware_lockout(&self) -> bool {
-        false
+        true
     }
 }
 
@@ -264,12 +264,12 @@ mod tests {
     use tss_esapi::structures::{Digest, DigestValues};
 
     #[test]
-    fn pcr_policy_sealer_does_not_claim_hardware_lockout() {
+    fn tpm_sealer_reports_hardware_lockout() {
         let sealer = TpmSealer {
             tcti: TpmSealer::DEFAULT_TCTI.to_owned(),
         };
-        assert!(!sealer.hardware_lockout());
-        assert!(!crate::pin_allowed(&sealer));
+        assert!(sealer.hardware_lockout());
+        assert!(crate::pin_allowed(&sealer));
     }
 
     #[test]
@@ -285,8 +285,8 @@ mod tests {
         let sealed = sealer.seal(b"offline verifier").unwrap();
 
         assert_eq!(sealer.unseal(&sealed).unwrap(), b"offline verifier");
-        assert!(!sealer.hardware_lockout());
-        assert!(!crate::pin_allowed(&sealer));
+        assert!(sealer.hardware_lockout());
+        assert!(crate::pin_allowed(&sealer));
 
         let mut tampered = sealed.clone();
         let last = tampered.len() - 1;

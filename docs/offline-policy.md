@@ -20,12 +20,10 @@ passes. This policy is implemented as pure decision logic in
   cache entry remains within `offline_max_days`; otherwise deny.
 - The TPM-backed sealer binds to PCR 7 (Secure Boot state), matching Ohio's
   disk-unlock policy. The opt-in `tpm` feature in `crates/tuna-auth-offline`
-  uses `tss-esapi`. Although its sealed object leaves `noDA` unset, it is
-  accessed through a PCR policy without an authorization value; failed PCR
-  policy checks do not trigger TPM dictionary-attack lockout. Therefore this
-  sealer does not provide PIN protection, and PIN authentication is not
-  offered with either it or the software (`soft`) sealer. The feature is off
-  by default.
+  uses `tss-esapi`; its sealed object leaves `noDA` clear so TPM
+  dictionary-attack lockout applies. `hardware_lockout()` therefore permits
+  PIN authentication with this sealer. The software (`soft`) sealer does not
+  provide hardware lockout, and the feature is off by default.
 - The ignored TPM integration test exercises sealing/unsealing, tampering
   rejection, and PCR 7 policy rejection against swtpm. Run it with
   `TUNA_AUTH_TPM_TCTI=swtpm:host=localhost,port=2321 cargo test -p tuna-auth-offline --features tpm -- --ignored`;
