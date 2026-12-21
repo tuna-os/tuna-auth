@@ -18,16 +18,164 @@ use std::time::{Duration, SystemTime};
 
 use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
 use argon2::{Algorithm, Argon2, Version};
+use chacha20poly1305::aead::{Aead, Payload};
+use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use tuna_auth_lockout::{Gate, Limiter, Policy};
+use zeroize::Zeroize;
 
 /// Largest blob [`Verifier::from_bytes`] looks at.
 pub const MAX_BLOB: usize = 4096;
 /// Blob format version.
 pub const VERSION: u8 = 1;
+/// Largest sealed verifier blob.
+pub const MAX_SEALED_BLOB: usize = MAX_BLOB + 1 + 12 + 16;
+const SOFT_SEAL_VERSION: u8 = 1;
+const SOFT_SEAL_AAD: &[u8] = b"tuna-auth-offline soft sealer v1";
 /// Largest lane count Argon2 accepts (2^24 - 1).
 const MAX_LANES: u32 = 0xFF_FFFF;
 /// Salt length in bytes.
 pub const SALT_LEN: usize = 16;
+
+/// Errors returned by the software sealer.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SealError {
+    /// The plaintext or sealed blob exceeds the supported size.
+    TooLarge,
+    /// The random source failed while creating a nonce.
+    Random,
+    /// The blob is malformed, uses an unknown version, or failed authentication.
+    InvalidBlob,
+}
+
+impl fmt::Display for SealError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            SealError::TooLarge => "sealed blob too large",
+            SealError::Random => "could not generate sealing nonce",
+            SealError::InvalidBlob => "invalid sealed blob",
+        })
+    }
+}
+
+impl std::error::Error for SealError {}
+
+/// Authenticated encryption interface for offline verifier blobs.
+pub trait Sealer {
+    /// Encrypt and authenticate a verifier blob.
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError>;
+
+    /// Authenticate and decrypt a verifier blob.
+    fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError>;
+}
+
+/// Software sealer using ChaCha20-Poly1305 and a caller-managed 256-bit key.
+///
+/// Unlike a TPM-backed implementation, this only protects the blob when the
+/// key is kept separately from it. It does not provide hardware lockout.
+pub struct SoftSealer {
+    key: [u8; 32],
+}
+
+impl SoftSealer {
+    /// Create a sealer from a key supplied by the caller.
+    pub fn new(key: [u8; 32]) -> Self {
+        Self { key }
+    }
+}
+
+impl fmt::Debug for SoftSealer {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("SoftSealer").finish_non_exhaustive()
+    }
+}
+
+impl Drop for SoftSealer {
+    fn drop(&mut self) {
+        self.key.zeroize();
+    }
+}
+
+impl Sealer for SoftSealer {
+    fn seal(&self, plaintext: &[u8]) -> Result<Vec<u8>, SealError> {
+        if plaintext.len() > MAX_BLOB {
+            return Err(SealError::TooLarge);
+        }
+        let mut nonce = [0u8; 12];
+        getrandom::fill(&mut nonce).map_err(|_| SealError::Random)?;
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key));
+        let ciphertext = cipher
+            .encrypt(
+                Nonce::from_slice(&nonce),
+                Payload {
+                    msg: plaintext,
+                    aad: SOFT_SEAL_AAD,
+                },
+            )
+            .map_err(|_| SealError::InvalidBlob)?;
+        let mut sealed = Vec::with_capacity(1 + nonce.len() + ciphertext.len());
+        sealed.push(SOFT_SEAL_VERSION);
+        sealed.extend_from_slice(&nonce);
+        sealed.extend_from_slice(&ciphertext);
+        Ok(sealed)
+    }
+
+    fn unseal(&self, sealed: &[u8]) -> Result<Vec<u8>, SealError> {
+        if sealed.len() > MAX_SEALED_BLOB {
+            return Err(SealError::TooLarge);
+        }
+        if sealed.len() < 1 + 12 + 16 || sealed[0] != SOFT_SEAL_VERSION {
+            return Err(SealError::InvalidBlob);
+        }
+        let nonce = Nonce::from_slice(&sealed[1..13]);
+        let cipher = ChaCha20Poly1305::new(Key::from_slice(&self.key));
+        cipher
+            .decrypt(
+                nonce,
+                Payload {
+                    msg: &sealed[13..],
+                    aad: SOFT_SEAL_AAD,
+                },
+            )
+            .map_err(|_| SealError::InvalidBlob)
+    }
+}
+
+/// Persisted metadata for a user's offline verifier.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct OfflineCache {
+    last_verified_online: SystemTime,
+    sealed_verifier: Vec<u8>,
+}
+
+impl OfflineCache {
+    /// Create cache metadata from the last successful online check and its
+    /// sealed verifier.
+    pub fn new(last_verified_online: SystemTime, sealed_verifier: Vec<u8>) -> Self {
+        Self {
+            last_verified_online,
+            sealed_verifier,
+        }
+    }
+
+    /// Whether this cache may be used at `now`, including the exact expiry
+    /// boundary. A future timestamp fails closed.
+    pub fn is_valid_at(&self, now: SystemTime, offline_max_days: u32) -> bool {
+        now.duration_since(self.last_verified_online)
+            .is_ok_and(|age| {
+                age <= Duration::from_secs(u64::from(offline_max_days).saturating_mul(86_400))
+            })
+    }
+
+    /// Time of the last successful online check.
+    pub fn last_verified_online(&self) -> SystemTime {
+        self.last_verified_online
+    }
+
+    /// The sealed verifier blob.
+    pub fn sealed_verifier(&self) -> &[u8] {
+        &self.sealed_verifier
+    }
+}
 
 /// Which factor a verifier protects.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -426,6 +574,30 @@ mod tests {
         assert!(v.verify(b"local pw"));
         assert!(!v.verify(b"local px"));
         assert!(!v.verify(b""));
+    }
+
+    #[test]
+    fn soft_sealer_round_trips_and_rejects_tampering() {
+        let sealer = SoftSealer::new([7; 32]);
+        let sealed = sealer.seal(b"offline verifier").unwrap();
+        assert_eq!(sealer.unseal(&sealed).unwrap(), b"offline verifier");
+
+        let mut tampered = sealed;
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(sealer.unseal(&tampered), Err(SealError::InvalidBlob));
+    }
+
+    #[test]
+    fn offline_cache_expires_after_maximum_age() {
+        let checked = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let cache = OfflineCache::new(checked, vec![1, 2, 3]);
+        let within_limit = checked + Duration::from_secs(7 * 24 * 60 * 60);
+        let expired = within_limit + Duration::from_secs(1);
+
+        assert!(cache.is_valid_at(within_limit, 7));
+        assert!(!cache.is_valid_at(expired, 7));
+        assert!(!cache.is_valid_at(checked - Duration::from_secs(1), 7));
     }
 
     #[test]
