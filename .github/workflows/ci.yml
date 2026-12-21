@@ -58,6 +58,43 @@ jobs:
       - run: sudo apt-get install -y --no-install-recommends libpam0g-dev
       - run: tests/container/pamtester.sh
 
+  tpm-swtpm:
+    name: TPM sealer (swtpm)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: rustup show active-toolchain || rustup toolchain install
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - run: sudo apt-get install -y --no-install-recommends libtss2-dev swtpm swtpm-tools
+      - name: Run TPM tests against swtpm
+        env:
+          TUNA_AUTH_TPM_TCTI: swtpm:host=127.0.0.1,port=2321
+        run: |
+          mkdir -p "$RUNNER_TEMP/swtpm"
+          swtpm socket --tpm2 --tpmstate dir="$RUNNER_TEMP/swtpm" \
+            --server type=tcp,port=2321,bindaddr=127.0.0.1 \
+            --ctrl type=tcp,port=2322,bindaddr=127.0.0.1 \
+            --flags not-need-init,startup-clear &
+          swtpm_pid=$!
+          trap 'kill "$swtpm_pid"; wait "$swtpm_pid" 2>/dev/null || true' EXIT
+          ready=false
+          for attempt in $(seq 1 30); do
+            if (exec 3<>/dev/tcp/127.0.0.1/2321) 2>/dev/null; then
+              ready=true
+              break
+            fi
+            sleep 1
+          done
+          if [ "$ready" != true ]; then
+            echo "swtpm did not listen on port 2321" >&2
+            exit 1
+          fi
+          cargo clippy -p tuna-auth-offline --features tpm --all-targets --locked -- -D warnings
+          cargo test -p tuna-auth-offline --features tpm --locked -- --ignored
+
   supply-chain:
     name: cargo-deny, cargo-audit
     runs-on: ubuntu-24.04
@@ -97,7 +134,7 @@ jobs:
   # cancelled one fails the gate.
   gate:
     if: ${{ !cancelled() }}
-    needs: [rust, pamtester, supply-chain, fuzz-build]
+    needs: [rust, pamtester, tpm-swtpm, supply-chain, fuzz-build]
     runs-on: ubuntu-slim
     timeout-minutes: 5
     steps:

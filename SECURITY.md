@@ -151,9 +151,10 @@ For an outside reviewer. Each item names where to look.
       and lockout; no PIN without DA-protected TPM authorization. The PCR 7
       TPM sealer exists behind the opt-in `tpm` feature, but its PCR-only
       policy does not provide PIN-attempt lockout. PIN authentication remains
-      unavailable until that is implemented; swtpm CI coverage and broker
-      wiring (`/dev/tpmrm0` `DeviceAllow`, selecting the sealer from
-      `hsm_type`) remain. (Verifier and parameter floor:
+      unavailable until that is implemented; swtpm CI covers round-trip,
+      tampering, and PCR-policy rejection. Broker wiring (`/dev/tpmrm0`
+      `DeviceAllow`, selecting the sealer from `hsm_type`) remains. (Verifier
+      and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
       `crates/tuna-auth-lockout`.)

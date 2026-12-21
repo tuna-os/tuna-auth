@@ -255,8 +255,13 @@ impl Sealer for TpmSealer {
 }
 
 #[cfg(test)]
+#[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use tss_esapi::handles::PcrHandle;
+    use tss_esapi::interface_types::algorithm::HashingAlgorithm;
+    use tss_esapi::interface_types::session_handles::AuthSession;
+    use tss_esapi::structures::{Digest, DigestValues};
 
     #[test]
     fn pcr_policy_sealer_does_not_claim_hardware_lockout() {
@@ -265,5 +270,38 @@ mod tests {
         };
         assert!(!sealer.hardware_lockout());
         assert!(!crate::pin_allowed(&sealer));
+    }
+
+    #[test]
+    #[ignore = "requires swtpm; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
+    fn tpm_sealer_round_trip_rejects_tampering_and_enforces_pcr7() {
+        let tcti = std::env::var("TUNA_AUTH_TPM_TCTI")
+            .expect("set TUNA_AUTH_TPM_TCTI to an available TPM TCTI");
+        assert!(
+            tcti.starts_with("swtpm:"),
+            "this test extends PCR 7 and must only run against swtpm"
+        );
+        let sealer = TpmSealer::new(tcti.clone()).unwrap();
+        let sealed = sealer.seal(b"offline verifier").unwrap();
+
+        assert_eq!(sealer.unseal(&sealed).unwrap(), b"offline verifier");
+        assert!(!sealer.hardware_lockout());
+        assert!(!crate::pin_allowed(&sealer));
+
+        let mut tampered = sealed.clone();
+        let last = tampered.len() - 1;
+        tampered[last] ^= 1;
+        assert_eq!(sealer.unseal(&tampered), Err(SealError::InvalidBlob));
+
+        let mut context = Context::new(TctiNameConf::from_str(&tcti).unwrap()).unwrap();
+        let mut digests = DigestValues::new();
+        digests.set(
+            HashingAlgorithm::Sha256,
+            Digest::try_from(vec![0xa5; 32]).unwrap(),
+        );
+        context.execute_with_session(Some(AuthSession::Password), |ctx| {
+            ctx.pcr_extend(PcrHandle::Pcr7, digests).unwrap()
+        });
+        assert_eq!(sealer.unseal(&sealed), Err(SealError::InvalidBlob));
     }
 }

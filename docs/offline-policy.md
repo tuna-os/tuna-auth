@@ -26,7 +26,9 @@ passes. This policy is implemented as pure decision logic in
   sealer does not provide PIN protection, and PIN authentication is not
   offered with either it or the software (`soft`) sealer. The feature is off
   by default.
-- Run the ignored TPM integration tests against swtpm with
-  `TUNA_AUTH_TPM_TCTI=swtpm:host=localhost,port=2321 cargo test -p tuna-auth-offline --features tpm -- --ignored`.
-  Automated swtpm CI coverage and broker wiring (`/dev/tpmrm0` `DeviceAllow`
-  and selecting the sealer from `hsm_type`) remain future work.
+- The ignored TPM integration test exercises sealing/unsealing, tampering
+  rejection, and PCR 7 policy rejection against swtpm. Run it with
+  `TUNA_AUTH_TPM_TCTI=swtpm:host=localhost,port=2321 cargo test -p tuna-auth-offline --features tpm -- --ignored`;
+  it extends PCR 7, so it must only be run against swtpm. CI installs and starts
+  swtpm and runs this test. Broker wiring (`/dev/tpmrm0` `DeviceAllow` and
+  selecting the sealer from `hsm_type`) remains future work.
