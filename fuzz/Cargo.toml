@@ -10,7 +10,9 @@ cargo-fuzz = true
 
 [dependencies]
 libfuzzer-sys = "0.4"
+tuna-auth-idtoken = { path = "../crates/tuna-auth-idtoken" }
 tuna-auth-proto = { path = "../crates/tuna-auth-proto" }
+tuna-userdb = { path = "../crates/tuna-userdb" }
 
 # Its own workspace: cargo-fuzz needs nightly and sanitizer flags that the
 # main workspace must not inherit.
@@ -34,6 +36,20 @@ bench = false
 [[bin]]
 name = "frame_stream"
 path = "fuzz_targets/frame_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "idtoken_split"
+path = "fuzz_targets/idtoken_split.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "userdb_serve"
+path = "fuzz_targets/userdb_serve.rs"
 test = false
 doc = false
 bench = false
