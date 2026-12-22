@@ -163,3 +163,91 @@ fn nothing_left_is_empty() {
         .is_empty()
     );
 }
+
+// What SSSD sends and accepts: tests/fixtures/sssd/README.md.
+#[test]
+fn sssd_golden_password_request_parses() {
+    assert_eq!(
+        parse_sssd_request(&fx("sssd/sssd_ad_password")),
+        Ok(SssdRequest {
+            mechanisms: vec!["password".into()],
+            password_prompt: Some("Password".into()),
+        })
+    );
+}
+
+#[test]
+fn sssd_golden_password_reply_is_built() {
+    assert_eq!(
+        build_sssd_password_reply("placeholder-password").expose(),
+        fx("sssd/reply_sssd_ad_password").as_bytes()
+    );
+}
+
+#[test]
+fn sssd_request_keeps_priority_order_and_unknown_mechanisms() {
+    let req = r#"{"authSelection":{"mechanisms":{
+        "password":{"prompt":"Kennwort"},"retina":7,"smartcard":{},"unlisted":{}},
+        "priority":["smartcard","absent","retina","password","smartcard"]}}"#;
+    assert_eq!(
+        parse_sssd_request(req),
+        Ok(SssdRequest {
+            mechanisms: vec!["smartcard".into(), "retina".into(), "password".into()],
+            password_prompt: Some("Kennwort".into()),
+        })
+    );
+}
+
+#[test]
+fn sssd_request_without_password_has_no_prompt() {
+    let req = r#"{"authSelection":{"mechanisms":{"eidp":{}},"priority":["eidp"]}}"#;
+    let got = parse_sssd_request(req).unwrap();
+    assert_eq!(got.mechanisms, ["eidp"]);
+    assert_eq!(got.password_prompt, None);
+}
+
+#[test]
+fn sssd_malformed_requests_are_rejected() {
+    for bad in [
+        "",
+        "{",
+        "null",
+        r#"{"authSelection":3}"#,
+        r#"{"authSelection":{"priority":[]}}"#,
+        r#"{"authSelection":{"mechanisms":{}}}"#,
+        r#"{"authSelection":{"mechanisms":[],"priority":[]}}"#,
+        r#"{"authSelection":{"mechanisms":{},"priority":"password"}}"#,
+        r#"{"authSelection":{"mechanisms":{},"priority":[1]}}"#,
+        r#"{"authSelection":{"mechanisms":{"password":{}},"priority":["password"]}}"#,
+        r#"{"authSelection":{"mechanisms":{"password":{"prompt":1}},"priority":["password"]}}"#,
+    ] {
+        assert_eq!(parse_sssd_request(bad), Err(ParseError::Malformed), "{bad}");
+    }
+    let deep = "[".repeat(MAX_REQUEST_LEN);
+    assert_eq!(parse_sssd_request(&deep), Err(ParseError::Malformed));
+}
+
+#[test]
+fn sssd_request_size_limit() {
+    let mut req = fx("sssd/sssd_ad_password");
+    req.push_str(&" ".repeat(MAX_REQUEST_LEN - req.len()));
+    assert!(parse_sssd_request(&req).is_ok());
+    req.push(' ');
+    assert_eq!(parse_sssd_request(&req), Err(ParseError::TooLarge));
+}
+
+#[test]
+fn sssd_password_reply_escapes() {
+    let raw = "a\"b\\c\n\u{1}pässwörd 密🔑";
+    let reply = build_sssd_password_reply(raw);
+    let text = std::str::from_utf8(reply.expose()).unwrap();
+    assert!(text.contains(r#""a\"b\\c\n\u0001pässwörd 密🔑""#));
+    let v: Value = serde_json::from_str(text).unwrap();
+    assert_eq!(v["authSelection"]["password"]["password"], raw);
+}
+
+#[test]
+fn sssd_password_reply_debug_hides_the_password() {
+    let shown = format!("{:?}", build_sssd_password_reply("hunter2"));
+    assert!(!shown.contains("hunter2"), "{shown}");
+}

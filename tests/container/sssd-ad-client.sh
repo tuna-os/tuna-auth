@@ -367,4 +367,46 @@ page "C6: after kdestroy: the page answers 401" 401
 stop_broker
 stop_sssd
 stop sssd_kcm "$KCM"
+
+# ---- C7: the JSON that pam_sss sends to GDM for a password login, answered
+# as gnome-shell does, and compared with the golden file.
+phase "C7: GDM's JSON protocol, AD password"
+# The service GDM uses. No pam_unix: it would ask for a password itself.
+cat >/etc/pam.d/gdm-switchable-auth <<'PAM'
+auth    [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+auth    sufficient pam_sss.so forward_pass
+auth    required   pam_deny.so
+account [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+account [success=ok user_unknown=ignore default=bad] pam_sss.so
+PAM
+rm /etc/krb5.conf.d/00-c6
+sed -i 's/^krb5_ccname_template = .*/krb5_ccname_template = FILE:\/tmp\/krb5cc_%U/' /etc/sssd/sssd.conf
+# No debug_level here: from 6 on, SSSD logs the reply with the password in it.
+printf '\n[pam]\npam_json_services = gdm-switchable-auth\n' >>/etc/sssd/sssd.conf
+start_sssd
+start_broker
+
+json_login() { # NAME EXPECT(0|1) PASSWORD REQUEST_FILE
+  local out rc
+  out=$(printf '%s\n' "$3" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$ADUSER" "$4" 2>&1); rc=$?
+  # 1 is "refused after a JSON conversation"; anything else that went wrong,
+  # a time-out too, has another status.
+  if [ "$rc" = "$2" ]; then ok "$1"; else bad "$1" "exit $rc, want $2" "$out"; fi
+}
+json_login "C7: aduser logs in through the JSON protocol" 0 "$ADUSER_PW" /tmp/c7-right.json
+json_login "C7: aduser, wrong password"                   1 "wrong"      /tmp/c7-wrong.json
+if [ -s /tmp/c7-wrong.json ]; then ok "C7: wrong password: the JSON request was received"
+else bad "C7: wrong password: the JSON request was received" "no request"; fi
+
+# Byte for byte, except for one final newline. The x keeps $() from dropping
+# the others.
+text() { local t; t=$(cat "$1" && printf x); t=${t%x}; printf '%sx' "${t%$'\n'}"; }
+golden=$(text /t/sssd_ad_password.json) request=$(text /tmp/c7-right.json)
+if [ "$golden" != x ] && [ "$request" = "$golden" ]; then ok "C7: the request equals sssd_ad_password.json"
+else
+  bad "C7: the request equals sssd_ad_password.json" "it differs" \
+    "golden: ${golden%x}"$'\n'"SSSD:   ${request%x}"$'\n'"$(rpm -q sssd)"
+fi
+stop_broker
+stop_sssd
 ! grep -q '^FAIL' /tmp/results

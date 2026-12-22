@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 serde_json = "1"
+tuna-auth-proto.workspace = true
