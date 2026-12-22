@@ -9,6 +9,7 @@ repository.workspace = true
 publish.workspace = true
 
 [dependencies]
+tuna-auth-policy = { path = "../tuna-auth-policy", version = "0.1.0" }
 tuna-auth-proto.workspace = true
 zeroize.workspace = true
 rustix.workspace = true

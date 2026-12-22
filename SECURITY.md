@@ -128,7 +128,10 @@ systemd themselves.
     owner.
 11. **Enterprise users are not ours.** Users served by SSSD (FreeIPA, AD)
     are outside the broker's UID range; the broker answers `UserUnknown`
-    for them so a stack falls through to `pam_sss`.
+    for them so a stack falls through to `pam_sss`. Before each start, a
+    short root process (`ExecStartPre=+` in the unit) reads `/etc/sssd` and
+    refuses a provider domain that SSSD serves too; the broker itself never
+    reads `sssd.conf`, which can hold a bind password.
 
 ## Review checklist
 

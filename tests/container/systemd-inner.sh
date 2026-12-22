@@ -7,7 +7,9 @@ bad()  { echo "FAIL $1"; fail=$((fail+1)); }
 check() { # NAME EXPECT(0|1) INPUT ARGS...
   local name=$1 want=$2 input=$3; shift 3
   local out rc
-  out=$(printf '%s\n' "$input" | pamtester "$@" 2>&1); rc=$?
+  out=$(printf '%s\n' "$input" | timeout -k 5 60 pamtester "$@" 2>&1); rc=$?
+  # A timeout is never the expected answer.
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then bad "$name (timed out)"; return; fi
   [ "$rc" -ne 0 ] && rc=1
   if [ "$rc" = "$want" ]; then ok "$name"; else bad "$name (exit $rc, want $want)"; echo "$out" | sed 's/^/     /'; fi
 }
@@ -73,6 +75,44 @@ awk -v s="$score" 'BEGIN{exit !(s != "" && s+0 <= 2.0)}' && ok "exposure <= 2.0 
 systemctl stop tuna-idbroker.service
 check "broker stopped: socket restarts it" 1 "x" tuna-direct mallory authenticate
 systemctl is-active -q tuna-idbroker.service && ok "restarted on demand" || bad "restarted on demand"
+
+# One owner per domain: the unit's pre-start check reads sssd.conf as root,
+# which the broker's own user cannot, and refuses a domain SSSD serves too.
+in_journal() { # PATTERN: within 5 s, as journald may lag behind
+  for _ in $(seq 10); do
+    journalctl -u tuna-idbroker --no-pager -o cat | grep "$1" >/dev/null && return
+    sleep 0.5
+  done
+  return 1
+}
+sssd_serves() { # DOMAIN
+  (umask 077; printf '[sssd]\ndomains = %s\n' "$1" >/etc/sssd/sssd.conf)
+}
+mkdir -p /etc/sssd
+sssd_serves example.org
+st=$(stat -c '%U %a' /etc/sssd/sssd.conf)
+[ "$st" = "root 600" ] && ok "sssd.conf is root 0600" || bad "sssd.conf mode: $st"
+systemctl stop tuna-idbroker.service
+timeout 60 systemctl start tuna-idbroker.service 2>/dev/null; rc=$?
+[ "$rc" -ne 0 ] && [ "$rc" -ne 124 ] && ok "domain also in SSSD: start refused" || bad "domain also in SSSD: start refused (exit $rc)"
+in_journal 'also owned by SSSD.*example\.org' && ok "journal names the domain" || bad "journal names the domain"
+# Restart=on-failure tries again until the start limit. Settled: failed twice
+# in a row, further apart than RestartSec.
+settled=false
+for _ in $(seq 30); do
+  if systemctl is-failed -q tuna-idbroker.service && sleep 1 && systemctl is-failed -q tuna-idbroker.service; then settled=true; break; fi
+  sleep 0.5
+done
+[ "$settled" = true ] && ok "refused broker settles in failed" || bad "refused broker settles in failed"
+systemctl show -p Id,ActiveState,SubState,Result tuna-idbroker.service tuna-idbroker-pam.socket | sed 's/^/     /'
+check "broker refused: local user logs in" 0 "bobpw" tuna-only localbob authenticate acct_mgmt
+
+sssd_serves ad.example.test
+systemctl reset-failed tuna-idbroker.service tuna-idbroker-pam.socket
+timeout 60 systemctl start tuna-idbroker-pam.socket tuna-idbroker.service
+systemctl is-active -q tuna-idbroker.service && ok "other domain in SSSD: broker starts" || bad "other domain in SSSD: broker starts"
+check "other domain in SSSD: stranger" 1 "x" tuna-direct trudy authenticate
+in_journal 'user="trudy" -> UserUnknown' && ok "other domain in SSSD: UserUnknown" || bad "other domain in SSSD: UserUnknown"
 
 echo "--- broker journal"; journalctl -u tuna-idbroker --no-pager -o cat | tail -12
 echo "systemd: $pass passed, $fail failed"

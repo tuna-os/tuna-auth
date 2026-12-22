@@ -21,12 +21,12 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 | `pam_tuna.so` ([crates/pam_tuna](crates/pam_tuna)) | root, inside GDM's worker, `sudo`, `login` | Relays the PAM conversation to the broker over a root-only Unix socket. No network, no parsing beyond fixed framing. Fails closed. |
 | `tuna-auth-proto` ([crates/tuna-auth-proto](crates/tuna-auth-proto)) | — | The versioned, length-prefixed wire protocol both sides speak. Fuzzed. |
 | `tuna-auth-policy` ([crates/tuna-auth-policy](crates/tuna-auth-policy)) | — | Pure allowlist and admin (`wheel`) rule evaluation: owner, user, domain, `hd`, group, plus `wheel` membership records for userdb `GetMemberships`. No I/O. |
-| `tuna-idbroker` (planned) | its own user, sandboxed | OIDC device and browser flows, the Matrix device grant plus `whoami`, ID-token checks, the allowlist, the offline cache, and users through the systemd userdb varlink API (no NSS module). Takes allowlist, admin and `GetMemberships` decisions from [`tuna-auth-policy`](crates/tuna-auth-policy/README.md). |
+| `tuna-idbroker` ([crates/tuna-idbroker](crates/tuna-idbroker)) | its own user, sandboxed | A skeleton without sign-in backends yet: it reads its configuration, serves the PAM socket and answers "unknown user" for everyone it does not own. Planned: OIDC device and browser flows, the Matrix device grant plus `whoami`, ID-token checks, the allowlist, the offline cache, and users through the systemd userdb varlink API (no NSS module). Takes allowlist, admin and `GetMemberships` decisions from [`tuna-auth-policy`](crates/tuna-auth-policy/README.md). |
 | `tuna-idtasks` ([crates/tuna-idtasks](crates/tuna-idtasks)) | root, tiny | Creates plain user home directories from `/etc/skel` (`0700`, `(uid, uid)`, SELinux `restorecon`). Nothing else. |
 
 Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered by `credentialsd` plus the Credential portal, not by this repo (status: decided, not shipped).
 
-Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, with a scripted broker; the FreeIPA runs and those with the real broker are not done yet.
+Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. The FreeIPA runs, Kerberos SSO, the GDM prompts and the broker's own user database are not done yet.
 
 The login prompt uses the `authSelection` JSON on GDM's
 `gdm-switchable-auth` service, the format SSSD defined and gnome-shell 51

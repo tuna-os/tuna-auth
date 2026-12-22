@@ -44,7 +44,8 @@ jobs:
           if [ "$EVENT" = pull_request ]; then
             # HEAD is the merge commit; its first parent is the base branch.
             changed=$(git diff --name-only HEAD^1 HEAD -- crates/pam_tuna \
-              crates/tuna-auth-proto tests/container .github/workflows/sssd.yml \
+              crates/tuna-auth-proto crates/tuna-idbroker \
+              crates/tuna-auth-policy tests/container .github/workflows/sssd.yml \
               Cargo.toml Cargo.lock rust-toolchain.toml)
             echo "${changed:-nothing relevant changed}"
             [ -n "$changed" ] || run=false

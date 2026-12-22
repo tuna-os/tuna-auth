@@ -1,7 +1,7 @@
 //! C5: one owner per domain. Refuse a provider domain that SSSD also owns.
 //!
-//! Pure: the caller reads `/etc/sssd/sssd.conf` (a missing file is the empty
-//! string) and passes the text. Parsing is lenient on purpose: lines it does
+//! Pure: the caller (the broker's pre-start check) reads `/etc/sssd/sssd.conf`
+//! and `conf.d/*.conf`, and passes the text of one file at a time. Parsing is lenient on purpose: lines it does
 //! not understand are skipped, never fatal, so a half-written sssd.conf cannot
 //! stop the broker for a reason unrelated to overlap.
 
@@ -74,8 +74,8 @@ pub fn sssd_domains(sssd_conf: &str) -> BTreeSet<String> {
 }
 
 /// Errors, naming every provider domain that equals an SSSD domain or realm.
-/// Comparison ignores case and a trailing dot. The broker must call this at
-/// start-up and refuse to start on `Err`.
+/// Comparison ignores case and a trailing dot. The broker's pre-start check
+/// calls this, and the broker does not start on `Err`.
 pub fn check_sssd_overlap<S: AsRef<str>>(
     sssd_conf: &str,
     provider_domains: &[S],
