@@ -2,7 +2,8 @@
 # pam_tuna.so beside a real SSSD joined to a real, throwaway Samba AD domain:
 # the Samba AD part of docs/test-plan-sssd.md (C1, C2, C3, and the SSSD half
 # of C4 and C8), against the scripted test broker; then C1, C3 and C5 with
-# tuna-idbroker itself.
+# tuna-idbroker itself; then C6, Kerberos SSO through KCM and SPNEGO, with the
+# scripted broker again and a web page on the domain controller.
 #
 #   tests/container/sssd-ad.sh [TARGET_DIR]
 #

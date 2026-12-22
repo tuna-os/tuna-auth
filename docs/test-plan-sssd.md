@@ -112,11 +112,20 @@ Then, with the real `tuna-idbroker` and a provider for `example.org`:
 - C5: `--check-config --sssd-dir /etc/sssd` accepts `example.org`, and refuses
   and names `ad.tunatest.lan` when the provider owns that instead.
 
+Last, with `scripted_broker` again, SSSD's cache switched to `KCM:`, and a web
+page on the DC that takes Negotiate only:
+
+- C6: the page answers `401` to `aduser` before the login. After it, `klist`
+  shows the TGT in the `KCM:` cache, the page answers `200` without a password,
+  and `klist` lists its `HTTP/web.ad.tunatest.lan` ticket. A login of the broker
+  user `alice` leaves that cache as it was. After `kdestroy` the page answers
+  `401` again. `sssd_kcm` runs without its systemd units; `curl` only, no browser.
+
 `tests/container/systemd.sh` (the `systemd` job of `ci.yml`) covers the rest of
 C5 with the real units and a made-up `sssd.conf`, without SSSD: see
 [C5](#c5-one-owner-per-domain).
 
-Not covered: FreeIPA, C6, C7, C2's measurement with the real broker, its sign-in
+Not covered: FreeIPA (also for C6), C7, C2's measurement with the real broker, its sign-in
 backends, and its user database (its half of C4 and C8). The last two do not
 exist yet.
 
@@ -306,6 +315,6 @@ leaves directory lookups working, and vice versa.
 | C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`) |
 | C4 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Samba AD: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
-| C6 | not run | not run | | |
+| C6 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
 | C7 | not run | not run | | |
 | C8 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
