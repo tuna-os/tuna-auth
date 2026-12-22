@@ -2,9 +2,9 @@
 //!
 //! [`Conversation`] joins `tuna-auth-selection` (what to offer, the
 //! `authSelection` JSON), `tuna-auth-deviceflow` (the `eidp` poller),
-//! `tuna-auth-offline` (Argon2id verifier) and `tuna-auth-lockout` (rate
-//! limit). It does no I/O: no sockets, no HTTP, no PAM FFI, no clock (the
-//! caller passes `now`), no TPM. Passkey assertions are not verified here
+//! `tuna-auth-offline` (the outcome of an offline check). It does no I/O: no
+//! sockets, no files, no HTTP, no PAM FFI, no clock (the caller passes `now`),
+//! no TPM. It never sees a password or PIN. Passkey assertions are not verified here
 //! (see `docs/passkeys.md`); passkey is never offered.
 //!
 //! Flow:
@@ -14,7 +14,10 @@
 //! 2. [`Conversation::on_reply`] takes the `authSelection` reply. It only
 //!    names the chosen mechanism, so the result is [`Outcome::NeedSecret`]
 //!    (password/PIN) or [`Outcome::Pending`] (eidp).
-//! 3. [`Conversation::on_secret`] checks the secret, lockout gate first.
+//! 3. [`Conversation::on_secret`] has the secret checked by the caller's
+//!    callback and maps the result to a verdict. The broker implements the
+//!    callback with `tuna_auth_offline::OfflineAuth::check`, which applies the
+//!    offline policy, the lockout and the sealer to the stored record.
 //!    [`Conversation::on_token_response`] feeds token-endpoint bodies.
 //!
 //! A token is never `Success`: it comes back as
@@ -25,8 +28,7 @@ use std::fmt;
 use std::time::SystemTime;
 
 use tuna_auth_deviceflow::{DeviceAuthorization, PollOutcome, Poller};
-use tuna_auth_lockout::Limiter;
-use tuna_auth_offline::{Attempt, Verifier, attempt};
+use tuna_auth_offline::{CheckOutcome, Factor};
 use tuna_auth_proto::Verdict;
 use tuna_auth_selection::{
     Context, Mechanism, Role, UserKind, build_request, offer_for_service, parse_reply,
@@ -41,10 +43,11 @@ pub struct Config {
     pub context: Context,
     /// Local or IdP user.
     pub user_kind: UserKind,
-    /// Enrolled offline password.
-    pub password: Option<Verifier>,
-    /// Enrolled offline PIN. The caller must only enroll it with a TPM.
-    pub pin: Option<Verifier>,
+    /// Whether an offline password is enrolled (`OfflineAuth::enrolled`).
+    pub password: bool,
+    /// Whether an offline PIN is enrolled and usable, which needs a TPM
+    /// (`OfflineAuth::enrolled`).
+    pub pin: bool,
     /// Device authorization for online login.
     pub device: Option<DeviceAuthorization>,
 }
@@ -147,7 +150,7 @@ impl Conversation {
                 "Log In",
             ));
         }
-        if self.cfg.password.is_some() || self.cfg.pin.is_some() {
+        if self.cfg.password || self.cfg.pin {
             mechs.push(Mechanism::Password {
                 name: "Password".into(),
                 init_prompt: "Password".into(),
@@ -203,22 +206,36 @@ impl Conversation {
         }
     }
 
-    /// Check the typed password or PIN. The lockout gate runs first; a
-    /// refused gate means no Argon2. The password verifier is used if one is
-    /// enrolled, else the PIN verifier.
-    pub fn on_secret(&mut self, now: SystemTime, secret: &[u8], limiter: &mut Limiter) -> Outcome {
+    /// Have the typed password or PIN checked. `check` gets the factor to
+    /// check: the password if one is enrolled, else the PIN. The broker
+    /// implements it with `OfflineAuth::check`, which has the secret and the
+    /// clock.
+    ///
+    /// `check` is called at most once, and not at all unless a secret was
+    /// asked for. A failed password is never retried as a PIN: that would
+    /// spend the TPM's lockout attempts.
+    pub fn on_secret(&mut self, check: impl FnOnce(Factor) -> CheckOutcome) -> Outcome {
         if !matches!(self.state, State::AwaitSecret) {
             return self.finish(FAIL);
         }
-        let Some(v) = self.cfg.password.as_ref().or(self.cfg.pin.as_ref()) else {
+        let factor = if self.cfg.password {
+            Factor::Password
+        } else if self.cfg.pin {
+            Factor::Pin
+        } else {
             return self.finish(FAIL);
         };
-        let out = match attempt(limiter, v, secret, now) {
-            Attempt::Success => Outcome::Done(Verdict::Success),
-            Attempt::Failure | Attempt::Wait(_) => FAIL,
-            Attempt::Locked(_) => Outcome::Done(Verdict::MaxTries),
+        // No wildcard: a new outcome must be given a verdict here.
+        let verdict = match check(factor) {
+            CheckOutcome::Success => Verdict::Success,
+            CheckOutcome::WrongSecret | CheckOutcome::Wait(_) => Verdict::AuthErr,
+            CheckOutcome::Locked(_) => Verdict::MaxTries,
+            CheckOutcome::Denied | CheckOutcome::DeniedAndInvalidated => Verdict::PermDenied,
+            CheckOutcome::UseOnline | CheckOutcome::NotEnrolled | CheckOutcome::Unavailable => {
+                Verdict::AuthErr
+            }
         };
-        self.finish(out)
+        self.finish(Outcome::Done(verdict))
     }
 
     /// When to poll the token endpoint next, while an online flow runs.

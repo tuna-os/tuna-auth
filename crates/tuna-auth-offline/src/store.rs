@@ -80,6 +80,15 @@ impl From<io::Error> for StoreError {
     }
 }
 
+/// Which factors a user's record holds. No record means neither.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct Enrolled {
+    /// A local password.
+    pub password: bool,
+    /// A PIN.
+    pub pin: bool,
+}
+
 /// Where a test makes [`OfflineStore::write`] fail.
 #[cfg(test)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -112,6 +121,18 @@ impl OfflineStore {
             dir,
             #[cfg(test)]
             fail_at: None,
+        })
+    }
+
+    /// Which factors the stored record holds, whether or not the sealer in
+    /// use can open them. Changes nothing. A damaged or unsafe record is an
+    /// error.
+    pub fn enrolled(&self, uid: u32) -> Result<Enrolled, StoreError> {
+        let _lock = self.lock()?;
+        let record = self.load(uid)?;
+        Ok(Enrolled {
+            password: record.as_ref().is_some_and(OfflineRecord::has_password),
+            pin: record.as_ref().is_some_and(OfflineRecord::has_pin),
         })
     }
 

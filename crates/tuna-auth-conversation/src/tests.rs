@@ -1,13 +1,6 @@
 use super::*;
 use std::time::{Duration, UNIX_EPOCH};
 use tuna_auth_deviceflow::parse_device_authorization;
-use tuna_auth_offline::{Factor, Floor, Params};
-
-const TINY: Floor = Floor {
-    m_kib: 8,
-    t: 1,
-    p: 1,
-};
 
 fn golden(name: &str) -> String {
     let p = format!(
@@ -15,11 +8,6 @@ fn golden(name: &str) -> String {
         env!("CARGO_MANIFEST_DIR")
     );
     std::fs::read_to_string(p).unwrap().trim_end().to_owned()
-}
-
-fn verifier(secret: &[u8]) -> Verifier {
-    let p = Params::new_with_floor(8, 1, 1, &TINY).unwrap();
-    Verifier::enroll(secret, Factor::Password, p, |b| b.fill(7)).unwrap()
 }
 
 fn device() -> DeviceAuthorization {
@@ -34,8 +22,8 @@ fn cfg(context: Context, kind: UserKind, pw: bool, dev: bool) -> Config {
         service: "gdm-switchable-auth".into(),
         context,
         user_kind: kind,
-        password: pw.then(|| verifier(b"local pw")),
-        pin: None,
+        password: pw,
+        pin: false,
         device: dev.then(device),
     }
 }
@@ -75,43 +63,63 @@ fn empty_offer_falls_through() {
     assert_eq!(o.verdict(), Some(Verdict::AuthInfoUnavail));
 }
 
-#[test]
-fn password_success_and_failure() {
-    let mut l = Limiter::new();
-    let mut c = Conversation::new(cfg(Context::Unlock, UserKind::Idp, true, false));
-    c.start(t(0));
+/// A conversation that waits for the secret.
+fn awaiting_secret(password: bool, pin: bool) -> Conversation {
+    let mut c = Conversation::new(Config {
+        pin,
+        ..cfg(Context::Unlock, UserKind::Idp, password, false)
+    });
+    assert_eq!(c.start(t(0)), Outcome::Prompt(golden("password")));
     assert_eq!(c.on_reply(REPLY_PW), Outcome::NeedSecret(Role::Password));
-    assert_eq!(
-        c.on_secret(t(1), b"local pw", &mut l),
-        Outcome::Done(Verdict::Success)
-    );
-
-    let mut l = Limiter::new();
-    let mut c = Conversation::new(cfg(Context::Unlock, UserKind::Idp, true, false));
-    c.start(t(0));
-    c.on_reply(REPLY_PW);
-    assert_eq!(
-        c.on_secret(t(1), b"nope", &mut l),
-        Outcome::Done(Verdict::AuthErr)
-    );
-    assert_eq!(l.failures, 1);
+    c
 }
 
 #[test]
-fn locked_limiter_skips_argon2() {
-    let mut l = Limiter::new();
-    l.locked = true;
-    l.not_before = Some(t(10_000));
-    let mut c = Conversation::new(cfg(Context::Unlock, UserKind::Idp, true, false));
-    c.start(t(0));
-    c.on_reply(REPLY_PW);
-    // Correct secret, but the gate refuses: never Success, nothing recorded.
-    let before = l;
-    assert_eq!(
-        c.on_secret(t(1), b"local pw", &mut l),
-        Outcome::Done(Verdict::MaxTries)
-    );
-    assert_eq!(l, before);
+fn every_check_outcome_has_its_verdict() {
+    let left = Duration::from_secs(2);
+    for (outcome, verdict) in [
+        (CheckOutcome::Success, Verdict::Success),
+        (CheckOutcome::WrongSecret, Verdict::AuthErr),
+        (CheckOutcome::Wait(left), Verdict::AuthErr),
+        (CheckOutcome::Locked(Some(left)), Verdict::MaxTries),
+        (CheckOutcome::Locked(None), Verdict::MaxTries),
+        (CheckOutcome::UseOnline, Verdict::AuthErr),
+        (CheckOutcome::Denied, Verdict::PermDenied),
+        (CheckOutcome::DeniedAndInvalidated, Verdict::PermDenied),
+        (CheckOutcome::NotEnrolled, Verdict::AuthErr),
+        (CheckOutcome::Unavailable, Verdict::AuthErr),
+    ] {
+        let mut c = awaiting_secret(true, false);
+        assert_eq!(
+            c.on_secret(|_| outcome),
+            Outcome::Done(verdict),
+            "{outcome:?}"
+        );
+    }
+}
+
+#[test]
+fn one_factor_is_checked_once_password_first() {
+    for (password, pin, expected) in [
+        (true, false, Factor::Password),
+        (true, true, Factor::Password),
+        (false, true, Factor::Pin),
+    ] {
+        let mut asked = Vec::new();
+        let mut c = awaiting_secret(password, pin);
+        let out = c.on_secret(|factor| {
+            asked.push(factor);
+            CheckOutcome::WrongSecret
+        });
+        assert_eq!(out, Outcome::Done(Verdict::AuthErr));
+        assert_eq!(asked, [expected]);
+        // The conversation is over: a second secret is not checked.
+        assert_eq!(c.on_secret(not_called), Outcome::Done(Verdict::AuthErr));
+    }
+}
+
+fn not_called(_: Factor) -> CheckOutcome {
+    panic!("secret checked out of order")
 }
 
 #[test]
@@ -134,23 +142,24 @@ fn unoffered_and_malformed_never_succeed() {
             "{reply}"
         );
     }
-    // Out of order calls.
-    let mut l = Limiter::new();
+    // Out of order calls never reach the check.
     let mut c = Conversation::new(cfg(Context::Unlock, UserKind::Idp, true, false));
-    assert_eq!(
-        c.on_secret(t(0), b"local pw", &mut l),
-        Outcome::Done(Verdict::AuthErr)
-    );
+    assert_eq!(c.on_secret(not_called), Outcome::Done(Verdict::AuthErr));
     let mut c = Conversation::new(cfg(Context::Unlock, UserKind::Idp, true, false));
     c.start(t(0));
-    assert_eq!(
-        c.on_secret(t(0), b"local pw", &mut l),
-        Outcome::Done(Verdict::AuthErr)
-    );
+    assert_eq!(c.on_secret(not_called), Outcome::Done(Verdict::AuthErr));
     assert_eq!(
         c.on_token_response(t(0), b"{}"),
         Outcome::Done(Verdict::AuthErr)
     );
+}
+
+#[test]
+fn secret_during_the_online_flow_is_not_checked() {
+    let mut c = Conversation::new(cfg(Context::Greeter, UserKind::Idp, true, true));
+    c.start(t(0));
+    assert_eq!(c.on_reply(REPLY_EIDP), Outcome::Pending(t(5)));
+    assert_eq!(c.on_secret(not_called), Outcome::Done(Verdict::AuthErr));
 }
 
 #[test]

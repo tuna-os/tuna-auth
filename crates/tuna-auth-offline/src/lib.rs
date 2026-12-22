@@ -8,7 +8,8 @@
 //! the [`tuna_auth_lockout::Limiter`] before it spends an Argon2id hash.
 //! [`OfflineRecord`] joins these into the per-user state the broker stores,
 //! with enrolment and the password and PIN checks, and [`OfflineStore`] keeps
-//! it on disk.
+//! it on disk. [`OfflineAuth`] pairs that store with the configured sealer; it
+//! is what the broker calls.
 //!
 //! Blob layout: `[version: u8][factor: u8][PHC string, UTF-8]`. Only
 //! Argon2id v19 with parameters at or above the [`Floor`] is accepted.
@@ -84,8 +85,10 @@ mod record;
 pub use record::{
     CheckOutcome, EnrollError, HsmType, OfflineRecord, OfflineSealer, RecordError, SealerError,
 };
+mod service;
+pub use service::{OfflineAuth, OfflineAuthError};
 mod store;
-pub use store::{OfflineStore, StoreError};
+pub use store::{Enrolled, OfflineStore, StoreError};
 #[cfg(feature = "tpm")]
 mod tpm;
 #[cfg(feature = "tpm")]
