@@ -161,8 +161,10 @@ impl Broker {
             };
             self.decide(&begin, &mut conv)?
         };
+        // `{:?}` escapes control characters: whoever types the name must not
+        // be able to add log lines.
         log::info(&format!(
-            "{:?} service={} user={} -> {verdict:?}",
+            "{:?} service={:?} user={:?} -> {verdict:?}",
             begin.op, begin.service, begin.user
         ));
         proto::write_frame(stream, &BrokerMsg::Verdict(verdict).encode()?)?;
