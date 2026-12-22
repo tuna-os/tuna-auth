@@ -1,0 +1,15 @@
+[package]
+name = "tuna-userdb"
+description = "UID allocator and io.systemd.UserDatabase user records for IdP users"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+tuna-auth-policy = { path = "../tuna-auth-policy", version = "0.1.0" }

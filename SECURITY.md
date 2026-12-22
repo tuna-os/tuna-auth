@@ -28,6 +28,9 @@ reviewer.
    record could grant `wheel` (admin) membership.
 5. **The provider and allowlist configuration**, which decides who may log
    in at all.
+   The only path for editing it is the polkit action
+   `org.tunaos.auth.manage-config` (`data/polkit-1/`).
+   The rules are evaluated by `crates/tuna-auth-policy`.
 
 ### Trust boundaries
 
@@ -154,7 +157,31 @@ For an outside reviewer. Each item names where to look.
       for everything else; no record can claim a UID or name that already
       exists elsewhere (local, homed, SSSD).
 - [ ] Offline cache: Argon2id parameters; TPM sealing policy; rate limit
-      and lockout; no PIN without a TPM.
+      and lockout; no PIN without DA-protected TPM authorization. The opt-in
+      `tpm` feature seals to PCR 7; `seal_with_pin` also binds the PIN as the
+      sealed object's authorization value (`PolicyPCR` plus
+      `PolicyAuthValue`), so the TPM's dictionary-attack lockout counts PIN
+      failures, and a lockout leaves the local password usable. swtpm CI covers
+      round-trip, tampering, PCR-policy rejection and lockout. The layer
+      the broker will call exists (`crates/tuna-auth-offline/src/record.rs`):
+      sealer selection without fallback to software, the per-user record,
+      enrolment and checks. The record's timestamp and limiter counters are
+      not authenticated; they rely on the broker's private state directory.
+      `crates/tuna-auth-offline/src/store.rs` stores the record there,
+      atomically and before a check's outcome is returned; it does not protect
+      against someone who can write there or restore an old copy.
+      What remains is calling it from `tuna-idbroker`, the `hsm_type` config
+      key, and the `/dev/tpmrm0` `DeviceAllow`.
+      Nothing is enabled in any image. (Verifier and parameter floor:
+      `crates/tuna-auth-offline`; offline-access decisions:
+      [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
+      `crates/tuna-auth-lockout`.)
+- [ ] Conversation driver (offer, lock-screen filter, device-flow tokens never
+      `Success`): `crates/tuna-auth-conversation`. It verifies no secret
+      itself: `on_secret` calls the broker's callback at most once and maps
+      every outcome to a verdict. The callback must be `OfflineAuth::check`
+      (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
+      policy, the lockout and the sealer to the stored record.
 - [ ] The systemd unit's sandboxing (`systemd-analyze security`), and
       that the socket unit keeps the PAM socket root-only.
 - [ ] Configuration: strict parsing (unknown keys are errors), no

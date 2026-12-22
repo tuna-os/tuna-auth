@@ -1,0 +1,273 @@
+//! One I/O-free login/unlock conversation, for the future `tuna-idbroker`.
+//!
+//! [`Conversation`] joins `tuna-auth-selection` (what to offer, the
+//! `authSelection` JSON), `tuna-auth-deviceflow` (the `eidp` poller),
+//! `tuna-auth-offline` (the outcome of an offline check). It does no I/O: no
+//! sockets, no files, no HTTP, no PAM FFI, no clock (the caller passes `now`),
+//! no TPM. It never sees a password or PIN. Passkey assertions are not verified here
+//! (see `docs/passkeys.md`); passkey is never offered.
+//!
+//! Flow:
+//! 1. [`Conversation::start`] returns [`Outcome::Prompt`] (the JSON for
+//!    `GDM_CUSTOM_JSON`) or [`Outcome::Fallthrough`] when nothing may be
+//!    offered, so the PAM stack falls through to `pam_unix`.
+//! 2. [`Conversation::on_reply`] takes the `authSelection` reply. It only
+//!    names the chosen mechanism, so the result is [`Outcome::NeedSecret`]
+//!    (password/PIN) or [`Outcome::Pending`] (eidp).
+//! 3. [`Conversation::on_secret`] has the secret checked by the caller's
+//!    callback and maps the result to a verdict. The broker implements the
+//!    callback with `tuna_auth_offline::OfflineAuth::check`, which applies the
+//!    offline policy, the lockout and the sealer to the stored record.
+//!    [`Conversation::on_token_response`] feeds token-endpoint bodies.
+//!
+//! A token is never `Success`: it comes back as
+//! [`Outcome::NeedsIdTokenValidation`] and the broker validates it.
+//! Anything unexpected is `AuthErr`, never `Success`.
+
+use std::fmt;
+use std::time::SystemTime;
+
+use tuna_auth_deviceflow::{DeviceAuthorization, PollOutcome, Poller};
+use tuna_auth_offline::{CheckOutcome, Factor};
+use tuna_auth_proto::Verdict;
+use tuna_auth_selection::{
+    Context, Mechanism, Role, UserKind, build_request, offer_for_service, parse_reply,
+};
+
+/// Everything a conversation is built from.
+#[derive(Debug)]
+pub struct Config {
+    /// PAM service name.
+    pub service: String,
+    /// Greeter or unlock. Passed by the caller, never sniffed.
+    pub context: Context,
+    /// Local or IdP user.
+    pub user_kind: UserKind,
+    /// Whether an offline password is enrolled (`OfflineAuth::enrolled`).
+    pub password: bool,
+    /// Whether an offline PIN is enrolled and usable, which needs a TPM
+    /// (`OfflineAuth::enrolled`).
+    pub pin: bool,
+    /// Device authorization for online login.
+    pub device: Option<DeviceAuthorization>,
+}
+
+/// What the broker does next.
+#[derive(Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Send this `authSelection` JSON as the `GDM_CUSTOM_JSON` prompt.
+    Prompt(String),
+    /// Nothing may be offered; answer `AuthInfoUnavail` so the stack falls
+    /// through.
+    Fallthrough,
+    /// Ask for the secret of this mechanism, then call `on_secret`.
+    NeedSecret(Role),
+    /// Online flow running; poll the token endpoint at this time.
+    Pending(SystemTime),
+    /// The user approved. Tokens are unvalidated; the broker must validate
+    /// the ID token before it answers `Success`.
+    NeedsIdTokenValidation {
+        /// Raw access token.
+        access_token: String,
+        /// Raw ID token, if sent.
+        id_token: Option<String>,
+    },
+    /// Final answer for PAM.
+    Done(Verdict),
+}
+
+impl Outcome {
+    /// The verdict this outcome maps to, if it is final. Tokens are not.
+    pub fn verdict(&self) -> Option<Verdict> {
+        match self {
+            Outcome::Fallthrough => Some(Verdict::AuthInfoUnavail),
+            Outcome::Done(v) => Some(*v),
+            _ => None,
+        }
+    }
+}
+
+impl fmt::Debug for Outcome {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Outcome::Prompt(p) => f.debug_tuple("Prompt").field(p).finish(),
+            Outcome::Fallthrough => f.write_str("Fallthrough"),
+            Outcome::NeedSecret(r) => f.debug_tuple("NeedSecret").field(r).finish(),
+            Outcome::Pending(t) => f.debug_tuple("Pending").field(t).finish(),
+            Outcome::NeedsIdTokenValidation { .. } => {
+                f.write_str("NeedsIdTokenValidation(<redacted>)")
+            }
+            Outcome::Done(v) => f.debug_tuple("Done").field(v).finish(),
+        }
+    }
+}
+
+#[derive(Debug)]
+enum State {
+    New,
+    Offered(Vec<Role>),
+    AwaitSecret,
+    Polling,
+    Finished,
+}
+
+/// The state machine.
+#[derive(Debug)]
+pub struct Conversation {
+    cfg: Config,
+    state: State,
+    poller: Option<Poller>,
+}
+
+const FAIL: Outcome = Outcome::Done(Verdict::AuthErr);
+
+impl Conversation {
+    /// New conversation; call [`start`](Self::start) first.
+    pub fn new(cfg: Config) -> Self {
+        Conversation {
+            cfg,
+            state: State::New,
+            poller: None,
+        }
+    }
+
+    fn finish(&mut self, o: Outcome) -> Outcome {
+        self.state = State::Finished;
+        o
+    }
+
+    /// Choose the mechanisms and build the request. `now` starts the device
+    /// code's lifetime.
+    pub fn start(&mut self, now: SystemTime) -> Outcome {
+        if !matches!(self.state, State::New) {
+            return self.finish(FAIL);
+        }
+        let mut mechs = Vec::new();
+        if let Some(d) = &self.cfg.device {
+            mechs.push(d.eidp_mechanism(
+                "Web Login",
+                "Log in online with another device",
+                "Log In",
+            ));
+        }
+        if self.cfg.password || self.cfg.pin {
+            mechs.push(Mechanism::Password {
+                name: "Password".into(),
+                init_prompt: "Password".into(),
+                selectable: true,
+            });
+        }
+        let mechs = offer_for_service(
+            &self.cfg.service,
+            self.cfg.user_kind,
+            self.cfg.context,
+            mechs,
+        );
+        if mechs.is_empty() {
+            return self.finish(Outcome::Fallthrough);
+        }
+        if let (Some(d), true) = (
+            &self.cfg.device,
+            mechs.iter().any(|m| m.role() == Role::Eidp),
+        ) {
+            self.poller = Some(Poller::new(d, now));
+        }
+        let json = build_request(&mechs);
+        self.state = State::Offered(mechs.iter().map(Mechanism::role).collect());
+        Outcome::Prompt(json)
+    }
+
+    /// Handle the `authSelection` reply. An unparsable reply, a status other
+    /// than `Ok`, or a mechanism that was not offered is `AuthErr`.
+    pub fn on_reply(&mut self, reply_json: &str) -> Outcome {
+        let State::Offered(offered) = &self.state else {
+            return self.finish(FAIL);
+        };
+        let Ok(reply) = parse_reply(reply_json) else {
+            return self.finish(FAIL);
+        };
+        let Some(role) = reply.selected else {
+            return self.finish(FAIL);
+        };
+        if reply.status != "Ok" || !offered.contains(&role) {
+            return self.finish(FAIL);
+        }
+        match (role, &self.poller) {
+            (Role::Password, _) => {
+                self.state = State::AwaitSecret;
+                Outcome::NeedSecret(Role::Password)
+            }
+            (Role::Eidp, Some(p)) => {
+                let at = p.next_poll_at();
+                self.state = State::Polling;
+                Outcome::Pending(at)
+            }
+            _ => self.finish(FAIL),
+        }
+    }
+
+    /// Have the typed password or PIN checked. `check` gets the factor to
+    /// check: the password if one is enrolled, else the PIN. The broker
+    /// implements it with `OfflineAuth::check`, which has the secret and the
+    /// clock.
+    ///
+    /// `check` is called at most once, and not at all unless a secret was
+    /// asked for. A failed password is never retried as a PIN: that would
+    /// spend the TPM's lockout attempts.
+    pub fn on_secret(&mut self, check: impl FnOnce(Factor) -> CheckOutcome) -> Outcome {
+        if !matches!(self.state, State::AwaitSecret) {
+            return self.finish(FAIL);
+        }
+        let factor = if self.cfg.password {
+            Factor::Password
+        } else if self.cfg.pin {
+            Factor::Pin
+        } else {
+            return self.finish(FAIL);
+        };
+        // No wildcard: a new outcome must be given a verdict here.
+        let verdict = match check(factor) {
+            CheckOutcome::Success => Verdict::Success,
+            CheckOutcome::WrongSecret | CheckOutcome::Wait(_) => Verdict::AuthErr,
+            CheckOutcome::Locked(_) => Verdict::MaxTries,
+            CheckOutcome::Denied | CheckOutcome::DeniedAndInvalidated => Verdict::PermDenied,
+            CheckOutcome::UseOnline | CheckOutcome::NotEnrolled | CheckOutcome::Unavailable => {
+                Verdict::AuthErr
+            }
+        };
+        self.finish(Outcome::Done(verdict))
+    }
+
+    /// When to poll the token endpoint next, while an online flow runs.
+    pub fn next_poll_at(&self) -> Option<SystemTime> {
+        match (&self.state, &self.poller) {
+            (State::Polling, Some(p)) => Some(p.next_poll_at()),
+            _ => None,
+        }
+    }
+
+    /// Feed a token-endpoint body received at `now`.
+    pub fn on_token_response(&mut self, now: SystemTime, body: &[u8]) -> Outcome {
+        let (State::Polling, Some(p)) = (&self.state, self.poller.as_mut()) else {
+            return self.finish(FAIL);
+        };
+        match p.on_token_response(now, body) {
+            PollOutcome::Pending => Outcome::Pending(p.next_poll_at()),
+            PollOutcome::TooEarly => Outcome::Pending(p.next_poll_at()),
+            PollOutcome::Token {
+                access_token,
+                id_token,
+            } => self.finish(Outcome::NeedsIdTokenValidation {
+                access_token,
+                id_token,
+            }),
+            PollOutcome::Denied => self.finish(Outcome::Done(Verdict::PermDenied)),
+            PollOutcome::Expired => self.finish(Outcome::Done(Verdict::AuthErr)),
+            _ => self.finish(FAIL),
+        }
+    }
+}
+
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod tests;

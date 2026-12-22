@@ -1,0 +1,9 @@
+// Editing the sign-in allowlist (/etc/tuna/auth.d) is refused outright for
+// subjects that are not local and active. Otherwise no result is returned and
+// the action defaults apply. This file never grants access to anyone.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.tunaos.auth.manage-config" &&
+        (!subject.local || !subject.active)) {
+        return polkit.Result.NO;
+    }
+});
