@@ -19,7 +19,7 @@ use tss_esapi::tcti_ldr::TctiNameConf;
 use tss_esapi::traits::{Marshall, UnMarshall};
 use zeroize::Zeroizing;
 
-use crate::{MAX_BLOB, SealError, Sealer};
+use crate::{MAX_BLOB, MAX_STORED_BLOB, SealError, Sealer};
 
 const TPM_SEAL_VERSION: u8 = 1;
 const TPM_SEAL_AAD: &[u8] = b"tuna-auth-offline TPM sealer v1";
@@ -31,7 +31,6 @@ const MAX_PIN: usize = 32;
 const KEY_LEN: usize = 32;
 const NONCE_LEN: usize = 12;
 const HEADER_LEN: usize = 1 + 2 + 2;
-const MAX_TPM_BLOB: usize = MAX_BLOB + 2048;
 
 /// TPM-backed sealer using the SHA-256 PCR bank's PCR 7 policy.
 ///
@@ -294,7 +293,7 @@ impl TpmSealer {
         let public_len = u16::try_from(public.len()).map_err(|_| SealError::TooLarge)?;
         let private_len = u16::try_from(private.len()).map_err(|_| SealError::TooLarge)?;
         let total_len = HEADER_LEN + public.len() + private.len() + NONCE_LEN + ciphertext.len();
-        if total_len > MAX_TPM_BLOB {
+        if total_len > MAX_STORED_BLOB {
             return Err(SealError::TooLarge);
         }
         let mut blob = Vec::with_capacity(total_len);
@@ -310,7 +309,7 @@ impl TpmSealer {
 
     fn unseal_blob(&self, sealed: &[u8], pin: Option<Auth>) -> Result<Vec<u8>, SealError> {
         let (version, aad) = Self::blob_kind(pin.as_ref());
-        if sealed.len() > MAX_TPM_BLOB {
+        if sealed.len() > MAX_STORED_BLOB {
             return Err(SealError::TooLarge);
         }
         if sealed.len() < HEADER_LEN + NONCE_LEN + 16 || sealed[0] != version {
@@ -369,7 +368,7 @@ impl Sealer for TpmSealer {
 
 #[cfg(test)]
 #[allow(clippy::unwrap_used)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use tss_esapi::handles::PcrHandle;
     use tss_esapi::interface_types::algorithm::HashingAlgorithm;
@@ -384,7 +383,7 @@ mod tests {
         assert!(!crate::pin_allowed(&sealer));
     }
 
-    fn swtpm_tcti() -> String {
+    pub(crate) fn swtpm_tcti() -> String {
         let tcti = std::env::var("TUNA_AUTH_TPM_TCTI")
             .expect("set TUNA_AUTH_TPM_TCTI to an available TPM TCTI");
         assert!(
