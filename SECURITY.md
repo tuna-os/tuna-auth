@@ -158,8 +158,11 @@ For an outside reviewer. Each item names where to look.
       sealer selection without fallback to software, the per-user record,
       enrolment and checks. The record's timestamp and limiter counters are
       not authenticated; they rely on the broker's private state directory.
+      `crates/tuna-auth-offline/src/store.rs` stores the record there,
+      atomically and before a check's outcome is returned; it does not protect
+      against someone who can write there or restore an old copy.
       What remains is calling it from `tuna-idbroker`, the `hsm_type` config
-      key, storing the record on disk, and the `/dev/tpmrm0` `DeviceAllow`.
+      key, and the `/dev/tpmrm0` `DeviceAllow`.
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:

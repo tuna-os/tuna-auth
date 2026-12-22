@@ -1,12 +1,14 @@
 //! Offline verifier for the local password and PIN lock-screen factors.
 //!
 //! Core policy and verifier logic is pure: no sockets, no file I/O, and no
-//! clock reads (the caller passes `now`). The optional `tpm` feature adds a
+//! clock reads (the caller passes `now`). Only [`OfflineStore`] touches files.
+//! The optional `tpm` feature adds a
 //! TPM-backed [`Sealer`]. The broker passes bytes in and persists the bytes
 //! [`Verifier::to_bytes`] returns. Guesses go through [`attempt`], which asks
 //! the [`tuna_auth_lockout::Limiter`] before it spends an Argon2id hash.
 //! [`OfflineRecord`] joins these into the per-user state the broker stores,
-//! with enrolment and the password and PIN checks.
+//! with enrolment and the password and PIN checks, and [`OfflineStore`] keeps
+//! it on disk.
 //!
 //! Blob layout: `[version: u8][factor: u8][PHC string, UTF-8]`. Only
 //! Argon2id v19 with parameters at or above the [`Floor`] is accepted.
@@ -82,6 +84,8 @@ mod record;
 pub use record::{
     CheckOutcome, EnrollError, HsmType, OfflineRecord, OfflineSealer, RecordError, SealerError,
 };
+mod store;
+pub use store::{OfflineStore, StoreError};
 #[cfg(feature = "tpm")]
 mod tpm;
 #[cfg(feature = "tpm")]
