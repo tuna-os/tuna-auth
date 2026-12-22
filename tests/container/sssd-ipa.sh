@@ -1,7 +1,8 @@
 #!/usr/bin/bash
 # pam_tuna.so beside a real SSSD enrolled in a real, throwaway FreeIPA domain:
 # the FreeIPA part of docs/test-plan-sssd.md (C1, C3, the broker's answer from
-# C2, and the SSSD half of C4 and C8), against the scripted test broker; then
+# C2, and the SSSD half of C4 and C8), against the scripted test broker, with one
+# user whom FreeIPA's access rules (HBAC) let in and one whom they refuse; then
 # C5 and C1 with tuna-idbroker itself; then C6, Kerberos SSO through KCM and
 # SPNEGO, with the scripted broker again and FreeIPA's own web server.
 # sssd-ad.sh does the same for Samba AD.
@@ -82,7 +83,7 @@ cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" \
 
 # Fresh passwords for each run: letters, digits and "-" only, see redact.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
-(umask 077; random_password >"$work/admin.pw"; random_password >"$work/ipauser.pw")
+(umask 077; for name in admin ipauser ipadenied; do random_password >"$work/$name.pw"; done)
 
 phase "images, network and volume"
 pull() { # SECONDS IMAGE
@@ -121,7 +122,7 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 [ "$ready" = true ] || { echo "the FreeIPA server did not come up" >&2; exit 2; }
 
-phase "FreeIPA server: create the user and the client's host entry"
+phase "FreeIPA server: create the users, the client's host entry and the access rule"
 engine 90 exec "$server" timeout 80 bash /t/sssd-ipa-server.sh provision ||
   { echo "cannot provision the FreeIPA server (or not within 80 s)" >&2; exit 2; }
 fetch() { # FILE_IN_SERVER NAME

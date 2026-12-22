@@ -8,6 +8,9 @@ set -uo pipefail
 LIMIT=$1
 IPAUSER=ipauser@ipa.tunatest.lan
 IPAUSER_PW=$(cat /t/ipauser.pw)
+# No access rule on the server lets this one in.
+IPADENIED=ipadenied@ipa.tunatest.lan
+IPADENIED_PW=$(cat /t/ipadenied.pw)
 
 sssd_logs() {
   echo "--- sssd output"; cat /tmp/sssd.out
@@ -67,6 +70,15 @@ check() { # NAME EXPECT(0|1) INPUT ARGS...
   if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then bad "$name" "timed out" "$out"; return; fi
   [ "$rc" -ne 0 ] && rc=1
   if [ "$rc" = "$want" ]; then ok "$name"; else bad "$name" "exit $rc, want $want" "$out"; fi
+}
+# Fails, and because access is denied: not a wrong password, an unknown user or
+# a timeout.
+denied() { # NAME INPUT ARGS...
+  local name=$1 input=$2; shift 2
+  local out rc
+  out=$(printf '%s\n' "$input" | LC_ALL=C timeout -k 5 30 pamtester "$@" 2>&1); rc=$?
+  if [ "$rc" -eq 1 ] && grep -q 'Permission denied' <<<"$out"; then ok "$name"
+  else bad "$name" "exit $rc, want 1 and 'Permission denied'" "$out"; fi
 }
 # Looks at /proc instead of using `wait`, which has no time limit.
 gone_within() { # SECONDS PID
@@ -132,7 +144,8 @@ includedir /etc/krb5.conf.d/
 CONF
 timeout -k 5 30 kinit -k -c FILE:/tmp/host.ccache host/client.ipa.tunatest.lan ||
   die "the host keytab does not work"
-# - access: FreeIPA's own rules (HBAC). A new server has one, allow_all.
+# - access: FreeIPA's own rules (HBAC). sssd-ipa-server.sh has turned the default
+#   allow_all off and added one that lets ipauser in here, and nobody else.
 # - selinux_provider: a container has no SELinux policy to write a login to.
 # - ccache: a file, so that a problem with KCM shows in the C6 phase only,
 #   which switches to it.
@@ -178,10 +191,10 @@ start_sssd() {
 stop_sssd() { stop sssd "$SSSD"; rm -f /var/lib/sss/db/*.ldb /var/lib/sss/mc/*; }
 start_sssd
 
-resolves() { # NAME: getent and id both find ipauser, with the same UID
+resolves() { # NAME USER: getent and id both find USER, with the same UID
   local entry uid
-  entry=$(lookup getent passwd "$IPAUSER"); uid=$(lookup id -u "$IPAUSER" 2>&1)
-  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$IPAUSER:$uid" ]; then ok "$1"
+  entry=$(lookup getent passwd "$2"); uid=$(lookup id -u "$2" 2>&1)
+  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$2:$uid" ]; then ok "$1"
   else bad "$1" "getent and id disagree" "getent: $entry"$'\n'"id: $uid"; fi
 }
 
@@ -193,9 +206,15 @@ check "C1: alice through the broker"              0 "correct horse" tuna-sssd al
 check "C1: alice, wrong password"                 1 "wrong"         tuna-sssd alice authenticate
 check "C1: local user through pam_unix"           0 "local pw"      tuna-sssd bob authenticate acct_mgmt
 check "C1: local user, wrong password"            1 "wrong"         tuna-sssd bob authenticate
+# Refused by FreeIPA's rules, in the account step. ipauser above is the control:
+# the same client and service, and a rule that matches.
+resolves "C1: ipadenied resolves" "$IPADENIED"
+check  "C1: ipadenied: password is right"         0 "$IPADENIED_PW" tuna-sssd "$IPADENIED" authenticate
+denied "C1: ipadenied: account refused by HBAC"     ""              tuna-sssd "$IPADENIED" acct_mgmt
+denied "C1: ipadenied: login refused by HBAC"       "$IPADENIED_PW" tuna-sssd "$IPADENIED" authenticate acct_mgmt
 
 # ---- C8 and C4, the SSSD half: the scripted broker has no user database.
-resolves "C8: ipauser resolves, broker up"
+resolves "C8: ipauser resolves, broker up" "$IPAUSER"
 users=$(lookup getent passwd; lookup getent passwd "$IPAUSER")
 for field in 1:names 3:UIDs; do
   dup=$(cut -d: -f"${field%%:*}" <<<"$users" | sort | uniq -d)
@@ -211,7 +230,8 @@ stop_broker
 check "C3: broker down: ipauser logs in"          0 "$IPAUSER_PW"   tuna-sssd "$IPAUSER" authenticate acct_mgmt
 check "C3: broker down: ipauser, wrong password"  1 "wrong"         tuna-sssd "$IPAUSER" authenticate
 check "C3: broker down: alice fails"              1 "correct horse" tuna-sssd alice authenticate
-resolves "C8: ipauser resolves, broker down"
+denied "C3: broker down: ipadenied still refused by HBAC" "" tuna-sssd "$IPADENIED" acct_mgmt
+resolves "C8: ipauser resolves, broker down" "$IPAUSER"
 # A broken one is fatal, also for directory users.
 start_broker --hangup
 check "C3: broker hangs up: ipauser fails closed" 1 "$IPAUSER_PW"   tuna-sssd "$IPAUSER" authenticate
