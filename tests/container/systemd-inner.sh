@@ -64,7 +64,7 @@ check "other local user is not localbob"   1 "x"     tuna-only localcarol authen
 if setpriv --reuid=65534 --regid=65534 --clear-groups bash -c 'exec 3<>/dev/tcp/127.0.0.1/1' 2>/dev/null; then :; fi
 if setpriv --reuid=65534 --regid=65534 --clear-groups test -w /run/tuna-auth/pam.sock; then bad "nobody can write the socket"; else ok "nobody cannot write the socket"; fi
 
-journalctl -u tuna-idbroker --no-pager -o cat | grep -q 'mallory -> UserUnknown' && ok "journal shows verdicts" || bad "journal shows verdicts"
+journalctl -u tuna-idbroker --no-pager -o cat | grep -q 'user="mallory" -> UserUnknown' && ok "journal shows verdicts" || bad "journal shows verdicts"
 
 score=$(systemd-analyze security tuna-idbroker.service 2>/dev/null | sed -n 's/.*Overall exposure level for tuna-idbroker.service: \([0-9.]*\).*/\1/p')
 echo "     systemd-analyze security: $score"
