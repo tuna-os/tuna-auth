@@ -19,12 +19,12 @@ sssd_logs() {
 }
 
 if [ "$LIMIT" != checks ]; then
-  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out /tmp/kcm.out
+  touch /tmp/results /tmp/broker.log /tmp/sssd.out /tmp/kcm.out
   timeout -k 10 "$LIMIT" bash "$0" checks; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
   echo "--- scripted broker log"; cat /tmp/broker.log
-  echo "--- tuna-idbroker log"; cat /tmp/idbroker.log
+  for f in /tmp/idbroker-*.log; do [ ! -e "$f" ] || { echo "--- tuna-idbroker log: $f"; cat "$f"; }; done
   [ "$rc" -eq 0 ] || sssd_logs
   echo "sssd-ipa: $pass passed, $fail failed"
   exit "$rc"
@@ -35,7 +35,7 @@ die() { echo "$1"; exit 2; }
 
 phase "install packages"
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-client \
-  sssd-kcm krb5-workstation curl pamtester shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm krb5-workstation curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -104,10 +104,38 @@ start_broker() { # ARGS...
   die "the scripted broker did not start"
 }
 stop_broker() { stop "the scripted broker" "$BROKER"; rm -f "$SOCK"; }
+auth_d=$(mktemp -d /tmp/auth.d.XXXXXX)
+provider_owns() { # DOMAIN
+  cat >"$auth_d/home.toml" <<TOML
+[[provider]]
+id = "home"
+kind = "oidc"
+issuer = "https://mail.example.org/"
+client_id = "tuna-login"
+domains = ["$1"]
+allow = ["anyone"]
+TOML
+}
+# One log per start, so that no check is met by a line from an earlier start.
+start_idbroker() { # NAME
+  IDBROKER_LOG=/tmp/idbroker-$1.log
+  : >"$IDBROKER_LOG"
+  /t/tuna-idbroker --config-dir "$auth_d" --pam-socket "$SOCK" 2>"$IDBROKER_LOG" &
+  BROKER=$!
+  # Its log, not the socket: it sets the socket's mode after creating it.
+  for _ in $(seq 50); do grep -q 'ready: 1 provider' "$IDBROKER_LOG" && return; sleep 0.1; done
+  die "tuna-idbroker did not start"
+}
+stop_idbroker() { stop tuna-idbroker "$BROKER"; rm -f "$SOCK"; }
+idbroker_said_unknown() { # NAME
+  if grep -q "Authenticate .*user=\"$IPAUSER\" -> UserUnknown" "$IDBROKER_LOG"; then ok "$1"
+  else bad "$1" "not in its log" "$(cat "$IDBROKER_LOG")"; fi
+}
 
-# ---- C2: the broker's answer. That it comes without network traffic does not
-# depend on the directory, and sssd-ad-client.sh measures it.
-phase "C2: unknown user"
+# ---- C2: "unknown user" at once and without network traffic. Before the
+# enrolment and before sssd starts, so that nothing else here uses the network.
+# The scripted broker's answer first; the measurement is with tuna-idbroker.
+phase "C2: unknown user, no network traffic"
 start_broker
 out=$(printf '%s\n' "$IPAUSER_PW" | timeout -k 5 30 pamtester tuna-test "$IPAUSER" authenticate 2>&1); rc=$?
 if [ "$rc" -ne 0 ] && grep -q 'User not known' <<<"$out"; then ok "C2: pam_tuna alone: ipauser is an unknown user"
@@ -115,6 +143,48 @@ else bad "C2: pam_tuna alone: ipauser is an unknown user" "exit $rc" "$out"; fi
 if grep -A1 "Authenticate user=$IPAUSER " /tmp/broker.log | grep -q 'verdict UserUnknown'
 then ok "C2: the broker answered UserUnknown"
 else bad "C2: the broker answered UserUnknown" "not in its log" "$(cat /tmp/broker.log)"; fi
+stop_broker
+
+# From /etc/hosts, and before the capture starts.
+IPA_IP=$(timeout -k 5 15 getent ahostsv4 ipa.ipa.tunatest.lan | head -n 1 | cut -d' ' -f1)
+[ -n "$IPA_IP" ] || die "no IPv4 address for the FreeIPA server"
+provider_owns example.org
+start_idbroker c2
+# A copy, because Ubuntu's AppArmor profile for /usr/bin/tcpdump also applies
+# to that path in a container. It takes signals from unconfined processes only,
+# which those of a rootless podman container (label "crun") are not: tcpdump
+# could then not be stopped.
+cp "$(command -v tcpdump)" /usr/local/bin/c2-capture
+# Outgoing packets only: an answer needs a question, and others may broadcast.
+# ARP, IGMP and ICMPv6 (multicast reports sit behind a hop-by-hop header,
+# "ip6 proto 0") are the kernel looking after its neighbours and groups.
+c2-capture -Z root --immediate-mode -U -n -i any -Q out -w /tmp/c2.pcap \
+  'not arp and not igmp and not icmp6 and not ip6 proto 0' 2>/tmp/tcpdump.log &
+TCPDUMP=$!
+for _ in $(seq 50); do grep -q 'listening on' /tmp/tcpdump.log && break; sleep 0.1; done
+grep -q 'listening on' /tmp/tcpdump.log || { cat /tmp/tcpdump.log; die "tcpdump did not start"; }
+
+start=$(date +%s%N)
+out=$(printf '%s\n' "$IPAUSER_PW" | timeout -k 5 30 pamtester tuna-test "$IPAUSER" authenticate 2>&1); rc=$?
+ms=$(( ($(date +%s%N) - start) / 1000000 ))
+sleep 1
+# A packet of our own, to prove that the capture sees traffic at all.
+echo control >"/dev/udp/$IPA_IP/9"
+sleep 1
+stop tcpdump "$TCPDUMP"
+control=$(c2-capture -nr /tmp/c2.pcap "udp dst port 9 and dst host $IPA_IP" 2>/dev/null)
+packets=$(c2-capture -nr /tmp/c2.pcap "not (udp dst port 9 and dst host $IPA_IP)" 2>/dev/null)
+
+if [ "$rc" -ne 0 ] && grep -q 'User not known' <<<"$out"; then ok "C2: tuna-idbroker: ipauser is an unknown user"
+else bad "C2: tuna-idbroker: ipauser is an unknown user" "exit $rc" "$out"; fi
+idbroker_said_unknown "C2: tuna-idbroker answered UserUnknown"
+if [ "$ms" -lt 2000 ]; then ok "C2: tuna-idbroker: answered in $ms ms (bound 2000 ms)"
+else bad "C2: tuna-idbroker: answered at once" "$ms ms, bound 2000 ms"; fi
+if [ -z "$control" ]; then bad "C2: tuna-idbroker: no network traffic" "the capture missed the control packet" "$(cat /tmp/tcpdump.log)"
+elif [ -n "$packets" ]; then bad "C2: tuna-idbroker: no network traffic" "packets sent during the call" "$packets"
+else ok "C2: tuna-idbroker: no network traffic"; fi
+stop_idbroker
+start_broker
 
 # ---- What ipa-client-install would write. It expects systemd and D-Bus.
 phase "enroll the client and start SSSD"
@@ -238,20 +308,8 @@ check "C3: broker hangs up: ipauser fails closed" 1 "$IPAUSER_PW"   tuna-sssd "$
 stop_broker
 
 # ---- The real broker beside SSSD: C5's check against the sssd.conf in use,
-# then C1 again. It has no sign-in backend yet, so no user of its own.
-phase "tuna-idbroker: C5, C1"
-auth_d=$(mktemp -d /tmp/auth.d.XXXXXX)
-provider_owns() { # DOMAIN
-  cat >"$auth_d/home.toml" <<TOML
-[[provider]]
-id = "home"
-kind = "oidc"
-issuer = "https://mail.example.org/"
-client_id = "tuna-login"
-domains = ["$1"]
-allow = ["anyone"]
-TOML
-}
+# then C1 and C3 again. It has no sign-in backend yet, so no user of its own.
+phase "tuna-idbroker: C5, C1, C3"
 check_config() { timeout -k 5 30 /t/tuna-idbroker --check-config --config-dir "$auth_d" --sssd-dir /etc/sssd 2>&1; }
 
 provider_owns ipa.tunatest.lan
@@ -264,17 +322,35 @@ out=$(check_config); rc=$?
 if [ "$rc" -eq 0 ]; then ok "C5: another provider domain is accepted"
 else bad "C5: another provider domain is accepted" "exit $rc" "$out"; fi
 
-/t/tuna-idbroker --config-dir "$auth_d" --pam-socket "$SOCK" 2>>/tmp/idbroker.log &
-BROKER=$!
-# Its log, not the socket: it sets the socket's mode after creating it.
-for _ in $(seq 50); do grep -q 'ready: 1 provider' /tmp/idbroker.log && break; sleep 0.1; done
-grep -q 'ready: 1 provider' /tmp/idbroker.log || die "tuna-idbroker did not start"
+start_idbroker c1
 check "C1: tuna-idbroker: ipauser logs in"          0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate acct_mgmt
 check "C1: tuna-idbroker: ipauser, wrong password"  1 "wrong"       tuna-sssd "$IPAUSER" authenticate
-if grep -q "Authenticate .*user=\"$IPAUSER\" -> UserUnknown" /tmp/idbroker.log
-then ok "C1: tuna-idbroker answered UserUnknown for ipauser"
-else bad "C1: tuna-idbroker answered UserUnknown for ipauser" "not in its log" "$(cat /tmp/idbroker.log)"; fi
-stop tuna-idbroker "$BROKER"; rm -f "$SOCK"
+idbroker_said_unknown "C1: tuna-idbroker answered UserUnknown for ipauser"
+
+# "Broken" here is a broker that does not listen. One that accepts and then
+# hangs up fails closed by design, see the --hangup check above.
+stop_idbroker
+check "C3: tuna-idbroker stopped: ipauser logs in"          0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate acct_mgmt
+check "C3: tuna-idbroker stopped: ipauser, wrong password"  1 "wrong"       tuna-sssd "$IPAUSER" authenticate
+denied "C3: tuna-idbroker stopped: ipadenied still refused by HBAC" ""      tuna-sssd "$IPADENIED" acct_mgmt
+
+start_idbroker c3-crash
+kill -KILL "$BROKER"
+gone_within 5 "$BROKER" || die "tuna-idbroker cannot be killed"
+if [ -S "$SOCK" ]; then ok "C3: tuna-idbroker crashed: its socket is left behind"
+else bad "C3: tuna-idbroker crashed: its socket is left behind" "no socket at $SOCK"; fi
+check "C3: tuna-idbroker crashed: ipauser logs in"          0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate acct_mgmt
+check "C3: tuna-idbroker crashed: ipauser, wrong password"  1 "wrong"       tuna-sssd "$IPAUSER" authenticate
+rm -f "$SOCK"
+
+# Nothing after this needs a valid configuration.
+echo 'not a configuration' >"$auth_d/home.toml"
+timeout -k 5 10 /t/tuna-idbroker --config-dir "$auth_d" --pam-socket "$SOCK" 2>/tmp/idbroker-c3-invalid.log; rc=$?
+# 1 is its own exit code for an error; 124 would mean that it kept running.
+if [ "$rc" -eq 1 ] && [ ! -e "$SOCK" ]; then ok "C3: tuna-idbroker does not start with an invalid configuration"
+else bad "C3: tuna-idbroker does not start with an invalid configuration" "exit $rc, want 1 and no socket" "$(ls -l /run/tuna-auth)"; fi
+check "C3: tuna-idbroker cannot start: ipauser logs in"     0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate acct_mgmt
+rm -f "$SOCK"
 stop_sssd
 
 # ---- C6: pam_sss puts the ticket into KCM, and it opens FreeIPA's own
