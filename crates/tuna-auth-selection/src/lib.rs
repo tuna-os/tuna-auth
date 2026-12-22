@@ -15,6 +15,9 @@ use zeroize::Zeroize;
 /// Largest reply accepted, in bytes.
 pub const MAX_REPLY_LEN: usize = 16 * 1024;
 
+/// Largest SSSD request accepted, in bytes.
+pub const MAX_REQUEST_LEN: usize = 16 * 1024;
+
 /// The PAM service GDM and the lock screen share.
 pub const SWITCHABLE_SERVICE: &str = "gdm-switchable-auth";
 
@@ -255,10 +258,10 @@ impl Drop for Wiped {
     }
 }
 
-/// Why a reply was rejected.
+/// Why a reply or an SSSD request was rejected.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ParseError {
-    /// Larger than [`MAX_REPLY_LEN`].
+    /// Larger than [`MAX_REPLY_LEN`] or [`MAX_REQUEST_LEN`].
     TooLarge,
     /// Not valid JSON, or not the expected shape.
     Malformed,
@@ -300,6 +303,72 @@ pub fn parse_reply(input: &str) -> Result<Reply, ParseError> {
         answer = Some(Answer::parse(role, val).ok_or(ParseError::Malformed)?);
     }
     Ok(Reply { status, answer })
+}
+
+/// A parsed request from SSSD's `pam_sss`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SssdRequest {
+    /// Names of the offered mechanisms, first choice first. Includes names
+    /// this crate does not know.
+    pub mechanisms: Vec<String>,
+    /// Prompt of the password mechanism, if that is offered.
+    pub password_prompt: Option<String>,
+}
+
+/// Parse a request from SSSD:
+/// `{"authSelection":{"mechanisms":{"<mech>":{...}},"priority":["<mech>"]}}`.
+/// SSSD up to at least 2.13.3 sends none for a user who can only use a password;
+/// `pam_sss` then asks with an ordinary password prompt.
+/// A mechanism counts as offered when it is in both; only the password
+/// mechanism is looked into.
+pub fn parse_sssd_request(input: &str) -> Result<SssdRequest, ParseError> {
+    if input.len() > MAX_REQUEST_LEN {
+        return Err(ParseError::TooLarge);
+    }
+    let v: Value = serde_json::from_str(input).map_err(|_| ParseError::Malformed)?;
+    let selection = v.get("authSelection").ok_or(ParseError::Malformed)?;
+    let offered = selection
+        .get("mechanisms")
+        .and_then(Value::as_object)
+        .ok_or(ParseError::Malformed)?;
+    let priority = selection
+        .get("priority")
+        .and_then(Value::as_array)
+        .ok_or(ParseError::Malformed)?;
+    let mut mechanisms: Vec<String> = Vec::new();
+    let mut password_prompt = None;
+    for name in priority {
+        let name = name.as_str().ok_or(ParseError::Malformed)?;
+        let Some(mech) = offered.get(name) else {
+            continue;
+        };
+        if mechanisms.iter().any(|m| m == name) {
+            continue;
+        }
+        if name == Role::Password.as_str() {
+            let prompt = mech.get("prompt").and_then(Value::as_str);
+            password_prompt = Some(prompt.ok_or(ParseError::Malformed)?.to_owned());
+        }
+        mechanisms.push(name.to_owned());
+    }
+    Ok(SssdRequest {
+        mechanisms,
+        password_prompt,
+    })
+}
+
+/// Build the reply that signs in with a password, as SSSD unpacks it. It holds
+/// the password: never log it.
+pub fn build_sssd_password_reply(password: &str) -> Secret {
+    const HEAD: &[u8] = br#"{"authSelection":{"status":"Ok","password":{"password":"#;
+    const TAIL: &[u8] = b"}}}";
+    // Room for the longest escape (\u00XX) of every byte and the two quotes:
+    // growing the buffer would leave a copy of the password behind.
+    let mut out = Vec::with_capacity(HEAD.len() + 6 * password.len() + 2 + TAIL.len());
+    out.extend_from_slice(HEAD);
+    serde_json::to_writer(&mut out, password).expect("a string always serializes into memory");
+    out.extend_from_slice(TAIL);
+    Secret::new(out)
 }
 
 /// Kind of user signing in.

@@ -3,7 +3,9 @@
 # the Samba AD part of docs/test-plan-sssd.md (C1, C2, C3, and the SSSD half
 # of C4 and C8), against the scripted test broker; then C1, C3 and C5 with
 # tuna-idbroker itself; then C6, Kerberos SSO through KCM and SPNEGO, with the
-# scripted broker again and a web page on the domain controller.
+# scripted broker again and a web page on the domain controller; then C7, an
+# AD password login through SSSD's JSON protocol for GDM, which an SSSD bug still
+# blocks: see C7_BLOCKED_BY in sssd-ad-client.sh.
 #
 #   tests/container/sssd-ad.sh [TARGET_DIR]
 #
@@ -39,6 +41,7 @@ cargo build -p tuna-idbroker --bins
 
 net=pamtuna-sssd-$$ dc=pamtuna-dc-$$ client=pamtuna-client-$$
 work=$(mktemp -d)
+# shellcheck disable=SC2329 # the trap below calls it
 cleanup() {
   local rc=$?
   trap - EXIT
@@ -57,6 +60,8 @@ trap 'exit 143' TERM
 
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh "$work/"
+cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_password.json "$work/"
+cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run. The prefix meets AD's complexity rule.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
