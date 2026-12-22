@@ -11,11 +11,12 @@ ADUSER_PW=$(cat /t/aduser.pw)
 
 sssd_logs() {
   echo "--- sssd output"; cat /tmp/sssd.out
+  echo "--- sssd_kcm output"; cat /tmp/kcm.out
   for f in /var/log/sssd/*.log; do echo "--- $f"; tail -n 150 "$f"; done
 }
 
 if [ "$LIMIT" != checks ]; then
-  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out
+  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out /tmp/kcm.out
   timeout -k 10 "$LIMIT" bash "$0" "$DC_IP" checks; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
@@ -31,7 +32,7 @@ die() { echo "$1"; exit 2; }
 
 phase "install packages"
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ad sssd-client adcli \
-  krb5-workstation pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm krb5-workstation curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -146,8 +147,8 @@ printf %s "$(cat /t/admin.pw)" | timeout -k 5 90 adcli join --stdin-password -U 
 #   it to "deny".
 # - ldap_idmap_range_*: SSSD's default UIDs are above 200000, which a rootless
 #   engine does not map, so krb5_child could not switch to the user.
-# - ccache: krb5.conf's default is the kernel keyring, which container
-#   seccomp profiles block.
+# - ccache: a file, so that a problem with KCM shows in the C6 phase only,
+#   which switches to it.
 # - cache_credentials off: every login below is checked by the DC.
 cat >/etc/sssd/sssd.conf <<'CONF'
 [sssd]
@@ -290,4 +291,80 @@ else bad "C1: tuna-idbroker answered UserUnknown for aduser" "not in its log" "$
 stop tuna-idbroker "$BROKER"; rm -f "$SOCK"
 check "C3: tuna-idbroker stopped: aduser logs in"  0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate acct_mgmt
 stop_sssd
+
+# ---- C6: pam_sss puts the ticket into KCM, and it opens a web page that
+# takes nothing else.
+phase "C6: Kerberos SSO through KCM and SPNEGO"
+KCM_SOCK=/run/.heim_org.h5l.kcm-socket
+# What sssd-kcm.socket and sssd-kcm.service do: the socket is root's, open to
+# everyone, and the first client starts the responder as the sssd user.
+start_kcm() {
+  systemd-socket-activate -l "$KCM_SOCK" \
+    setpriv --reuid sssd --regid sssd --init-groups --bounding-set -all,+dac_read_search,+setgid,+setuid \
+    /usr/libexec/sssd/sssd_kcm --logger=files >>/tmp/kcm.out 2>&1 &
+  KCM=$!
+  for _ in $(seq 50); do [ -S "$KCM_SOCK" ] && break; sleep 0.1; done
+  [ -S "$KCM_SOCK" ] || die "the KCM socket did not appear"
+  chmod 0666 "$KCM_SOCK"
+}
+# Exactly this name, whatever DNS says: the ticket must be for the page's SPN.
+# First in the directory, because the first value counts.
+cat >/etc/krb5.conf.d/00-c6 <<'CONF'
+[libdefaults]
+    default_ccache_name = KCM:
+    rdns = false
+    dns_canonicalize_hostname = false
+CONF
+echo "$DC_IP web.ad.tunatest.lan" >>/etc/hosts
+sed -i 's/^krb5_ccname_template = .*/krb5_ccname_template = KCM:/' /etc/sssd/sssd.conf
+printf '\n[kcm]\ndebug_level = 6\n' >>/etc/sssd/sssd.conf
+start_kcm
+start_sssd
+start_broker
+
+aduser_uid=$(lookup id -u "$ADUSER") || die "no UID for $ADUSER"
+aduser_gid=$(lookup id -g "$ADUSER") || die "no GID for $ADUSER"
+# KCM tells users apart by the UID of the process. No input: nothing here may
+# wait for a password.
+as_aduser() {
+  timeout -k 5 30 setpriv --reuid "$aduser_uid" --regid "$aduser_gid" --clear-groups \
+    env -i PATH="$PATH" LC_ALL=C "$@" </dev/null 2>&1
+}
+page() { # NAME STATUS
+  local got
+  got=$(as_aduser curl --negotiate -u : -sS --max-time 20 -o /dev/null -w '%{http_code}' http://web.ad.tunatest.lan/)
+  if [ "$got" = "$2" ]; then ok "$1"; else bad "$1" "want $2" "$got"; fi
+}
+no_ticket() { # NAME: KCM answers, and has nothing for aduser
+  local out rc
+  out=$(as_aduser klist); rc=$?
+  if [ "$rc" -eq 1 ] && grep -q "Credentials cache 'KCM:.*' not found" <<<"$out"; then ok "$1"
+  else bad "$1" "exit $rc" "$out"; fi
+}
+
+no_ticket "C6: before the login: aduser has no ticket"
+page "C6: before the login: the page answers 401" 401
+
+check "C6: aduser logs in" 0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate
+tickets=$(as_aduser klist)
+if grep -q '^Ticket cache: KCM:' <<<"$tickets" && grep -q ' krbtgt/AD\.TUNATEST\.LAN@' <<<"$tickets"
+then ok "C6: the login put a TGT into KCM"
+else bad "C6: the login put a TGT into KCM" "not in klist" "$tickets"; fi
+page "C6: the page answers 200 without a password" 200
+before=$(as_aduser klist -A)
+if grep -q ' HTTP/web\.ad\.tunatest\.lan@' <<<"$before"; then ok "C6: klist lists the page's service ticket"
+else bad "C6: klist lists the page's service ticket" "not in klist" "$before"; fi
+
+check "C6: alice logs in through the broker" 0 "correct horse" tuna-sssd alice authenticate acct_mgmt
+after=$(as_aduser klist -A)
+if grep -q ' krbtgt/' <<<"$before" && [ "$before" = "$after" ]; then ok "C6: alice's login leaves aduser's KCM cache alone"
+else bad "C6: alice's login leaves aduser's KCM cache alone" "no TGT before, or changed" "$before"$'\n'"--- after"$'\n'"$after"; fi
+
+out=$(as_aduser kdestroy); rc=$?
+if [ "$rc" -eq 0 ]; then ok "C6: kdestroy"; else bad "C6: kdestroy" "exit $rc" "$out"; fi
+no_ticket "C6: after kdestroy: aduser has no ticket"
+page "C6: after kdestroy: the page answers 401" 401
+stop_broker
+stop_sssd
+stop sssd_kcm "$KCM"
 ! grep -q '^FAIL' /tmp/results
