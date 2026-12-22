@@ -1,1 +1,1 @@
-{"authSelection":{"status":"Ok","passkey":{"selected":"passkey"}}}
+{"authSelection":{"status":"Ok","passkey":{"pin":"ThePIN","kerberos":false,"cryptoChallenge":""}}}

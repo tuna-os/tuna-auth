@@ -83,13 +83,13 @@ impl DeviceAuthorization {
         self.interval
     }
 
-    /// The `eidp` mechanism for the greeter. `uri` is the complete
+    /// The `eidp` mechanism for the greeter. `init_prompt` labels the button
+    /// that opens the login dialog, `link_prompt` is its message. `uri` is the complete
     /// verification URI when the provider sent one.
     pub fn eidp_mechanism(&self, name: &str, init_prompt: &str, link_prompt: &str) -> Mechanism {
         Mechanism::Eidp {
             name: name.to_owned(),
             init_prompt: init_prompt.to_owned(),
-            selectable: true,
             link_prompt: link_prompt.to_owned(),
             uri: self
                 .verification_uri_complete
@@ -360,11 +360,10 @@ mod tests {
     fn eidp_matches_golden() {
         let a = parse_device_authorization(GOOD.as_bytes()).unwrap();
         let mechs = [
-            a.eidp_mechanism("Web Login", "Log in online with another device", "Log In"),
+            a.eidp_mechanism("Web Login", "Log In", "Log in online with another device"),
             Mechanism::Password {
                 name: "Password".into(),
-                init_prompt: "Password".into(),
-                selectable: true,
+                prompt: "Password".into(),
             },
         ];
         let golden = include_str!("../../pam_tuna/tests/fixtures/authselection/eidp.json");

@@ -32,8 +32,8 @@ fn t(s: u64) -> SystemTime {
     UNIX_EPOCH + Duration::from_secs(1_000_000 + s)
 }
 
-const REPLY_PW: &str = r#"{"authSelection":{"status":"Ok","password":{"selected":"password"}}}"#;
-const REPLY_EIDP: &str = r#"{"authSelection":{"status":"Ok","eidp":{"selected":"eidp"}}}"#;
+const REPLY_PW: &str = r#"{"authSelection":{"status":"Ok","password":{"password":"ThePassword"}}}"#;
+const REPLY_EIDP: &str = r#"{"authSelection":{"status":"Ok","eidp":{}}}"#;
 
 #[test]
 fn login_offer_equals_golden_eidp() {
@@ -63,15 +63,28 @@ fn empty_offer_falls_through() {
     assert_eq!(o.verdict(), Some(Verdict::AuthInfoUnavail));
 }
 
-/// A conversation that waits for the secret.
+/// A conversation that waits for the secret to be checked.
 fn awaiting_secret(password: bool, pin: bool) -> Conversation {
     let mut c = Conversation::new(Config {
         pin,
         ..cfg(Context::Unlock, UserKind::Idp, password, false)
     });
     assert_eq!(c.start(t(0)), Outcome::Prompt(golden("password")));
-    assert_eq!(c.on_reply(REPLY_PW), Outcome::NeedSecret(Role::Password));
+    assert_eq!(
+        c.on_reply(REPLY_PW),
+        Outcome::CheckSecret("ThePassword".into())
+    );
     c
+}
+
+#[test]
+fn debug_hides_the_typed_secret() {
+    let mut c = Conversation::new(cfg(Context::Unlock, UserKind::Idp, true, false));
+    c.start(t(0));
+    let o = c.on_reply(REPLY_PW);
+    let shown = format!("{o:?} {c:?}");
+    assert!(shown.contains("CheckSecret"), "{shown}");
+    assert!(!shown.contains("ThePassword"), "{shown}");
 }
 
 #[test]
@@ -126,8 +139,8 @@ fn not_called(_: Factor) -> CheckOutcome {
 fn unoffered_and_malformed_never_succeed() {
     for reply in [
         REPLY_EIDP,
-        r#"{"authSelection":{"status":"Ok","passkey":{"selected":"passkey"}}}"#,
-        r#"{"authSelection":{"status":"Cancelled","password":{"selected":"password"}}}"#,
+        r#"{"authSelection":{"status":"Ok","passkey":{"pin":"ThePIN","kerberos":false,"cryptoChallenge":""}}}"#,
+        r#"{"authSelection":{"status":"Cancelled","password":{"password":"ThePassword"}}}"#,
         r#"{"authSelection":{"status":"Ok"}}"#,
         r#"{"authSelection":{"status":"Ok","bogus":{}}}"#,
         "not json",
