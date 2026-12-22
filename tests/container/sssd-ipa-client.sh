@@ -1,0 +1,253 @@
+#!/usr/bin/bash
+# Runs inside the client container started by sssd-ipa.sh, as root.
+#   sssd-ipa-client.sh LIMIT
+# Runs itself again with "checks" as LIMIT for the work proper, for at most
+# LIMIT seconds, and prints the logs and the count whatever happened to it.
+# The helpers and the PAM stack are those of sssd-ad-client.sh.
+set -uo pipefail
+LIMIT=$1
+IPAUSER=ipauser@ipa.tunatest.lan
+IPAUSER_PW=$(cat /t/ipauser.pw)
+
+sssd_logs() {
+  echo "--- sssd output"; cat /tmp/sssd.out
+  for f in /var/log/sssd/*.log; do echo "--- $f"; tail -n 150 "$f"; done
+}
+
+if [ "$LIMIT" != checks ]; then
+  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out
+  timeout -k 10 "$LIMIT" bash "$0" checks; rc=$?
+  case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
+  pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
+  echo "--- scripted broker log"; cat /tmp/broker.log
+  echo "--- tuna-idbroker log"; cat /tmp/idbroker.log
+  [ "$rc" -eq 0 ] || sssd_logs
+  echo "sssd-ipa: $pass passed, $fail failed"
+  exit "$rc"
+fi
+
+phase() { echo "=== client: $1 (at ${SECONDS}s)"; }
+die() { echo "$1"; exit 2; }
+
+phase "install packages"
+timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-client \
+  krb5-workstation pamtester shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
+
+SOCK=/run/tuna-auth/pam.sock
+install -d -m 0755 /run/tuna-auth
+cat >/etc/pam.d/tuna-test <<'PAM'
+auth     required /t/pam_tuna.so debug
+account  required /t/pam_tuna.so
+PAM
+# The stack of docs/test-plan-sssd.md. Keep the two the same.
+cat >/etc/pam.d/tuna-sssd <<'PAM'
+auth    [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+auth    sufficient pam_sss.so forward_pass
+auth    sufficient pam_unix.so nullok
+auth    required   pam_deny.so
+account [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+account required   pam_unix.so
+account sufficient pam_localuser.so
+account [success=ok user_unknown=ignore default=bad] pam_sss.so
+PAM
+{ useradd -m bob && echo 'bob:local pw' | chpasswd; } || die "cannot create bob"
+
+ok() { echo "ok   $1" | tee -a /tmp/results; }
+bad() { # NAME WHY [OUTPUT]
+  echo "FAIL $1 ($2)" | tee -a /tmp/results
+  [ -z "${3:-}" ] || printf '%s\n' "$3" | sed 's/^/     /'
+}
+check() { # NAME EXPECT(0|1) INPUT ARGS...
+  local name=$1 want=$2 input=$3; shift 3
+  local out rc
+  out=$(printf '%s\n' "$input" | timeout -k 5 30 pamtester "$@" 2>&1); rc=$?
+  # A timeout is never the expected answer.
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then bad "$name" "timed out" "$out"; return; fi
+  [ "$rc" -ne 0 ] && rc=1
+  if [ "$rc" = "$want" ]; then ok "$name"; else bad "$name" "exit $rc, want $want" "$out"; fi
+}
+# Looks at /proc instead of using `wait`, which has no time limit.
+gone_within() { # SECONDS PID
+  local end=$((SECONDS + $1))
+  while [ -e "/proc/$2" ]; do [ "$SECONDS" -lt "$end" ] || return 1; sleep 0.1; done
+}
+stop() { # NAME PID
+  local children
+  kill "$2"
+  gone_within 15 "$2" && return
+  echo "$1 did not stop within 15 s of SIGTERM; sending SIGKILL"
+  [ "$1" != sssd ] || sssd_logs
+  # With its children: nothing else would stop SSSD's responders.
+  children=$(grep -l "^PPid:[[:space:]]*$2\$" /proc/[0-9]*/status 2>/dev/null | cut -d/ -f3)
+  # shellcheck disable=SC2086
+  kill -KILL "$2" $children
+  gone_within 5 "$2" || die "$1 cannot be stopped"
+}
+start_broker() { # ARGS...
+  /t/scripted_broker "$SOCK" "$@" 2>>/tmp/broker.log &
+  BROKER=$!
+  for _ in $(seq 50); do [ -S "$SOCK" ] && return; sleep 0.1; done
+  die "the scripted broker did not start"
+}
+stop_broker() { stop "the scripted broker" "$BROKER"; rm -f "$SOCK"; }
+
+# ---- C2: the broker's answer. That it comes without network traffic does not
+# depend on the directory, and sssd-ad-client.sh measures it.
+phase "C2: unknown user"
+start_broker
+out=$(printf '%s\n' "$IPAUSER_PW" | timeout -k 5 30 pamtester tuna-test "$IPAUSER" authenticate 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'User not known' <<<"$out"; then ok "C2: pam_tuna alone: ipauser is an unknown user"
+else bad "C2: pam_tuna alone: ipauser is an unknown user" "exit $rc" "$out"; fi
+if grep -A1 "Authenticate user=$IPAUSER " /tmp/broker.log | grep -q 'verdict UserUnknown'
+then ok "C2: the broker answered UserUnknown"
+else bad "C2: the broker answered UserUnknown" "not in its log" "$(cat /tmp/broker.log)"; fi
+
+# ---- What ipa-client-install would write. It expects systemd and D-Bus.
+phase "enroll the client and start SSSD"
+install -D -m 0644 /t/ca.crt /etc/ipa/ca.crt || die "no CA certificate"
+install -m 0600 /t/client.keytab /etc/krb5.keytab || die "no keytab"
+# No DNS records for the realm, and no reverse lookups: the server's name is in
+# /etc/hosts only.
+cat >/etc/krb5.conf <<'CONF'
+includedir /etc/krb5.conf.d/
+
+[libdefaults]
+    default_realm = IPA.TUNATEST.LAN
+    dns_lookup_realm = false
+    dns_lookup_kdc = false
+    dns_canonicalize_hostname = false
+    rdns = false
+
+[realms]
+    IPA.TUNATEST.LAN = {
+        kdc = ipa.ipa.tunatest.lan:88
+        admin_server = ipa.ipa.tunatest.lan:749
+    }
+
+[domain_realm]
+    .ipa.tunatest.lan = IPA.TUNATEST.LAN
+    ipa.tunatest.lan = IPA.TUNATEST.LAN
+CONF
+timeout -k 5 30 kinit -k -c FILE:/tmp/host.ccache host/client.ipa.tunatest.lan ||
+  die "the host keytab does not work"
+# - access: FreeIPA's own rules (HBAC). A new server has one, allow_all.
+# - selinux_provider: a container has no SELinux policy to write a login to.
+# - cache_credentials off: every login below is checked by the server.
+cat >/etc/sssd/sssd.conf <<'CONF'
+[sssd]
+services = nss, pam
+domains = ipa.tunatest.lan
+
+[domain/ipa.tunatest.lan]
+debug_level = 6
+id_provider = ipa
+access_provider = ipa
+selinux_provider = none
+ipa_server = ipa.ipa.tunatest.lan
+ipa_hostname = client.ipa.tunatest.lan
+use_fully_qualified_names = true
+cache_credentials = false
+dyndns_update = false
+krb5_ccname_template = FILE:/tmp/krb5cc_%U
+fallback_homedir = /home/%u
+CONF
+chown root:sssd /etc/sssd/sssd.conf && chmod 0640 /etc/sssd/sssd.conf
+sed -i -E '/^(passwd|group):/s/files/files sss/' /etc/nsswitch.conf
+# What sssd.service and its tmpfiles.d entry do.
+install -d -o sssd -g sssd -m 0775 /run/sssd
+# SSSD's client library waits up to 5 minutes for an answer.
+lookup() { timeout -k 5 15 "$@"; }
+start_sssd() {
+  # As root, sssd.service wants the sssd group: SSSD's directories belong to it.
+  setpriv --groups sssd /usr/sbin/sssd -i --logger=files >>/tmp/sssd.out 2>&1 &
+  SSSD=$!
+  local end=$((SECONDS + 90))
+  while [ "$SECONDS" -lt "$end" ]; do
+    lookup getent passwd "$IPAUSER" >/dev/null && return
+    [ -e "/proc/$SSSD" ] || die "sssd exited"
+    sleep 1
+  done
+  die "SSSD does not resolve $IPAUSER"
+}
+start_sssd
+
+resolves() { # NAME: getent and id both find ipauser, with the same UID
+  local entry uid
+  entry=$(lookup getent passwd "$IPAUSER"); uid=$(lookup id -u "$IPAUSER" 2>&1)
+  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$IPAUSER:$uid" ]; then ok "$1"
+  else bad "$1" "getent and id disagree" "getent: $entry"$'\n'"id: $uid"; fi
+}
+
+# ---- C1: directory logins through the shared stack.
+phase "C1, C8, C4: broker up"
+check "C1: ipauser, right password, then account" 0 "$IPAUSER_PW"   tuna-sssd "$IPAUSER" authenticate acct_mgmt
+check "C1: ipauser, wrong password"               1 "wrong"         tuna-sssd "$IPAUSER" authenticate
+check "C1: alice through the broker"              0 "correct horse" tuna-sssd alice authenticate acct_mgmt
+check "C1: alice, wrong password"                 1 "wrong"         tuna-sssd alice authenticate
+check "C1: local user through pam_unix"           0 "local pw"      tuna-sssd bob authenticate acct_mgmt
+check "C1: local user, wrong password"            1 "wrong"         tuna-sssd bob authenticate
+
+# ---- C8 and C4, the SSSD half: the scripted broker has no user database.
+resolves "C8: ipauser resolves, broker up"
+users=$(lookup getent passwd; lookup getent passwd "$IPAUSER")
+for field in 1:names 3:UIDs; do
+  dup=$(cut -d: -f"${field%%:*}" <<<"$users" | sort | uniq -d)
+  if ! grep -q '^root:' <<<"$users" || ! grep -q "^$IPAUSER:" <<<"$users"
+  then bad "C4: no duplicate ${field#*:}" "root or ipauser is not in the list" "$users"
+  elif [ -z "$dup" ]; then ok "C4: no duplicate ${field#*:}"
+  else bad "C4: no duplicate ${field#*:}" "duplicates" "$dup"; fi
+done
+
+# ---- C3: a stopped broker does not block directory logins.
+phase "C3: broker down, then broken"
+stop_broker
+check "C3: broker down: ipauser logs in"          0 "$IPAUSER_PW"   tuna-sssd "$IPAUSER" authenticate acct_mgmt
+check "C3: broker down: ipauser, wrong password"  1 "wrong"         tuna-sssd "$IPAUSER" authenticate
+check "C3: broker down: alice fails"              1 "correct horse" tuna-sssd alice authenticate
+resolves "C8: ipauser resolves, broker down"
+# A broken one is fatal, also for directory users.
+start_broker --hangup
+check "C3: broker hangs up: ipauser fails closed" 1 "$IPAUSER_PW"   tuna-sssd "$IPAUSER" authenticate
+stop_broker
+
+# ---- The real broker beside SSSD: C5's check against the sssd.conf in use,
+# then C1 again. It has no sign-in backend yet, so no user of its own.
+phase "tuna-idbroker: C5, C1"
+auth_d=$(mktemp -d /tmp/auth.d.XXXXXX)
+provider_owns() { # DOMAIN
+  cat >"$auth_d/home.toml" <<TOML
+[[provider]]
+id = "home"
+kind = "oidc"
+issuer = "https://mail.example.org/"
+client_id = "tuna-login"
+domains = ["$1"]
+allow = ["anyone"]
+TOML
+}
+check_config() { timeout -k 5 30 /t/tuna-idbroker --check-config --config-dir "$auth_d" --sssd-dir /etc/sssd 2>&1; }
+
+provider_owns ipa.tunatest.lan
+out=$(check_config); rc=$?
+if [ "$rc" -eq 1 ] && grep -q 'also owned by SSSD.*ipa\.tunatest\.lan' <<<"$out"
+then ok "C5: a provider domain that SSSD serves is refused and named"
+else bad "C5: a provider domain that SSSD serves is refused and named" "exit $rc" "$out"; fi
+provider_owns example.org
+out=$(check_config); rc=$?
+if [ "$rc" -eq 0 ]; then ok "C5: another provider domain is accepted"
+else bad "C5: another provider domain is accepted" "exit $rc" "$out"; fi
+
+/t/tuna-idbroker --config-dir "$auth_d" --pam-socket "$SOCK" 2>>/tmp/idbroker.log &
+BROKER=$!
+# Its log, not the socket: it sets the socket's mode after creating it.
+for _ in $(seq 50); do grep -q 'ready: 1 provider' /tmp/idbroker.log && break; sleep 0.1; done
+grep -q 'ready: 1 provider' /tmp/idbroker.log || die "tuna-idbroker did not start"
+check "C1: tuna-idbroker: ipauser logs in"          0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate acct_mgmt
+check "C1: tuna-idbroker: ipauser, wrong password"  1 "wrong"       tuna-sssd "$IPAUSER" authenticate
+if grep -q "Authenticate .*user=\"$IPAUSER\" -> UserUnknown" /tmp/idbroker.log
+then ok "C1: tuna-idbroker answered UserUnknown for ipauser"
+else bad "C1: tuna-idbroker answered UserUnknown for ipauser" "not in its log" "$(cat /tmp/idbroker.log)"; fi
+stop tuna-idbroker "$BROKER"; rm -f "$SOCK"
+stop sssd "$SSSD"
+! grep -q '^FAIL' /tmp/results
