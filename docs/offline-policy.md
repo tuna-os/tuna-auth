@@ -66,7 +66,7 @@ reported; the store below does both.
 
 `OfflineStore` (`crates/tuna-auth-offline/src/store.rs`) keeps the records on
 disk, so that wrong guesses, lockouts and invalidation survive a restart. The
-broker calls it rather than `OfflineRecord` directly.
+broker reaches it through `OfflineAuth`, below.
 
 - The directory must already exist and be private to the broker (0700). A
   symlink, or any access for group or others, is refused. The store never
@@ -82,7 +82,8 @@ broker calls it rather than `OfflineRecord` directly.
 - A check stores the record before it returns. If loading or storing fails,
   the outcome is "unavailable" for right and wrong secrets alike. If the
   provider reported the account disabled, the factors may then still be on
-  disk, and the broker must call `invalidate`.
+  disk, and the caller must call `invalidate`. `OfflineAuth` avoids this by
+  deleting the record in the first place.
 - Checks and enrolment leave a damaged record in place and never treat it as
   an empty one. The next successful online login (`record_online`) replaces
   it with a record without factors, which also resets its limiters.
@@ -94,8 +95,37 @@ The store relies on the broker's private 0700 state directory. It does **not**
 protect against someone who can write there or restore an old copy: that can
 clear a lockout, extend the offline period or bring back a removed factor.
 
+## What the broker calls
+
+`OfflineAuth` (`crates/tuna-auth-offline/src/service.rs`) owns the store and
+the sealer that `hsm_type` selects:
+
+- `open` creates or loads `soft.key` only for `soft`. For `tpm`, a missing TPM
+  or a build without the feature is an error, and no key file is created.
+- `enrolled` says which factors to offer. A stored PIN counts only when the
+  sealer supports PINs. A damaged or unsafe record is an error, never "not
+  enrolled".
+- `check` checks one factor. If the provider reports the account disabled, it
+  does not try the secret and deletes the user's record. If that fails, the
+  outcome is "unavailable".
+
+`crates/tuna-auth-conversation`, the login state machine the broker will
+drive, verifies no secret itself. `Conversation::on_secret` takes a callback,
+which the broker implements with `OfflineAuth::check`, and calls it at most
+once: for the password if one is enrolled, otherwise for the PIN. A failed
+password is not retried as a PIN, because that would spend the TPM's lockout
+attempts. The outcomes map to PAM as follows:
+
+| Outcome | Verdict |
+| --- | --- |
+| `Success` | `Success` |
+| `WrongSecret`, `Wait` | `AuthErr` |
+| `Locked` | `MaxTries` |
+| `Denied`, `DeniedAndInvalidated` | `PermDenied` |
+| `UseOnline`, `NotEnrolled`, `Unavailable` | `AuthErr` |
+
 ## What remains
 
-- Calling this layer from `tuna-idbroker`.
+- Calling `OfflineAuth` and `Conversation` from `tuna-idbroker`.
 - The `hsm_type` configuration key.
 - `DeviceAllow` for `/dev/tpmrm0` in the broker's unit.

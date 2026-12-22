@@ -565,7 +565,6 @@ name = "tuna-auth-conversation"
 version = "0.1.0"
 dependencies = [
  "tuna-auth-deviceflow",
- "tuna-auth-lockout",
  "tuna-auth-offline",
  "tuna-auth-proto",
  "tuna-auth-selection",

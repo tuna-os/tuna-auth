@@ -167,8 +167,12 @@ For an outside reviewer. Each item names where to look.
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
       `crates/tuna-auth-lockout`.)
-- [ ] Conversation driver (offer, lock-screen filter, lockout-gated secret
-      check, device-flow tokens never `Success`): `crates/tuna-auth-conversation`.
+- [ ] Conversation driver (offer, lock-screen filter, device-flow tokens never
+      `Success`): `crates/tuna-auth-conversation`. It verifies no secret
+      itself: `on_secret` calls the broker's callback at most once and maps
+      every outcome to a verdict. The callback must be `OfflineAuth::check`
+      (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
+      policy, the lockout and the sealer to the stored record.
 - [ ] The systemd unit's sandboxing (`systemd-analyze security`).
 
 ### Process
