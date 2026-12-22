@@ -1,0 +1,6 @@
+# Test image: Fedora with systemd as PID 1, pamtester and userdbctl.
+FROM quay.io/fedora/fedora:45
+RUN dnf -y install --setopt=install_weak_deps=False systemd pamtester util-linux shadow-utils procps-ng \
+ && dnf clean all \
+ && systemctl mask systemd-logind.service console-getty.service getty@tty1.service
+CMD ["/sbin/init"]
