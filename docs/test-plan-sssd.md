@@ -1,6 +1,7 @@
 # Test plan: tuna-auth beside SSSD (FreeIPA and Active Directory)
 
-Issue: tuna-os/tuna-auth#2. Status: **no live run done yet**; see the results table.
+Issue: tuna-os/tuna-auth#2. Status: **no live run done yet**; see the results
+table. Part of the Samba AD side runs in CI: see [In CI](#in-ci-samba-ad-with-the-scripted-broker).
 
 ## Scope and design
 
@@ -30,8 +31,10 @@ Properties:
 
 Throwaway realms and accounts only. Never join a real domain.
 
-- **Servers**, on a karnataka VM (FreeIPA needs about 2 GB RAM and 1.5 GB of
-  image, too much for punjab's disk):
+- **Servers.** FreeIPA goes on a karnataka VM (it needs about 2 GB RAM and
+  1.5 GB of image, too much for punjab's disk). The Samba AD part no longer
+  needs karnataka: `tests/container/sssd-ad.sh` runs a throwaway DC in a
+  container.
   - FreeIPA: realm `IPA.TUNATEST.LAN`, domain `ipa.tunatest.lan`, user `ipauser`.
   - Samba AD DC: realm `AD.TUNATEST.LAN`, domain `ad.tunatest.lan`, user `aduser`.
   - Each DC gets a fixed IP on a private libvirt network; the client uses the
@@ -46,18 +49,24 @@ Throwaway realms and accounts only. Never join a real domain.
 
   ```
   auth    [success=done user_unknown=ignore authinfo_unavail=ignore default=die] pam_tuna.so
-  auth    sufficient pam_sss.so
+  auth    sufficient pam_sss.so forward_pass
   auth    sufficient pam_unix.so nullok
   auth    required   pam_deny.so
   account [success=done user_unknown=ignore authinfo_unavail=ignore default=die] pam_tuna.so
-  account [default=ignore success=ok] pam_sss.so
   account required   pam_unix.so
+  account sufficient pam_localuser.so
+  account [success=ok user_unknown=ignore default=bad] pam_sss.so
   ```
 
   (Without `account` lines Linux-PAM uses `/etc/pam.d/other`, which denies, so
-  `acct_mgmt` would always fail.) Keep `pam_sss` ahead of `pam_unix` in
-  `account` so directory users are not rejected for lacking a local shadow entry;
-  adjust if the first run shows otherwise.
+  `acct_mgmt` would always fail.) The first runs against a Samba AD DC changed
+  two things here:
+  - `forward_pass`: without it `pam_sss` keeps the password to itself and a
+    local user is asked for it twice.
+  - `account`: `pam_sss` used to have `default=ignore`, which let in a user whom
+    the directory's access policy refuses. Now its refusal counts.
+    `pam_unix` accepts directory users, so it can come first, and
+    `pam_localuser` lets local users in when SSSD is down.
 
   Put it in `/etc/pam.d/tuna-sssd` for pamtester runs, and use the real
   `gdm-password` / `login` stacks for C1's second half.
@@ -74,6 +83,28 @@ realm join --user=Administrator ad.tunatest.lan   # password from stdin
 
 A client is joined to one directory at a time unless a row says otherwise;
 `realm leave` / `ipa-client-install --uninstall` between runs.
+
+## In CI: Samba AD with the scripted broker
+
+`.github/workflows/sssd.yml` runs `tests/container/sssd-ad.sh` weekly, by hand,
+and on pull requests that touch `pam_tuna`, the protocol crate or
+`tests/container`. It provisions a Samba AD DC in one Fedora container, joins a
+second one to it with `adcli`, and runs SSSD, the real `pam_tuna.so` and the
+stack above there. It needs podman or docker and removes everything at exit.
+Every step has a time limit; when one is hit, the run fails and prints the logs
+of both containers (`tests/container/sssd-ad-limits-test.sh` tests that).
+
+It uses the test broker `scripted_broker`, **not `tuna-idbroker`**, and covers:
+
+- C1: `aduser` through `pam_sss`, a broker user, a local user; wrong passwords;
+  a user refused by SSSD's access policy. pamtester only, no ssh or GDM login.
+- C2: `pam_tuna` alone refuses `aduser` as unknown, in a measured time, and a
+  packet capture of the call is empty.
+- C3: `aduser` logs in with the broker stopped, and fails closed when it hangs up.
+- C4 and C8, the SSSD half: `aduser` resolves with the broker up and stopped,
+  and no name or UID appears twice. The broker's own user database is not there.
+
+FreeIPA, C5, C6, C7 and everything that needs the real broker are not covered.
 
 ## Teardown (remove everything)
 
@@ -226,11 +257,11 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | |
-| C2 | not run | not run | | |
-| C3 | not run | not run | | |
-| C4 | not run | not run | | |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
+| C2 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
+| C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
+| C4 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | unit tests only |
 | C6 | not run | not run | | |
 | C7 | not run | not run | | |
-| C8 | not run | not run | | |
+| C8 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |

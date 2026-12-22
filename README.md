@@ -26,7 +26,7 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 
 Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered by `credentialsd` plus the Credential portal, not by this repo (status: decided, not shipped).
 
-Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). The live runs are not done yet.
+Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, with a scripted broker; the FreeIPA runs and those with the real broker are not done yet.
 
 The login prompt uses the `authSelection` JSON on GDM's
 `gdm-switchable-auth` service, the format SSSD defined and gnome-shell 51
@@ -37,6 +37,8 @@ draws. The broker builds it; the shim passes it through as opaque bytes.
 ```sh
 cargo test --workspace
 tests/container/pamtester.sh          # real Linux-PAM as root, in a container
+tests/container/sssd-ad.sh            # the same beside SSSD and a Samba AD DC, in two containers
+tests/container/sssd-ad-limits-test.sh # sssd-ad.sh ends by itself when a container blocks (stub engine)
 scripts/check-shim-exports.sh         # the .so exports only pam_sm_*
 cd fuzz && cargo +nightly fuzz run decode_broker
 ```

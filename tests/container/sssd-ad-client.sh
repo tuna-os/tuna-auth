@@ -1,0 +1,249 @@
+#!/usr/bin/bash
+# Runs inside the client container started by sssd-ad.sh, as root.
+#   sssd-ad-client.sh DC_IP LIMIT
+# Runs itself again with "checks" as LIMIT for the work proper, for at most
+# LIMIT seconds, and prints the logs and the count whatever happened to it.
+set -uo pipefail
+DC_IP=$1
+LIMIT=$2
+ADUSER=aduser@ad.tunatest.lan
+ADUSER_PW=$(cat /t/aduser.pw)
+
+sssd_logs() {
+  echo "--- sssd output"; cat /tmp/sssd.out
+  for f in /var/log/sssd/*.log; do echo "--- $f"; tail -n 150 "$f"; done
+}
+
+if [ "$LIMIT" != checks ]; then
+  touch /tmp/results /tmp/broker.log /tmp/sssd.out
+  timeout -k 10 "$LIMIT" bash "$0" "$DC_IP" checks; rc=$?
+  case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
+  pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
+  echo "--- broker log"; cat /tmp/broker.log
+  [ "$rc" -eq 0 ] || sssd_logs
+  echo "sssd-ad: $pass passed, $fail failed"
+  exit "$rc"
+fi
+
+phase() { echo "=== client: $1 (at ${SECONDS}s)"; }
+die() { echo "$1"; exit 2; }
+
+phase "install packages"
+timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ad sssd-client adcli \
+  krb5-workstation pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
+
+SOCK=/run/tuna-auth/pam.sock
+install -d -m 0755 /run/tuna-auth
+cat >/etc/pam.d/tuna-test <<'PAM'
+auth     required /t/pam_tuna.so debug
+account  required /t/pam_tuna.so
+PAM
+# The stack of docs/test-plan-sssd.md. Keep the two the same.
+cat >/etc/pam.d/tuna-sssd <<'PAM'
+auth    [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+auth    sufficient pam_sss.so forward_pass
+auth    sufficient pam_unix.so nullok
+auth    required   pam_deny.so
+account [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+account required   pam_unix.so
+account sufficient pam_localuser.so
+account [success=ok user_unknown=ignore default=bad] pam_sss.so
+PAM
+{ useradd -m bob && echo 'bob:local pw' | chpasswd; } || die "cannot create bob"
+
+ok() { echo "ok   $1" | tee -a /tmp/results; }
+bad() { # NAME WHY [OUTPUT]
+  echo "FAIL $1 ($2)" | tee -a /tmp/results
+  [ -z "${3:-}" ] || printf '%s\n' "$3" | sed 's/^/     /'
+}
+check() { # NAME EXPECT(0|1) INPUT ARGS...
+  local name=$1 want=$2 input=$3; shift 3
+  local out rc
+  out=$(printf '%s\n' "$input" | timeout -k 5 30 pamtester "$@" 2>&1); rc=$?
+  # A timeout is never the expected answer.
+  if [ "$rc" -eq 124 ] || [ "$rc" -eq 137 ]; then bad "$name" "timed out" "$out"; return; fi
+  [ "$rc" -ne 0 ] && rc=1
+  if [ "$rc" = "$want" ]; then ok "$name"; else bad "$name" "exit $rc, want $want" "$out"; fi
+}
+# Looks at /proc instead of using `wait`, which has no time limit.
+gone_within() { # SECONDS PID
+  local end=$((SECONDS + $1))
+  while [ -e "/proc/$2" ]; do [ "$SECONDS" -lt "$end" ] || return 1; sleep 0.1; done
+}
+stop() { # NAME PID
+  local children
+  kill "$2"
+  gone_within 15 "$2" && return
+  echo "$1 did not stop within 15 s of SIGTERM; sending SIGKILL"
+  [ "$1" != sssd ] || sssd_logs
+  # With its children: nothing else would stop SSSD's responders.
+  children=$(grep -l "^PPid:[[:space:]]*$2\$" /proc/[0-9]*/status 2>/dev/null | cut -d/ -f3)
+  # shellcheck disable=SC2086
+  kill -KILL "$2" $children
+  gone_within 5 "$2" || die "$1 cannot be stopped"
+}
+start_broker() { # ARGS...
+  /t/scripted_broker "$SOCK" "$@" 2>>/tmp/broker.log &
+  BROKER=$!
+  for _ in $(seq 50); do [ -S "$SOCK" ] && return; sleep 0.1; done
+  die "the scripted broker did not start"
+}
+stop_broker() { stop "the scripted broker" "$BROKER"; rm -f "$SOCK"; }
+
+# ---- C2: "unknown user" at once and without network traffic. Before the
+# join and before sssd starts, so that nothing else here uses the network.
+phase "C2: unknown user, no network traffic"
+start_broker
+# A copy, because Ubuntu's AppArmor profile for /usr/bin/tcpdump also applies
+# to that path in a container. It takes signals from unconfined processes only,
+# which those of a rootless podman container (label "crun") are not: tcpdump
+# could then not be stopped.
+cp "$(command -v tcpdump)" /usr/local/bin/c2-capture
+# Outgoing packets only: an answer needs a question, and the DC broadcasts.
+# ARP, IGMP and ICMPv6 (multicast reports sit behind a hop-by-hop header,
+# "ip6 proto 0") are the kernel looking after its neighbours and groups.
+c2-capture -Z root --immediate-mode -U -n -i any -Q out -w /tmp/c2.pcap \
+  'not arp and not igmp and not icmp6 and not ip6 proto 0' 2>/tmp/tcpdump.log &
+TCPDUMP=$!
+for _ in $(seq 50); do grep -q 'listening on' /tmp/tcpdump.log && break; sleep 0.1; done
+grep -q 'listening on' /tmp/tcpdump.log || { cat /tmp/tcpdump.log; die "tcpdump did not start"; }
+
+start=$(date +%s%N)
+out=$(printf '%s\n' "$ADUSER_PW" | timeout -k 5 30 pamtester tuna-test "$ADUSER" authenticate 2>&1); rc=$?
+ms=$(( ($(date +%s%N) - start) / 1000000 ))
+sleep 1
+# A packet of our own, to prove that the capture sees traffic at all.
+echo control >"/dev/udp/$DC_IP/9"
+sleep 1
+stop tcpdump "$TCPDUMP"
+control=$(c2-capture -nr /tmp/c2.pcap "udp dst port 9 and dst host $DC_IP" 2>/dev/null)
+packets=$(c2-capture -nr /tmp/c2.pcap "not (udp dst port 9 and dst host $DC_IP)" 2>/dev/null)
+
+if [ "$rc" -ne 0 ] && grep -q 'User not known' <<<"$out"; then ok "C2: pam_tuna alone: aduser is an unknown user"
+else bad "C2: pam_tuna alone: aduser is an unknown user" "exit $rc" "$out"; fi
+if grep -A1 "Authenticate user=$ADUSER " /tmp/broker.log | grep -q 'verdict UserUnknown'
+then ok "C2: the broker answered UserUnknown"
+else bad "C2: the broker answered UserUnknown" "not in its log" "$(cat /tmp/broker.log)"; fi
+if [ "$ms" -lt 2000 ]; then ok "C2: answered in $ms ms (bound 2000 ms)"
+else bad "C2: answered at once" "$ms ms, bound 2000 ms"; fi
+if [ -z "$control" ]; then bad "C2: no network traffic" "the capture missed the control packet" "$(cat /tmp/tcpdump.log)"
+elif [ -n "$packets" ]; then bad "C2: no network traffic" "packets sent during the call" "$packets"
+else ok "C2: no network traffic"; fi
+
+# ---- Join the domain and start SSSD.
+phase "join the domain"
+# Written in place: the engine bind-mounts this file. The packages are
+# installed, so the DC can be the only DNS server from here on.
+printf 'search ad.tunatest.lan\nnameserver %s\n' "$DC_IP" >/etc/resolv.conf
+# --stdin-password reads to the end of input, so no newline.
+printf %s "$(cat /t/admin.pw)" | timeout -k 5 90 adcli join --stdin-password -U Administrator \
+  --host-fqdn=client.ad.tunatest.lan ad.tunatest.lan ||
+  die "cannot join the domain (or not within 90 s)"
+
+# - access: C1 is about logins, not policy; the "denied" check below switches
+#   it to "deny".
+# - ldap_idmap_range_*: SSSD's default UIDs are above 200000, which a rootless
+#   engine does not map, so krb5_child could not switch to the user.
+# - ccache: krb5.conf's default is the kernel keyring, which container
+#   seccomp profiles block.
+# - cache_credentials off: every login below is checked by the DC.
+cat >/etc/sssd/sssd.conf <<'CONF'
+[sssd]
+services = nss, pam
+domains = ad.tunatest.lan
+
+[domain/ad.tunatest.lan]
+debug_level = 6
+id_provider = ad
+access_provider = permit
+ad_gpo_access_control = disabled
+ad_hostname = client.ad.tunatest.lan
+use_fully_qualified_names = true
+cache_credentials = false
+dyndns_update = false
+ldap_idmap_range_min = 20000
+ldap_idmap_range_max = 60000
+ldap_idmap_range_size = 20000
+krb5_ccname_template = FILE:/tmp/krb5cc_%U
+fallback_homedir = /home/%u
+CONF
+chown root:sssd /etc/sssd/sssd.conf && chmod 0640 /etc/sssd/sssd.conf
+sed -i -E '/^(passwd|group):/s/files/files sss/' /etc/nsswitch.conf
+# What sssd.service and its tmpfiles.d entry do.
+install -d -o sssd -g sssd -m 0775 /run/sssd
+# SSSD's client library waits up to 5 minutes for an answer.
+lookup() { timeout -k 5 15 "$@"; }
+start_sssd() {
+  # As root, sssd.service wants the sssd group: SSSD's directories belong to it.
+  setpriv --groups sssd /usr/sbin/sssd -i --logger=files >>/tmp/sssd.out 2>&1 &
+  SSSD=$!
+  local end=$((SECONDS + 90))
+  while [ "$SECONDS" -lt "$end" ]; do
+    lookup getent passwd "$ADUSER" >/dev/null && return
+    [ -e "/proc/$SSSD" ] || die "sssd exited"
+    sleep 1
+  done
+  die "SSSD does not resolve $ADUSER"
+}
+# Drops the caches: with them, start_sssd would take an answer from before the
+# restart for a sign that the DC is reachable again.
+stop_sssd() { stop sssd "$SSSD"; rm -f /var/lib/sss/db/*.ldb /var/lib/sss/mc/*; }
+
+phase "start SSSD"
+start_sssd
+
+resolves() { # NAME: getent and id both find aduser, with the same UID
+  local entry uid
+  entry=$(lookup getent passwd "$ADUSER"); uid=$(lookup id -u "$ADUSER" 2>&1)
+  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$ADUSER:$uid" ]; then ok "$1"
+  else bad "$1" "getent and id disagree" "getent: $entry"$'\n'"id: $uid"; fi
+}
+
+# ---- C1: directory logins through the shared stack.
+phase "C1, C8, C4: broker up"
+check "C1: aduser, right password, then account" 0 "$ADUSER_PW"    tuna-sssd "$ADUSER" authenticate acct_mgmt
+check "C1: aduser, wrong password"               1 "wrong"         tuna-sssd "$ADUSER" authenticate
+check "C1: alice through the broker"             0 "correct horse" tuna-sssd alice authenticate acct_mgmt
+check "C1: alice, wrong password"                1 "wrong"         tuna-sssd alice authenticate
+check "C1: local user through pam_unix"          0 "local pw"      tuna-sssd bob authenticate acct_mgmt
+check "C1: local user, wrong password"           1 "wrong"         tuna-sssd bob authenticate
+
+# ---- C8 and C4, the SSSD half: the scripted broker has no user database.
+resolves "C8: aduser resolves, broker up"
+users=$(lookup getent passwd; lookup getent passwd "$ADUSER")
+for field in 1:names 3:UIDs; do
+  dup=$(cut -d: -f"${field%%:*}" <<<"$users" | sort | uniq -d)
+  if ! grep -q '^root:' <<<"$users" || ! grep -q "^$ADUSER:" <<<"$users"
+  then bad "C4: no duplicate ${field#*:}" "root or aduser is not in the list" "$users"
+  elif [ -z "$dup" ]; then ok "C4: no duplicate ${field#*:}"
+  else bad "C4: no duplicate ${field#*:}" "duplicates" "$dup"; fi
+done
+
+# ---- C3: a stopped broker does not block directory logins.
+phase "C3: broker down, then broken"
+stop_broker
+check "C3: broker down: aduser logs in"          0 "$ADUSER_PW"    tuna-sssd "$ADUSER" authenticate acct_mgmt
+check "C3: broker down: aduser, wrong password"  1 "wrong"         tuna-sssd "$ADUSER" authenticate
+check "C3: broker down: alice fails"             1 "correct horse" tuna-sssd alice authenticate
+resolves "C8: aduser resolves, broker down"
+# A broken one is fatal, also for directory users.
+start_broker --hangup
+check "C3: broker hangs up: aduser fails closed" 1 "$ADUSER_PW"    tuna-sssd "$ADUSER" authenticate
+stop_broker
+
+# ---- C1: a user whom the directory's access policy refuses is refused. SSSD
+# says so in the account step; "deny" refuses everybody.
+phase "C1: refused by policy; SSSD down"
+stop_sssd
+sed -i 's/^access_provider = .*/access_provider = deny/' /etc/sssd/sssd.conf
+start_sssd
+start_broker
+check "C1: denied by policy: password is right"  0 "$ADUSER_PW"    tuna-sssd "$ADUSER" authenticate
+check "C1: denied by policy: account refused"    1 ""              tuna-sssd "$ADUSER" acct_mgmt
+check "C1: denied by policy: local user is not"  0 "local pw"      tuna-sssd bob authenticate acct_mgmt
+stop_broker
+
+stop_sssd
+check "C1: sssd down: local user logs in"        0 "local pw"      tuna-sssd bob authenticate acct_mgmt
+! grep -q '^FAIL' /tmp/results
