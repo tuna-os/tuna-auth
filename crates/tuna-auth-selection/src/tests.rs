@@ -164,7 +164,7 @@ fn nothing_left_is_empty() {
     );
 }
 
-// What SSSD sends and accepts: tests/fixtures/sssd/README.md.
+// The JSON of SSSD's formatter and parser, not captured: tests/fixtures/sssd/README.md.
 #[test]
 fn sssd_golden_password_request_parses() {
     assert_eq!(

@@ -124,19 +124,23 @@ page on the DC that takes Negotiate only:
 Last, with `pam_json_services = gdm-switchable-auth` in SSSD's `[pam]` section
 and a small PAM client (`tests/container/gdm-json-client.c`) in GDM's place:
 
-- C7, AD password login: `aduser` signs in through the JSON conversation, a
-  wrong password fails after the same request, and the request equals
-  `sssd_ad_password.json` byte for byte. An ordinary password prompt fails the
-  check. No GDM or greeter.
+- C7, AD password login: **not proven, blocked by an SSSD bug** (see
+  [C7](#c7-sssd-gdm-json-prompts-as-golden-files)). The run expects the bug and
+  reports it as `KNOWN`, not `ok`: SSSD fails to build the JSON, and `aduser`
+  gets a plain password prompt, which works. It fails as soon as SSSD sends
+  JSON. After that, `C7_BLOCKED_BY` in `tests/container/sssd-ad-client.sh` is to
+  be emptied, and the checks proper count: `aduser` signs in through the JSON
+  conversation, a wrong password fails after the same request, and the request
+  equals `sssd_ad_password.json` byte for byte. No GDM or greeter.
 
 `tests/container/systemd.sh` (the `systemd` job of `ci.yml`) covers the rest of
 C5 with the real units and a made-up `sssd.conf`, without SSSD: see
 [C5](#c5-one-owner-per-domain).
 
-Not covered: FreeIPA (still open for every property), C7 for FreeIPA and for
-the mechanisms other than a password, C2's measurement with the real broker, its sign-in
-backends, and its user database (its half of C4 and C8). The last two do not
-exist yet.
+Not covered: FreeIPA (still open for every property), C7 (for an AD password
+because of the SSSD bug; FreeIPA and the other mechanisms have no check), C2's
+measurement with the real broker, its sign-in backends, and its user database
+(its half of C4 and C8). The last two do not exist yet.
 
 ## Teardown (remove everything)
 
@@ -297,12 +301,30 @@ SSSD's JSON protocol is off by default. Turn it on in `sssd.conf` and restart SS
 ```ini
 [pam]
 pam_json_services = gdm-switchable-auth
+# Both: they keep the password out of the log, see below.
+debug_level = 2
+debug_backtrace_enabled = false
 ```
 
-`pam_sss` then sends one `PAM_BINARY_PROMPT` with GDM's CustomJSON struct
-(protocol `auth-mechanisms`, version 1), if the application lists that extension
-in `GDM_SUPPORTED_PAM_EXTENSIONS`. Keep the `debug_level` of `[pam]` below 6:
-from there on SSSD logs the reply, with the password in it.
+`pam_sss` is then meant to send one `PAM_BINARY_PROMPT` with GDM's CustomJSON
+struct (protocol `auth-mechanisms`, version 1). The application must list that
+extension in `GDM_SUPPORTED_PAM_EXTENSIONS`: without it, `pam_sss` 2.13.2 fails
+an assertion and aborts the application as soon as SSSD sends JSON (seen with
+pamtester).
+
+**Known SSSD bug: no JSON for a user who can only use a password.** SSSD fails
+to build the message (`failed to generate JSON message` in `sssd_pam.log`), and
+`pam_sss` falls back to an ordinary `Password: ` prompt. Seen with 2.13.2
+(Fedora 45); the source of 2.13.3 has the same code. The fix is proposed in
+[SSSD/sssd#9824](https://github.com/SSSD/sssd/pull/9824), in no release as of
+2026-12-22. So tuna-greeter must also handle the plain prompt on
+`gdm-switchable-auth`.
+
+**Keep the password out of SSSD's log.** SSSD logs the reply, with the password
+in it, at debug level 6. A lower `debug_level` is not enough: SSSD's debug
+backtrace, on by default, writes the messages of higher levels to
+`sssd_pam.log` when an error follows. So set `debug_backtrace_enabled = false`
+too, on every machine that uses this protocol.
 
 `sssd.conf(5)` says that two-factor authentication is not supported with this
 protocol, and not to turn it on where 2FA is required. So there is no golden
@@ -313,17 +335,20 @@ The files are in `crates/tuna-auth-selection/tests/fixtures/sssd/`, as
 the greeter must answer, with a made-up secret). The README there says how to
 refresh them.
 
-- Samba AD, password: `sssd_ad_password.json`, checked in CI against a real SSSD.
+- Samba AD, password: `sssd_ad_password.json`. Written from SSSD's source, not
+  captured. The check against a real SSSD is in CI but blocked by the bug above.
 - Still open: FreeIPA (password, passkey, smartcard, external IdP), and the
   other mechanisms with AD.
 
 To capture another scenario, run `gdm-json-client` as in
-`tests/container/sssd-ad-client.sh`. It writes the request to a file, also when
-the login then fails; it can answer the password mechanism only.
+`tests/container/sssd-ad-client.sh`, with the two log settings above. It writes
+the request to a file, also when the login then fails; it can answer the
+password mechanism only.
 
 Pass: files committed, and a `tuna-auth-selection` test parses each one
 (`parse_sssd_request`) and builds the matching reply
-(`build_sssd_password_reply` for a password).
+(`build_sssd_password_reply` for a password), and a real SSSD sends the same
+text.
 
 ## C8: both user databases resolve
 
@@ -348,5 +373,5 @@ leaves directory lookups working, and vice versa.
 | C4 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Samba AD: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
 | C6 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
-| C7 | not run | not run | | Samba AD: password login covered in CI by sssd.yml (test client, no GDM); FreeIPA and the other mechanisms are open |
+| C7 | not run | not run | | Samba AD: password login blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA and the other mechanisms are open |
 | C8 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |

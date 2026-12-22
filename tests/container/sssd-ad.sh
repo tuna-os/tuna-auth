@@ -4,7 +4,8 @@
 # of C4 and C8), against the scripted test broker; then C1, C3 and C5 with
 # tuna-idbroker itself; then C6, Kerberos SSO through KCM and SPNEGO, with the
 # scripted broker again and a web page on the domain controller; then C7, an
-# AD password login through SSSD's JSON protocol for GDM.
+# AD password login through SSSD's JSON protocol for GDM, which an SSSD bug still
+# blocks: see C7_BLOCKED_BY in sssd-ad-client.sh.
 #
 #   tests/container/sssd-ad.sh [TARGET_DIR]
 #

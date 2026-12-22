@@ -256,8 +256,10 @@ pub struct SssdRequest {
     pub password_prompt: Option<String>,
 }
 
-/// Parse the request SSSD sends:
+/// Parse a request from SSSD:
 /// `{"authSelection":{"mechanisms":{"<mech>":{...}},"priority":["<mech>"]}}`.
+/// SSSD up to at least 2.13.3 sends none for a user who can only use a password;
+/// `pam_sss` then asks with an ordinary password prompt.
 /// A mechanism counts as offered when it is in both; only the password
 /// mechanism is looked into.
 pub fn parse_sssd_request(input: &str) -> Result<SssdRequest, ParseError> {
