@@ -6,8 +6,9 @@ OIDC provider), or with a Matrix account on Spindle. Enterprise directories
 (FreeIPA, Active Directory) stay on SSSD, side by side with this stack.
 
 **Status: pre-alpha, not shipped.** Nothing here is enabled in Ohio or in
-any TunaOS image. It stays opt-in and un-shipped until an outside security
-review ([SECURITY.md](SECURITY.md); tuna-os/tuna-desktop#1695, risk 1).
+any TunaOS image. It stays opt-in and un-shipped until independent LLM
+security reviews pass ([the review gate](SECURITY.md#review-gate);
+tuna-os/tuna-desktop#1695, risk 1).
 
 Design: [auth-primitives.md](https://github.com/tuna-os/tuna-desktop/blob/main/docs/design/auth-primitives.md)
 and [accounts-cloud-login.md](https://github.com/tuna-os/tuna-desktop/blob/main/docs/design/accounts-cloud-login.md)

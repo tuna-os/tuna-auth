@@ -9,9 +9,29 @@ for this repository. Please do not open a public issue.
 ## Status
 
 tuna-auth is **not shipped**. It is enabled in no TunaOS image, and it must
-not be until an outside reviewer has worked through the checklist below
-(tuna-os/tuna-desktop#1695, risk 1). This document is written for that
-reviewer.
+not be until the review gate below has passed (tuna-os/tuna-desktop#1695,
+risk 1). This document is written for the reviewers.
+
+## Review gate
+
+The security review is done by independent LLM reviewers (decided 2026-12-22).
+A human audit is welcome but not required. The gate passes when:
+
+1. At least two reviewers from different model families have each worked
+   through the whole checklist on the same commit. A reviewer starts from a
+   fresh session, wrote none of the code, and does not see the other's
+   findings.
+2. Each reviewer answers every checklist item with a verdict and the file and
+   line, test or command output that supports it. "Looks fine" is not an answer.
+3. Every critical and high finding is fixed, with a regression test, and
+   checked again by a reviewer that did not write the fix. Every other finding
+   is fixed or has a tracked issue.
+4. The reviews are committed under `docs/reviews/`, naming the commit, the
+   models and the date. Unfixed vulnerabilities go through private reporting
+   first and are added after the fix.
+
+A later change to `pam_tuna`, `tuna-auth-proto`, `tuna-idtasks` or the
+broker's authentication path reopens the gate for the parts it touches.
 
 ## Threat model
 
@@ -103,7 +123,7 @@ systemd themselves.
 
 ## Review checklist
 
-For an outside reviewer. Each item names where to look.
+For each reviewer in the gate above. Each item names where to look.
 
 ### The PAM shim (`crates/pam_tuna`)
 
