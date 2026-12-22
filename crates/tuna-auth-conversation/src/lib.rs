@@ -4,16 +4,17 @@
 //! `authSelection` JSON), `tuna-auth-deviceflow` (the `eidp` poller),
 //! `tuna-auth-offline` (the outcome of an offline check). It does no I/O: no
 //! sockets, no files, no HTTP, no PAM FFI, no clock (the caller passes `now`),
-//! no TPM. It never sees a password or PIN. Passkey assertions are not verified here
-//! (see `docs/passkeys.md`); passkey is never offered.
+//! no TPM. The password or PIN in a reply is handed to the caller, never kept
+//! or printed. Passkey assertions are not verified here (see
+//! `docs/passkeys.md`); passkey is never offered.
 //!
 //! Flow:
 //! 1. [`Conversation::start`] returns [`Outcome::Prompt`] (the JSON for
 //!    `GDM_CUSTOM_JSON`) or [`Outcome::Fallthrough`] when nothing may be
 //!    offered, so the PAM stack falls through to `pam_unix`.
-//! 2. [`Conversation::on_reply`] takes the `authSelection` reply. It only
-//!    names the chosen mechanism, so the result is [`Outcome::NeedSecret`]
-//!    (password/PIN) or [`Outcome::Pending`] (eidp).
+//! 2. [`Conversation::on_reply`] takes the `authSelection` reply. It names the
+//!    chosen mechanism and carries what the user typed, so the result is
+//!    [`Outcome::CheckSecret`] (password/PIN) or [`Outcome::Pending`] (eidp).
 //! 3. [`Conversation::on_secret`] has the secret checked by the caller's
 //!    callback and maps the result to a verdict. The broker implements the
 //!    callback with `tuna_auth_offline::OfflineAuth::check`, which applies the
@@ -29,9 +30,9 @@ use std::time::SystemTime;
 
 use tuna_auth_deviceflow::{DeviceAuthorization, PollOutcome, Poller};
 use tuna_auth_offline::{CheckOutcome, Factor};
-use tuna_auth_proto::Verdict;
+use tuna_auth_proto::{Secret, Verdict};
 use tuna_auth_selection::{
-    Context, Mechanism, Role, UserKind, build_request, offer_for_service, parse_reply,
+    Answer, Context, Mechanism, Role, UserKind, build_request, offer_for_service, parse_reply,
 };
 
 /// Everything a conversation is built from.
@@ -60,8 +61,9 @@ pub enum Outcome {
     /// Nothing may be offered; answer `AuthInfoUnavail` so the stack falls
     /// through.
     Fallthrough,
-    /// Ask for the secret of this mechanism, then call `on_secret`.
-    NeedSecret(Role),
+    /// The password or PIN the user typed. Have it checked through
+    /// `on_secret`; do not prompt again.
+    CheckSecret(Secret),
     /// Online flow running; poll the token endpoint at this time.
     Pending(SystemTime),
     /// The user approved. Tokens are unvalidated; the broker must validate
@@ -92,7 +94,7 @@ impl fmt::Debug for Outcome {
         match self {
             Outcome::Prompt(p) => f.debug_tuple("Prompt").field(p).finish(),
             Outcome::Fallthrough => f.write_str("Fallthrough"),
-            Outcome::NeedSecret(r) => f.debug_tuple("NeedSecret").field(r).finish(),
+            Outcome::CheckSecret(_) => f.write_str("CheckSecret(<redacted>)"),
             Outcome::Pending(t) => f.debug_tuple("Pending").field(t).finish(),
             Outcome::NeedsIdTokenValidation { .. } => {
                 f.write_str("NeedsIdTokenValidation(<redacted>)")
@@ -106,7 +108,7 @@ impl fmt::Debug for Outcome {
 enum State {
     New,
     Offered(Vec<Role>),
-    AwaitSecret,
+    AwaitCheck,
     Polling,
     Finished,
 }
@@ -146,15 +148,14 @@ impl Conversation {
         if let Some(d) = &self.cfg.device {
             mechs.push(d.eidp_mechanism(
                 "Web Login",
-                "Log in online with another device",
                 "Log In",
+                "Log in online with another device",
             ));
         }
         if self.cfg.password || self.cfg.pin {
             mechs.push(Mechanism::Password {
                 name: "Password".into(),
-                init_prompt: "Password".into(),
-                selectable: true,
+                prompt: "Password".into(),
             });
         }
         let mechs = offer_for_service(
@@ -186,18 +187,18 @@ impl Conversation {
         let Ok(reply) = parse_reply(reply_json) else {
             return self.finish(FAIL);
         };
-        let Some(role) = reply.selected else {
+        let Some(answer) = reply.answer else {
             return self.finish(FAIL);
         };
-        if reply.status != "Ok" || !offered.contains(&role) {
+        if reply.status != "Ok" || !offered.contains(&answer.role()) {
             return self.finish(FAIL);
         }
-        match (role, &self.poller) {
-            (Role::Password, _) => {
-                self.state = State::AwaitSecret;
-                Outcome::NeedSecret(Role::Password)
+        match (answer, &self.poller) {
+            (Answer::Password(secret), _) => {
+                self.state = State::AwaitCheck;
+                Outcome::CheckSecret(secret)
             }
-            (Role::Eidp, Some(p)) => {
+            (Answer::Eidp, Some(p)) => {
                 let at = p.next_poll_at();
                 self.state = State::Polling;
                 Outcome::Pending(at)
@@ -208,14 +209,14 @@ impl Conversation {
 
     /// Have the typed password or PIN checked. `check` gets the factor to
     /// check: the password if one is enrolled, else the PIN. The broker
-    /// implements it with `OfflineAuth::check`, which has the secret and the
-    /// clock.
+    /// implements it with `OfflineAuth::check`, given the secret from
+    /// [`Outcome::CheckSecret`] and the clock.
     ///
     /// `check` is called at most once, and not at all unless a secret was
-    /// asked for. A failed password is never retried as a PIN: that would
+    /// received. A failed password is never retried as a PIN: that would
     /// spend the TPM's lockout attempts.
     pub fn on_secret(&mut self, check: impl FnOnce(Factor) -> CheckOutcome) -> Outcome {
-        if !matches!(self.state, State::AwaitSecret) {
+        if !matches!(self.state, State::AwaitCheck) {
             return self.finish(FAIL);
         }
         let factor = if self.cfg.password {

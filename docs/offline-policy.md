@@ -110,7 +110,8 @@ the sealer that `hsm_type` selects:
   outcome is "unavailable".
 
 `crates/tuna-auth-conversation`, the login state machine the broker will
-drive, verifies no secret itself. `Conversation::on_secret` takes a callback,
+drive, verifies no secret itself. `Conversation::on_reply` returns the typed
+secret as `Outcome::CheckSecret`. `Conversation::on_secret` takes a callback,
 which the broker implements with `OfflineAuth::check`, and calls it at most
 once: for the password if one is enrolled, otherwise for the PIN. A failed
 password is not retried as a PIN, because that would spend the TPM's lockout
