@@ -44,7 +44,8 @@ jobs:
           if [ "$EVENT" = pull_request ]; then
             # HEAD is the merge commit; its first parent is the base branch.
             changed=$(git diff --name-only HEAD^1 HEAD -- crates/pam_tuna \
-              crates/tuna-auth-proto tests/container .github/workflows/sssd.yml)
+              crates/tuna-auth-proto tests/container .github/workflows/sssd.yml \
+              Cargo.toml Cargo.lock rust-toolchain.toml)
             echo "${changed:-nothing relevant changed}"
             [ -n "$changed" ] || run=false
           fi
@@ -55,5 +56,9 @@ jobs:
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
       - if: steps.changes.outputs.run == 'true'
         run: sudo apt-get install -y --no-install-recommends libpam0g-dev
+      - if: steps.changes.outputs.run == 'true'
+        run: tests/container/sssd-ad-limits-test.sh
+      # Its own time limits add up to less than timeout-minutes, so that a stall
+      # ends with the logs of both containers and not with a cancelled job.
       - if: steps.changes.outputs.run == 'true'
         run: tests/container/sssd-ad.sh

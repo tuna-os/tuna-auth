@@ -91,6 +91,8 @@ and on pull requests that touch `pam_tuna`, the protocol crate or
 `tests/container`. It provisions a Samba AD DC in one Fedora container, joins a
 second one to it with `adcli`, and runs SSSD, the real `pam_tuna.so` and the
 stack above there. It needs podman or docker and removes everything at exit.
+Every step has a time limit; when one is hit, the run fails and prints the logs
+of both containers (`tests/container/sssd-ad-limits-test.sh` tests that).
 
 It uses the test broker `scripted_broker`, **not `tuna-idbroker`**, and covers:
 

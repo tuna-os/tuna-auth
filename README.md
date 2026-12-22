@@ -38,6 +38,7 @@ draws. The broker builds it; the shim passes it through as opaque bytes.
 cargo test --workspace
 tests/container/pamtester.sh          # real Linux-PAM as root, in a container
 tests/container/sssd-ad.sh            # the same beside SSSD and a Samba AD DC, in two containers
+tests/container/sssd-ad-limits-test.sh # sssd-ad.sh ends by itself when a container blocks (stub engine)
 scripts/check-shim-exports.sh         # the .so exports only pam_sm_*
 cd fuzz && cargo +nightly fuzz run decode_broker
 ```
