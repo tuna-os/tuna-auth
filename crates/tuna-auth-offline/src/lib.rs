@@ -50,6 +50,12 @@ pub enum SealError {
     InvalidBlob,
     /// The TPM is unavailable or rejected an operation.
     Tpm,
+    /// The PIN is empty, too long, or contains a NUL byte. Nothing was tried.
+    UnusablePin,
+    /// The TPM rejected the PIN and counted the failure.
+    WrongPin,
+    /// The TPM is in dictionary-attack lockout; the PIN was not checked.
+    LockedOut,
 }
 
 impl fmt::Display for SealError {
@@ -59,6 +65,9 @@ impl fmt::Display for SealError {
             SealError::Random => "could not generate sealing nonce",
             SealError::InvalidBlob => "invalid sealed blob",
             SealError::Tpm => "TPM operation failed",
+            SealError::UnusablePin => "unusable PIN",
+            SealError::WrongPin => "wrong PIN",
+            SealError::LockedOut => "TPM is in dictionary-attack lockout",
         })
     }
 }

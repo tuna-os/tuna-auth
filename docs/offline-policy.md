@@ -20,17 +20,23 @@ passes. This policy is implemented as pure decision logic in
   cache entry remains within `offline_max_days`; otherwise deny.
 - The TPM-backed sealer binds to PCR 7 (Secure Boot state), matching Ohio's
   disk-unlock policy. The opt-in `tpm` feature in `crates/tuna-auth-offline`
-  uses `tss-esapi`; its sealed object leaves `noDA` clear, but the current PCR
-  policy has no authorization value and does not permit PIN authentication.
-  `pin_allowed()` stays false until a later slice binds the PIN as the sealed
-  object's authorization value using `PolicyPCR` plus `PolicyAuthValue`, so
-  the TPM's dictionary-attack lockout can count PIN failures. The software
-  (`soft`) sealer does not provide hardware lockout, and the feature is off by
-  default.
-- The ignored TPM integration test exercises sealing/unsealing, tampering
-  rejection, and PCR 7 policy rejection against swtpm. Run it with
-  `TUNA_AUTH_TPM_TCTI=swtpm:host=localhost,port=2321 cargo test -p tuna-auth-offline --features tpm -- --ignored`;
-  it extends PCR 7, so it must only be run against swtpm. CI installs and starts
-  swtpm and runs this test. PIN authorization (`PolicyPCR` plus
-  `PolicyAuthValue`) and broker wiring (`/dev/tpmrm0` `DeviceAllow` and
-  selecting the sealer from `hsm_type`) remain future work.
+  uses `tss-esapi` and is off by default. It seals in two ways:
+  - The local password verifier (`seal`) uses a `PolicyPCR` policy without an
+    authorization value. The TPM does not rate-limit it.
+  - The PIN verifier (`seal_with_pin`) uses `PolicyPCR` plus
+    `PolicyAuthValue`, with the PIN as the object's authorization value and
+    `noDA` clear. The TPM counts wrong PINs and refuses every PIN during its
+    dictionary-attack lockout. How many failures it allows, and how fast it
+    forgets them, are the TPM's own settings; a correct PIN does not reset the
+    count.
+- A PIN lockout does not block the local password: the parent key is `noDA`.
+- `pin_allowed()` stays false until the broker enrols and checks PINs through
+  the PIN-bound calls. The software (`soft`) sealer never provides hardware
+  lockout.
+- The ignored TPM tests cover sealing/unsealing, tampering, PCR 7 policy
+  rejection, wrong PINs and lockout. They extend PCR 7 and leave the TPM
+  locked out, so they refuse to run against anything but swtpm, and need a
+  fresh one each time. CI starts swtpm and runs them. To run them by hand:
+  `TUNA_AUTH_TPM_TCTI=swtpm:host=localhost,port=2321 cargo test -p tuna-auth-offline --features tpm -- --ignored --test-threads=1`.
+- Broker wiring (`/dev/tpmrm0` `DeviceAllow` and selecting the sealer from
+  `hsm_type`) remains future work.
