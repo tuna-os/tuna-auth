@@ -3,8 +3,9 @@
 **Status: decided, opt-in only.** tuna-auth is enabled in no TunaOS image
 until the external security review in
 [tuna-os/tuna-desktop#1695](https://github.com/tuna-os/tuna-desktop/issues/1695)
-passes. This policy is implemented as pure decision logic in
-`crates/tuna-auth-offline`; wiring it into the broker remains future work.
+passes. This policy, and the layer the broker will call to apply it, are
+implemented in `crates/tuna-auth-offline`; `tuna-idbroker` does not call it
+yet.
 
 ## Decisions
 
@@ -30,13 +31,40 @@ passes. This policy is implemented as pure decision logic in
     forgets them, are the TPM's own settings; a correct PIN does not reset the
     count.
 - A PIN lockout does not block the local password: the parent key is `noDA`.
-- `pin_allowed()` stays false until the broker enrols and checks PINs through
-  the PIN-bound calls. The software (`soft`) sealer never provides hardware
-  lockout.
+- `pin_allowed()` stays false: it describes a sealer's plain `seal`, which
+  never limits guesses in hardware. `OfflineSealer::supports_pin()` is what
+  permits a PIN. It is true only for the TPM, where `OfflineRecord` enrols and
+  checks PINs through the PIN-bound calls. The software (`soft`) sealer never
+  provides hardware lockout.
 - The ignored TPM tests cover sealing/unsealing, tampering, PCR 7 policy
   rejection, wrong PINs and lockout. They extend PCR 7 and leave the TPM
   locked out, so they refuse to run against anything but swtpm, and need a
   fresh one each time. CI starts swtpm and runs them. To run them by hand:
   `TUNA_AUTH_TPM_TCTI=swtpm:host=localhost,port=2321 cargo test -p tuna-auth-offline --features tpm -- --ignored --test-threads=1`.
-- Broker wiring (`/dev/tpmrm0` `DeviceAllow` and selecting the sealer from
-  `hsm_type`) remains future work.
+
+## The layer for the broker
+
+`crates/tuna-auth-offline/src/record.rs` has no file I/O and reads no clock:
+
+- `OfflineSealer` is chosen by `hsm_type`: exactly `soft` or `tpm`. `tpm`
+  without a reachable TPM, or in a build without the feature, is an error. It
+  never falls back to `soft`.
+- `OfflineRecord` holds one user's last online check, sealed password and PIN
+  verifiers, and one limiter per factor. It encodes to and from bytes.
+- `check_password` and `check_pin` apply the policy above (with the
+  configured `offline_max_days`), then the limiter, and only then unseal and
+  verify. A TPM error or damaged blob is "unavailable": neither a success nor
+  a counted guess.
+
+The sealed blobs are authenticated, but the record's timestamp and limiter
+counters are **not**. Whoever can write the stored record can extend the
+offline period or clear a lockout, so it must live in the broker's private
+state directory. The broker must store the record after every check, before it
+reports the outcome.
+
+## What remains
+
+- Calling this layer from `tuna-idbroker`.
+- The `hsm_type` configuration key.
+- Storing the record on disk.
+- `DeviceAllow` for `/dev/tpmrm0` in the broker's unit.

@@ -153,10 +153,14 @@ For an outside reviewer. Each item names where to look.
       sealed object's authorization value (`PolicyPCR` plus
       `PolicyAuthValue`), so the TPM's dictionary-attack lockout counts PIN
       failures, and a lockout leaves the local password usable. swtpm CI covers
-      round-trip, tampering, PCR-policy rejection and lockout. `pin_allowed`
-      remains false until the broker uses the PIN-bound calls. Broker wiring
-      (`/dev/tpmrm0` `DeviceAllow`, selecting the sealer from `hsm_type`)
-      remains. (Verifier and parameter floor:
+      round-trip, tampering, PCR-policy rejection and lockout. The layer
+      the broker will call exists (`crates/tuna-auth-offline/src/record.rs`):
+      sealer selection without fallback to software, the per-user record,
+      enrolment and checks. The record's timestamp and limiter counters are
+      not authenticated; they rely on the broker's private state directory.
+      What remains is calling it from `tuna-idbroker`, the `hsm_type` config
+      key, storing the record on disk, and the `/dev/tpmrm0` `DeviceAllow`.
+      Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
       `crates/tuna-auth-lockout`.)

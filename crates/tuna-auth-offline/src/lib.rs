@@ -5,6 +5,8 @@
 //! TPM-backed [`Sealer`]. The broker passes bytes in and persists the bytes
 //! [`Verifier::to_bytes`] returns. Guesses go through [`attempt`], which asks
 //! the [`tuna_auth_lockout::Limiter`] before it spends an Argon2id hash.
+//! [`OfflineRecord`] joins these into the per-user state the broker stores,
+//! with enrolment and the password and PIN checks.
 //!
 //! Blob layout: `[version: u8][factor: u8][PHC string, UTF-8]`. Only
 //! Argon2id v19 with parameters at or above the [`Floor`] is accepted.
@@ -30,6 +32,8 @@ pub const MAX_BLOB: usize = 4096;
 pub const VERSION: u8 = 1;
 /// Largest sealed verifier blob.
 pub const MAX_SEALED_BLOB: usize = MAX_BLOB + 1 + 12 + 16;
+/// Largest sealed blob of any sealer: room for the TPM's key objects too.
+pub const MAX_STORED_BLOB: usize = MAX_BLOB + 2048;
 /// Default maximum age of an offline cache entry, in days.
 pub const DEFAULT_OFFLINE_MAX_DAYS: u32 = 14;
 const SOFT_SEAL_VERSION: u8 = 1;
@@ -74,6 +78,10 @@ impl fmt::Display for SealError {
 
 impl std::error::Error for SealError {}
 
+mod record;
+pub use record::{
+    CheckOutcome, EnrollError, HsmType, OfflineRecord, OfflineSealer, RecordError, SealerError,
+};
 #[cfg(feature = "tpm")]
 mod tpm;
 #[cfg(feature = "tpm")]
@@ -195,10 +203,7 @@ impl OfflineCache {
     /// Whether this cache may be used at `now`, including the exact expiry
     /// boundary. A future timestamp fails closed.
     pub fn is_valid_at(&self, now: SystemTime, offline_max_days: u32) -> bool {
-        now.duration_since(self.last_verified_online)
-            .is_ok_and(|age| {
-                age <= Duration::from_secs(u64::from(offline_max_days).saturating_mul(86_400))
-            })
+        is_fresh(self.last_verified_online, now, offline_max_days)
     }
 
     /// Time of the last successful online check.
@@ -210,6 +215,12 @@ impl OfflineCache {
     pub fn sealed_verifier(&self) -> &[u8] {
         &self.sealed_verifier
     }
+}
+
+fn is_fresh(last_verified_online: SystemTime, now: SystemTime, offline_max_days: u32) -> bool {
+    now.duration_since(last_verified_online).is_ok_and(|age| {
+        age <= Duration::from_secs(u64::from(offline_max_days).saturating_mul(86_400))
+    })
 }
 
 /// Current reachability and account status reported by the identity provider.
@@ -246,11 +257,30 @@ pub fn offline_decision(
     now: SystemTime,
     provider: ProviderStatus,
 ) -> OfflineDecision {
+    offline_decision_with_max_days(cache, now, provider, DEFAULT_OFFLINE_MAX_DAYS)
+}
+
+/// Like [`offline_decision`] with a configured `offline_max_days`.
+pub fn offline_decision_with_max_days(
+    cache: &OfflineCache,
+    now: SystemTime,
+    provider: ProviderStatus,
+    offline_max_days: u32,
+) -> OfflineDecision {
+    decide(cache.last_verified_online, now, provider, offline_max_days)
+}
+
+fn decide(
+    last_verified_online: SystemTime,
+    now: SystemTime,
+    provider: ProviderStatus,
+    offline_max_days: u32,
+) -> OfflineDecision {
     match provider {
         ProviderStatus::Active => OfflineDecision::UseOnline,
         ProviderStatus::Disabled => OfflineDecision::DenyAndInvalidate,
         ProviderStatus::Unreachable => {
-            if cache.is_valid_at(now, DEFAULT_OFFLINE_MAX_DAYS) {
+            if is_fresh(last_verified_online, now, offline_max_days) {
                 OfflineDecision::AllowOffline
             } else {
                 OfflineDecision::Deny
@@ -413,6 +443,12 @@ impl Params {
 pub struct Verifier {
     factor: Factor,
     phc: String,
+}
+
+impl Drop for Verifier {
+    fn drop(&mut self) {
+        self.phc.zeroize();
+    }
 }
 
 impl Verifier {
@@ -707,6 +743,22 @@ mod tests {
             offline_decision(&fresh_cache, now, ProviderStatus::Active),
             OfflineDecision::UseOnline
         );
+    }
+
+    #[test]
+    fn offline_decision_uses_the_configured_maximum_age() {
+        let checked = SystemTime::UNIX_EPOCH + Duration::from_secs(10_000);
+        let cache = OfflineCache::new(checked, vec![1, 2, 3]);
+        let now = checked + Duration::from_secs(3 * 86_400);
+        for (days, expected) in [
+            (2, OfflineDecision::Deny),
+            (3, OfflineDecision::AllowOffline),
+        ] {
+            assert_eq!(
+                offline_decision_with_max_days(&cache, now, ProviderStatus::Unreachable, days),
+                expected
+            );
+        }
     }
 
     #[test]
