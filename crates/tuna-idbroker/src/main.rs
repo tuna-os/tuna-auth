@@ -1,4 +1,9 @@
-//! `tuna-idbroker [--config-dir DIR] [--pam-socket PATH] [--check-config]`
+//! `tuna-idbroker [--config-dir DIR] [--pam-socket PATH] [--check-config [--sssd-dir DIR]]`
+//!
+//! `--check-config` validates the configuration and exits. With `--sssd-dir`
+//! it also refuses a provider domain that SSSD serves too. The unit runs that
+//! as root before each start, because the broker's own user cannot read
+//! `sssd.conf`; the running broker never does.
 //!
 //! Under systemd the PAM socket comes from socket activation
 //! (`tuna-idbroker-pam.socket`). `--pam-socket` binds one itself, for
@@ -22,6 +27,7 @@ struct Args {
     config_dir: PathBuf,
     pam_socket: Option<PathBuf>,
     check_config: bool,
+    sssd_dir: Option<PathBuf>,
 }
 
 fn parse_args() -> Result<Args, String> {
@@ -29,6 +35,7 @@ fn parse_args() -> Result<Args, String> {
         config_dir: PathBuf::from(DEFAULT_CONFIG_DIR),
         pam_socket: None,
         check_config: false,
+        sssd_dir: None,
     };
     let mut it = std::env::args().skip(1);
     while let Some(arg) = it.next() {
@@ -38,12 +45,16 @@ fn parse_args() -> Result<Args, String> {
                 a.pam_socket = Some(it.next().ok_or("--pam-socket needs a value")?.into())
             }
             "--check-config" => a.check_config = true,
+            "--sssd-dir" => a.sssd_dir = Some(it.next().ok_or("--sssd-dir needs a value")?.into()),
             "--version" => {
                 println!("tuna-idbroker {}", env!("CARGO_PKG_VERSION"));
                 std::process::exit(0);
             }
             _ => return Err(format!("unknown argument {arg:?}")),
         }
+    }
+    if a.sssd_dir.is_some() && !a.check_config {
+        return Err("--sssd-dir works only with --check-config".into());
     }
     Ok(a)
 }
@@ -71,6 +82,9 @@ fn run() -> Result<(), String> {
     let args = parse_args()?;
     let config = Config::load_dir(&args.config_dir).map_err(|e| e.to_string())?;
     if args.check_config {
+        if let Some(dir) = &args.sssd_dir {
+            config.check_sssd_overlap(dir).map_err(|e| e.to_string())?;
+        }
         println!(
             "{}: {} provider(s) ok",
             args.config_dir.display(),

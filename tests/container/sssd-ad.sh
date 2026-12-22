@@ -1,7 +1,8 @@
 #!/usr/bin/bash
 # pam_tuna.so beside a real SSSD joined to a real, throwaway Samba AD domain:
 # the Samba AD part of docs/test-plan-sssd.md (C1, C2, C3, and the SSSD half
-# of C4 and C8), against the scripted test broker, not tuna-idbroker.
+# of C4 and C8), against the scripted test broker; then C1, C3 and C5 with
+# tuna-idbroker itself.
 #
 #   tests/container/sssd-ad.sh [TARGET_DIR]
 #
@@ -33,6 +34,7 @@ engine() { # SECONDS ARGS...
 
 phase "build"
 cargo build -p pam_tuna --lib --example scripted_broker
+cargo build -p tuna-idbroker --bins
 
 net=pamtuna-sssd-$$ dc=pamtuna-dc-$$ client=pamtuna-client-$$
 work=$(mktemp -d)
@@ -53,7 +55,7 @@ trap 'exit 130' INT
 trap 'exit 143' TERM
 
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
-cp "$TARGET/debug/examples/scripted_broker" tests/container/sssd-ad-*.sh "$work/"
+cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh "$work/"
 
 # Fresh passwords for each run. The prefix meets AD's complexity rule.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }

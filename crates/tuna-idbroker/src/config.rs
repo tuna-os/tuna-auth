@@ -15,13 +15,17 @@
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,
 //! an empty allowlist, or a non-HTTPS issuer (except on loopback, for
-//! tests) are errors, and the broker refuses to start.
+//! tests) are errors, and the broker refuses to start. So is a domain that
+//! SSSD serves too, which the unit's pre-start check looks for
+//! ([`Config::check_sssd_overlap`]).
 
 use std::collections::BTreeSet;
 use std::fmt;
+use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Deserialize;
+use tuna_auth_policy::DomainConflict;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -171,6 +175,16 @@ fn valid_id(s: &str) -> bool {
             .all(|b| b.is_ascii_lowercase() || b.is_ascii_digit() || b == b'-')
 }
 
+/// `None` if there is no such file. The error names the path and never the
+/// contents. Lossy: a stray byte in a comment is no reason to stop.
+fn read_if_present(path: &Path) -> Result<Option<String>, ConfigError> {
+    match std::fs::read(path) {
+        Ok(b) => Ok(Some(String::from_utf8_lossy(&b).into_owned())),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(ConfigError(format!("{}: {e}", path.display()))),
+    }
+}
+
 impl Config {
     /// Parse and validate one or more files' contents, already read.
     pub fn from_sources<'a>(
@@ -268,6 +282,58 @@ impl Config {
             texts.push((f.display().to_string(), t));
         }
         Config::from_sources(texts.iter().map(|(n, t)| (n.as_str(), t.as_str())))
+    }
+
+    /// Refuse a provider domain that SSSD serves too, going by `sssd.conf`
+    /// and `conf.d/*.conf` in `dir` (`/etc/sssd`). A missing directory or
+    /// file means no SSSD. The files can hold a bind password, so nothing
+    /// from them is reported except a domain that a provider lists too.
+    pub fn check_sssd_overlap(&self, dir: &Path) -> Result<(), ConfigError> {
+        let mut files = vec![dir.join("sssd.conf")];
+        let conf_d = dir.join("conf.d");
+        let err = |e| ConfigError(format!("{}: {e}", conf_d.display()));
+        match std::fs::read_dir(&conf_d) {
+            Ok(entries) => {
+                for entry in entries {
+                    let entry = entry.map_err(err)?;
+                    let name = entry.file_name();
+                    let name = name.as_encoded_bytes();
+                    // SSSD skips hidden files too.
+                    if name.ends_with(b".conf") && !name.starts_with(b".") {
+                        files.push(entry.path());
+                    }
+                }
+            }
+            Err(e) if e.kind() == ErrorKind::NotFound => {}
+            Err(e) => return Err(err(e)),
+        }
+        files[1..].sort();
+
+        let ours: Vec<&str> = self
+            .providers
+            .iter()
+            .flat_map(|p| p.domains.iter().map(String::as_str))
+            .collect();
+        let mut domains = Vec::new();
+        for file in &files {
+            let Some(text) = read_if_present(file)? else {
+                continue;
+            };
+            // One file at a time: a snippet without a section header must not
+            // continue the section that the file before it ended in.
+            if let Err(conflict) = tuna_auth_policy::check_sssd_overlap(&text, &ours) {
+                for d in conflict.domains {
+                    if !domains.contains(&d) {
+                        domains.push(d);
+                    }
+                }
+            }
+        }
+        if domains.is_empty() {
+            Ok(())
+        } else {
+            Err(ConfigError(DomainConflict { domains }.to_string()))
+        }
     }
 
     /// The provider that owns a login name, by its domain: `alice@example.org`

@@ -15,11 +15,12 @@ sssd_logs() {
 }
 
 if [ "$LIMIT" != checks ]; then
-  touch /tmp/results /tmp/broker.log /tmp/sssd.out
+  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out
   timeout -k 10 "$LIMIT" bash "$0" "$DC_IP" checks; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
-  echo "--- broker log"; cat /tmp/broker.log
+  echo "--- scripted broker log"; cat /tmp/broker.log
+  echo "--- tuna-idbroker log"; cat /tmp/idbroker.log
   [ "$rc" -eq 0 ] || sssd_logs
   echo "sssd-ad: $pass passed, $fail failed"
   exit "$rc"
@@ -246,4 +247,47 @@ stop_broker
 
 stop_sssd
 check "C1: sssd down: local user logs in"        0 "local pw"      tuna-sssd bob authenticate acct_mgmt
+
+# ---- The real broker beside SSSD: C5's check against the sssd.conf in use,
+# then C1 and C3 again. It has no sign-in backend yet, so no user of its own.
+phase "tuna-idbroker: C5, C1, C3"
+sed -i 's/^access_provider = .*/access_provider = permit/' /etc/sssd/sssd.conf
+start_sssd
+auth_d=$(mktemp -d /tmp/auth.d.XXXXXX)
+provider_owns() { # DOMAIN
+  cat >"$auth_d/home.toml" <<TOML
+[[provider]]
+id = "home"
+kind = "oidc"
+issuer = "https://mail.example.org/"
+client_id = "tuna-login"
+domains = ["$1"]
+allow = ["anyone"]
+TOML
+}
+check_config() { timeout -k 5 30 /t/tuna-idbroker --check-config --config-dir "$auth_d" --sssd-dir /etc/sssd 2>&1; }
+
+provider_owns ad.tunatest.lan
+out=$(check_config); rc=$?
+if [ "$rc" -eq 1 ] && grep -q 'also owned by SSSD.*ad\.tunatest\.lan' <<<"$out"
+then ok "C5: a provider domain that SSSD serves is refused and named"
+else bad "C5: a provider domain that SSSD serves is refused and named" "exit $rc" "$out"; fi
+provider_owns example.org
+out=$(check_config); rc=$?
+if [ "$rc" -eq 0 ]; then ok "C5: another provider domain is accepted"
+else bad "C5: another provider domain is accepted" "exit $rc" "$out"; fi
+
+/t/tuna-idbroker --config-dir "$auth_d" --pam-socket "$SOCK" 2>>/tmp/idbroker.log &
+BROKER=$!
+# Its log, not the socket: it sets the socket's mode after creating it.
+for _ in $(seq 50); do grep -q 'ready: 1 provider' /tmp/idbroker.log && break; sleep 0.1; done
+grep -q 'ready: 1 provider' /tmp/idbroker.log || die "tuna-idbroker did not start"
+check "C1: tuna-idbroker: aduser logs in"          0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate acct_mgmt
+check "C1: tuna-idbroker: aduser, wrong password"  1 "wrong"      tuna-sssd "$ADUSER" authenticate
+if grep -q "Authenticate .*user=\"$ADUSER\" -> UserUnknown" /tmp/idbroker.log
+then ok "C1: tuna-idbroker answered UserUnknown for aduser"
+else bad "C1: tuna-idbroker answered UserUnknown for aduser" "not in its log" "$(cat /tmp/idbroker.log)"; fi
+stop tuna-idbroker "$BROKER"; rm -f "$SOCK"
+check "C3: tuna-idbroker stopped: aduser logs in"  0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate acct_mgmt
+stop_sssd
 ! grep -q '^FAIL' /tmp/results

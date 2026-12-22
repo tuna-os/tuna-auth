@@ -1,7 +1,7 @@
 # Test plan: tuna-auth beside SSSD (FreeIPA and Active Directory)
 
 Issue: tuna-os/tuna-auth#2. Status: **no live run done yet**; see the results
-table. Part of the Samba AD side runs in CI: see [In CI](#in-ci-samba-ad-with-the-scripted-broker).
+table. Part of the Samba AD side runs in CI: see [In CI](#in-ci-samba-ad).
 
 ## Scope and design
 
@@ -43,7 +43,7 @@ Throwaway realms and accounts only. Never join a real domain.
   (tuna-os/ohio#116); an Ohio VM after that. Install `sssd`, `sssd-ipa`,
   `sssd-ad`, `realmd`, `adcli`, `freeipa-client`, `pamtester`, `krb5-workstation`,
   `curl`, `tcpdump`, `systemd` (for `userdbctl`) and the tuna-auth build
-  (`pam_tuna.so`, `tuna-idbroker` once it exists).
+  (`pam_tuna.so`, `tuna-idbroker`).
 - PAM stack under test (the stack in `tests/container/pamtester-inner.sh`,
   `tuna-unix`, with `pam_sss` added after the broker):
 
@@ -84,17 +84,17 @@ realm join --user=Administrator ad.tunatest.lan   # password from stdin
 A client is joined to one directory at a time unless a row says otherwise;
 `realm leave` / `ipa-client-install --uninstall` between runs.
 
-## In CI: Samba AD with the scripted broker
+## In CI: Samba AD
 
 `.github/workflows/sssd.yml` runs `tests/container/sssd-ad.sh` weekly, by hand,
-and on pull requests that touch `pam_tuna`, the protocol crate or
-`tests/container`. It provisions a Samba AD DC in one Fedora container, joins a
+and on pull requests that touch `pam_tuna`, `tuna-idbroker`, the protocol or policy
+crate, or `tests/container`. It provisions a Samba AD DC in one Fedora container, joins a
 second one to it with `adcli`, and runs SSSD, the real `pam_tuna.so` and the
 stack above there. It needs podman or docker and removes everything at exit.
 Every step has a time limit; when one is hit, the run fails and prints the logs
 of both containers (`tests/container/sssd-ad-limits-test.sh` tests that).
 
-It uses the test broker `scripted_broker`, **not `tuna-idbroker`**, and covers:
+With the test broker `scripted_broker`, which can sign users in, it covers:
 
 - C1: `aduser` through `pam_sss`, a broker user, a local user; wrong passwords;
   a user refused by SSSD's access policy. pamtester only, no ssh or GDM login.
@@ -104,7 +104,21 @@ It uses the test broker `scripted_broker`, **not `tuna-idbroker`**, and covers:
 - C4 and C8, the SSSD half: `aduser` resolves with the broker up and stopped,
   and no name or UID appears twice. The broker's own user database is not there.
 
-FreeIPA, C5, C6, C7 and everything that needs the real broker are not covered.
+Then, with the real `tuna-idbroker` and a provider for `example.org`:
+
+- C1: `aduser` logs in, a wrong password fails, and the broker's log shows
+  `UserUnknown` for `aduser`.
+- C3: `aduser` logs in after the broker is stopped.
+- C5: `--check-config --sssd-dir /etc/sssd` accepts `example.org`, and refuses
+  and names `ad.tunatest.lan` when the provider owns that instead.
+
+`tests/container/systemd.sh` (the `systemd` job of `ci.yml`) covers the rest of
+C5 with the real units and a made-up `sssd.conf`, without SSSD: see
+[C5](#c5-one-owner-per-domain).
+
+Not covered: FreeIPA, C6, C7, C2's measurement with the real broker, its sign-in
+backends, and its user database (its half of C4 and C8). The last two do not
+exist yet.
 
 ## Teardown (remove everything)
 
@@ -200,12 +214,42 @@ refused, not shadowed.
 ## C5: one owner per domain
 
 Unit tests: `cargo test -p tuna-auth-policy sssd`
-(`tuna_auth_policy::check_sssd_overlap`). Live, once `tuna-idbroker` exists:
+(`tuna_auth_policy::check_sssd_overlap`) and
+`cargo test -p tuna-idbroker --test sssd_overlap` (which files are read).
+
+Only root and the `sssd` group may read `sssd.conf`, and it can hold a bind
+password, so the broker's own user gets no access to it. Instead
+`tuna-idbroker.service` has an `ExecStartPre=+` line: before each start, a short
+root process reads `/etc/sssd/sssd.conf` and `/etc/sssd/conf.d/*.conf`, compares
+their domains and realms with the providers', and fails on an overlap. The
+broker then does not start. A change to `sssd.conf` counts from the next start.
+
+`Restart=on-failure` repeats a refused start until systemd's start limit; the
+service then stays in `failed`. `tests/container/systemd-inner.sh` checks that
+a local user can log in after that. A login during the retries can fail closed,
+because the socket still accepts it; that is not tested. After fixing the
+configuration, clear both units: `systemctl reset-failed tuna-idbroker.service
+tuna-idbroker-pam.socket`, then start both.
+
+Live:
 
 ```sh
 # with the client joined to ipa.tunatest.lan
-echo 'domain = ipa.tunatest.lan' | sudo tee -a /etc/tuna/auth.d/provider.conf  # throwaway
-sudo systemctl restart tuna-idbroker; systemctl is-active tuna-idbroker; journalctl -u tuna-idbroker -n 5
+sudo tee /etc/tuna/auth.d/c5.toml <<'TOML'   # throwaway
+[[provider]]
+id = "c5"
+kind = "oidc"
+issuer = "https://mail.example.org/"
+client_id = "tuna-login"
+domains = ["ipa.tunatest.lan"]
+allow = ["anyone"]
+TOML
+sudo systemctl restart tuna-idbroker; systemctl is-active tuna-idbroker; journalctl -u tuna-idbroker -n 20
+# again with a domain that SSSD does not serve
+sudo sed -i 's/^domains = .*/domains = ["example.org"]/' /etc/tuna/auth.d/c5.toml
+sudo systemctl reset-failed tuna-idbroker.service tuna-idbroker-pam.socket
+sudo systemctl start tuna-idbroker-pam.socket tuna-idbroker.service; systemctl is-active tuna-idbroker
+sudo rm /etc/tuna/auth.d/c5.toml
 ```
 
 Pass: the broker refuses to start, and the log names `ipa.tunatest.lan`.
@@ -257,11 +301,11 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`) |
 | C2 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
-| C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
+| C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`) |
 | C4 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
-| C5 | not run | not run | | unit tests only |
+| C5 | not run | not run | | Unit tests. Samba AD: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
 | C6 | not run | not run | | |
 | C7 | not run | not run | | |
 | C8 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |

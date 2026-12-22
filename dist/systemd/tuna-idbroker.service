@@ -8,6 +8,11 @@ Wants=network-online.target
 [Service]
 Type=notify
 Sockets=tuna-idbroker-pam.socket
+# One owner per domain: refuse to start if a provider's domain is also SSSD's.
+# "+" runs this one short process as root, outside the sandbox below: only
+# root and the sssd group may read sssd.conf, and the broker must not, because
+# the file can hold a bind password. It reads, compares and exits.
+ExecStartPre=+/usr/libexec/tuna-idbroker --check-config --config-dir /etc/tuna/auth.d --sssd-dir /etc/sssd
 ExecStart=/usr/libexec/tuna-idbroker --config-dir /etc/tuna/auth.d
 Restart=on-failure
 
