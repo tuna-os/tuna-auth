@@ -165,19 +165,32 @@ With `scripted_broker`:
   `authenticate`, and `acct_mgmt` answers `Permission denied`. pamtester only, no
   ssh or GDM login.
 - C2: `pam_tuna` alone refuses `ipauser` as unknown, and the broker's log shows
-  `UserUnknown`. Time and traffic are measured in the Samba AD job only.
+  `UserUnknown`.
 - C3: `ipauser` logs in with the broker stopped, a wrong password and the broker
   user still fail, `ipadenied` is still refused in the account step, and `ipauser`
   fails closed when the broker hangs up.
 - C4 and C8, the SSSD half: `ipauser` resolves with the broker up and stopped,
   and no name or UID appears twice.
 
-Then, with the real `tuna-idbroker`:
+With the real `tuna-idbroker` and a provider for `example.org`, before the client
+is enrolled and SSSD starts:
+
+- C2: `pam_tuna` alone refuses `ipauser` as unknown, in under 2 seconds, the
+  broker's log shows `UserUnknown`, and a packet capture of the call is empty. A
+  control packet to the server proves that the capture works.
+
+Later, with SSSD running and `tuna-idbroker` again:
 
 - C5: `--check-config --sssd-dir /etc/sssd` refuses and names `ipa.tunatest.lan`,
   and accepts `example.org`.
 - C1: `ipauser` logs in, a wrong password fails, and the broker's log shows
   `UserUnknown` for `ipauser`.
+- C3: `ipauser` logs in when the broker is stopped (no socket), when it was killed
+  (a socket nobody listens on), and when an invalid configuration keeps it from
+  starting. In the first two cases a wrong password still fails, and with the
+  broker stopped `ipadenied` is still refused in the account step. A broker that
+  accepts the connection and then hangs or hangs up fails closed by design (see
+  [C3](#c3-broker-down-does-not-block-directory-logins-broken-fails-closed)).
 
 Last, with `scripted_broker` again and SSSD's cache switched to `KCM:`:
 
@@ -194,10 +207,9 @@ Last, with `scripted_broker` again and SSSD's cache switched to `KCM:`:
 - FreeIPA: C7 (the GDM prompts), and OTP, passkey, smartcard and external IdP
   logins.
 - Samba AD: C7, for a password because of the SSSD bug; the other mechanisms have
-  no check.
-- Both: real ssh and GDM logins on a VM, C2's measurement with the real broker,
-  its sign-in backends, and its user database (its half of C4 and C8). The last
-  two do not exist yet.
+  no check. C2's measurement with the real broker.
+- Both: real ssh and GDM logins on a VM, the real broker's sign-in backends, and
+  its user database (its half of C4 and C8). The last two do not exist yet.
 
 ## Teardown (remove everything)
 
@@ -425,8 +437,8 @@ leaves directory lookups working, and vice versa.
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
 | C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: no real ssh or console/GDM login |
-| C2 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker). FreeIPA: the `UserUnknown` answer only |
-| C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: scripted broker only |
+| C2 | covered in CI: `SSSD with FreeIPA (containers)` | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker). FreeIPA: measured with `tuna-idbroker`, which has no sign-in backend yet; measure again when one lands. No live run |
+| C3 | covered in CI: `SSSD with FreeIPA (containers)` | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: `tuna-idbroker` stopped, killed, and unable to start. A broker that hangs or hangs up fails closed by design. No live run |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
 | C6 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | sssd.yml, with the scripted broker, `curl`, and `sssd_kcm` started without its systemd units. No live run |

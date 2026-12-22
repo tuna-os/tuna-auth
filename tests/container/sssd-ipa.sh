@@ -1,10 +1,11 @@
 #!/usr/bin/bash
 # pam_tuna.so beside a real SSSD enrolled in a real, throwaway FreeIPA domain:
-# the FreeIPA part of docs/test-plan-sssd.md (C1, C3, the broker's answer from
-# C2, and the SSSD half of C4 and C8), against the scripted test broker, with one
-# user whom FreeIPA's access rules (HBAC) let in and one whom they refuse; then
-# C5 and C1 with tuna-idbroker itself; then C6, Kerberos SSO through KCM and
-# SPNEGO, with the scripted broker again and FreeIPA's own web server.
+# the FreeIPA part of docs/test-plan-sssd.md (C1, C2, C3, and the SSSD half of
+# C4 and C8), against the scripted test broker, with one user whom FreeIPA's
+# access rules (HBAC) let in and one whom they refuse; C2's time and network
+# traffic with tuna-idbroker itself; C5, C1 and C3 (stopped, crashed, unable to
+# start) with tuna-idbroker too; then C6, Kerberos SSO through KCM and SPNEGO,
+# with the scripted broker again and FreeIPA's own web server.
 # sssd-ad.sh does the same for Samba AD.
 #
 #   tests/container/sssd-ipa.sh [TARGET_DIR]
@@ -134,13 +135,15 @@ fetch /etc/ipa/ca.crt ca.crt
 server_ip=$(engine 15 inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")
 
 phase "client: at most ${CLIENT_LIMIT}s"
-# DAC_READ_SEARCH: SSSD's PAM responder and its Kerberos and LDAP helpers carry
-# it as a file capability, and it is not in the engine's default set.
+# NET_RAW: tcpdump (podman does not grant it by default). DAC_READ_SEARCH:
+# SSSD's PAM responder and its Kerberos and LDAP helpers carry it as a file
+# capability, and it is not in the engine's default set.
 # The client keeps to its limit itself, so that it can print its logs. The
 # limit here is for a client that cannot even do that.
 rc=0
 engine $((CLIENT_LIMIT + 30)) run --name "$client" --hostname client.ipa.tunatest.lan --network "$net" \
-  --add-host "$SERVER_NAME:$server_ip" --cap-add DAC_READ_SEARCH -v "$work:/t:ro,z" \
+  --add-host "$SERVER_NAME:$server_ip" --cap-add NET_RAW --cap-add DAC_READ_SEARCH \
+  -v "$work:/t:ro,z" \
   "$IMAGE" bash /t/sssd-ipa-client.sh "$CLIENT_LIMIT" || rc=$?
 case $rc in 124 | 137) echo "the client did not finish within its limit" >&2; rc=2 ;; esac
 exit "$rc"
