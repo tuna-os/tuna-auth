@@ -37,7 +37,8 @@ Throwaway realms and accounts only. Never join a real domain.
   GitHub-hosted runner. A live run with a VM client still needs servers that it
   can reach. karnataka has room for FreeIPA (about 2 GB RAM); punjab's disk has
   not.
-  - FreeIPA: realm `IPA.TUNATEST.LAN`, domain `ipa.tunatest.lan`, user `ipauser`.
+  - FreeIPA: realm `IPA.TUNATEST.LAN`, domain `ipa.tunatest.lan`, user `ipauser`,
+    and `ipadenied`, whom no HBAC rule lets in.
   - Samba AD DC: realm `AD.TUNATEST.LAN`, domain `ad.tunatest.lan`, user `aduser`.
   - Each DC gets a fixed IP on a private libvirt network; the client uses the
     DCs as its DNS.
@@ -157,12 +158,17 @@ not map FreeIPA's default UIDs and the installer refuses a start below 60000.
 
 With `scripted_broker`:
 
-- C1: `ipauser` through `pam_sss`, with the account step under FreeIPA's default
-  `allow_all` rule; a broker user; a local user; wrong passwords. pamtester only.
+- C1: `ipauser` through `pam_sss`; a broker user; a local user; wrong passwords;
+  a user refused by FreeIPA's access rules (HBAC). The default `allow_all` rule is
+  disabled, and the rule `tunatest_ipauser` allows `ipauser` every service on the
+  client. No enabled rule matches `ipadenied`: the right password passes
+  `authenticate`, and `acct_mgmt` answers `Permission denied`. pamtester only, no
+  ssh or GDM login.
 - C2: `pam_tuna` alone refuses `ipauser` as unknown, and the broker's log shows
   `UserUnknown`. Time and traffic are measured in the Samba AD job only.
 - C3: `ipauser` logs in with the broker stopped, a wrong password and the broker
-  user still fail, and `ipauser` fails closed when the broker hangs up.
+  user still fail, `ipadenied` is still refused in the account step, and `ipauser`
+  fails closed when the broker hangs up.
 - C4 and C8, the SSSD half: `ipauser` resolves with the broker up and stopped,
   and no name or UID appears twice.
 
@@ -185,8 +191,8 @@ Last, with `scripted_broker` again and SSSD's cache switched to `KCM:`:
 
 ## Not covered in CI
 
-- FreeIPA: C7 (the GDM prompts), and a login that an HBAC rule denies. OTP,
-  passkey, smartcard and external IdP logins neither.
+- FreeIPA: C7 (the GDM prompts), and OTP, passkey, smartcard and external IdP
+  logins.
 - Samba AD: C7, for a password because of the SSSD bug; the other mechanisms have
   no check.
 - Both: real ssh and GDM logins on a VM, C2's measurement with the real broker,
@@ -418,7 +424,7 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: the same, without a user refused by policy (HBAC) |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: no real ssh or console/GDM login |
 | C2 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker). FreeIPA: the `UserUnknown` answer only |
 | C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: scripted broker only |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
