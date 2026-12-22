@@ -59,12 +59,43 @@ yet.
 The sealed blobs are authenticated, but the record's timestamp and limiter
 counters are **not**. Whoever can write the stored record can extend the
 offline period or clear a lockout, so it must live in the broker's private
-state directory. The broker must store the record after every check, before it
-reports the outcome.
+state directory. It must be stored after every check, before the outcome is
+reported; the store below does both.
+
+## The store
+
+`OfflineStore` (`crates/tuna-auth-offline/src/store.rs`) keeps the records on
+disk, so that wrong guesses, lockouts and invalidation survive a restart. The
+broker calls it rather than `OfflineRecord` directly.
+
+- The directory must already exist and be private to the broker (0700). A
+  symlink, or any access for group or others, is refused. The store never
+  creates the directory or changes its mode. With systemd's `DynamicUser=`,
+  `/var/lib/<name>` is a symlink, so the broker would have to pass the
+  resolved path.
+- Each user has one file, `<uid>.offline`. A file that is a symlink, not a
+  regular file, open to group or others, or longer than any valid record is
+  refused.
+- Writes go to a temporary file that is synced and renamed into place, then
+  the directory is synced. One lock file, held across the whole load, change
+  and store, serialises every operation.
+- A check stores the record before it returns. If loading or storing fails,
+  the outcome is "unavailable" for right and wrong secrets alike. If the
+  provider reported the account disabled, the factors may then still be on
+  disk, and the broker must call `invalidate`.
+- Checks and enrolment leave a damaged record in place and never treat it as
+  an empty one. The next successful online login (`record_online`) replaces
+  it with a record without factors, which also resets its limiters.
+- For `hsm_type` `soft`, `load_or_create_soft_key` keeps the key in `soft.key`
+  in the same directory. Whoever can read the directory therefore has both the
+  key and the sealed verifiers. The broker must not call it for `tpm`.
+
+The store relies on the broker's private 0700 state directory. It does **not**
+protect against someone who can write there or restore an old copy: that can
+clear a lockout, extend the offline period or bring back a removed factor.
 
 ## What remains
 
 - Calling this layer from `tuna-idbroker`.
 - The `hsm_type` configuration key.
-- Storing the record on disk.
 - `DeviceAllow` for `/dev/tpmrm0` in the broker's unit.

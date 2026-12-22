@@ -2,9 +2,10 @@
 //! per-user record, enrolment, and the password and PIN checks.
 //!
 //! Bytes in, bytes out: no file I/O, no sockets, and the caller passes `now`.
-//! A check changes the record (limiter counters, invalidation), so the broker
-//! must store [`OfflineRecord::to_bytes`] after every check and before it
-//! reports the outcome; otherwise a restart forgets wrong guesses.
+//! A check changes the record (limiter counters, invalidation), so
+//! [`OfflineRecord::to_bytes`] must be stored after every check and before the
+//! outcome is reported; otherwise a restart forgets wrong guesses.
+//! [`crate::OfflineStore`] does that.
 //!
 //! The sealed blobs are authenticated by the sealer. The timestamp and the
 //! limiter counters are NOT: whoever can write the stored record can extend
@@ -40,6 +41,10 @@ use crate::{
 };
 
 const RECORD_VERSION: u8 = 1;
+const TIME_LEN: usize = 1 + 8 + 4;
+/// Length of the longest record [`OfflineRecord::from_bytes`] accepts.
+pub(crate) const MAX_RECORD: usize =
+    1 + TIME_LEN + 1 + 2 * (4 + MAX_STORED_BLOB) + 2 * (1 + 4 + 4 + TIME_LEN);
 const HAS_PASSWORD: u8 = 1;
 const HAS_PIN: u8 = 2;
 const HAS_NOT_BEFORE: u8 = 1;
@@ -337,7 +342,7 @@ impl OfflineRecord {
         self.enroll_password_with(sealer, password, Params::default())
     }
 
-    fn enroll_password_with(
+    pub(crate) fn enroll_password_with(
         &mut self,
         sealer: &OfflineSealer,
         password: &[u8],
@@ -388,7 +393,7 @@ impl OfflineRecord {
         )
     }
 
-    fn check_password_with(
+    pub(crate) fn check_password_with(
         &mut self,
         sealer: &OfflineSealer,
         password: &[u8],
@@ -858,6 +863,17 @@ mod tests {
                 assert_eq!(reload(&r), r);
             }
         }
+    }
+
+    #[test]
+    fn longest_record_has_the_maximum_length() {
+        let mut r = OfflineRecord::new(t0());
+        r.password = Some(vec![1; MAX_STORED_BLOB]);
+        r.pin = Some(vec![2; MAX_STORED_BLOB]);
+        r.password_limiter.not_before = Some(t0());
+        r.pin_limiter.not_before = Some(t0());
+        assert_eq!(r.to_bytes().len(), MAX_RECORD);
+        assert_eq!(reload(&r), r);
     }
 
     #[test]
