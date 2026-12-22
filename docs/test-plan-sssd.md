@@ -173,10 +173,20 @@ Then, with the real `tuna-idbroker`:
 - C1: `ipauser` logs in, a wrong password fails, and the broker's log shows
   `UserUnknown` for `ipauser`.
 
+Last, with `scripted_broker` again and SSSD's cache switched to `KCM:`:
+
+- C6: as for Samba AD, but the page is FreeIPA's own Kerberos sign-in,
+  `https://ipa.ipa.tunatest.lan/ipa/session/login_kerberos`, so no extra web
+  service is set up. It answers `401` to `ipauser` before the login. After it,
+  `klist` shows the TGT in the `KCM:` cache, the page answers `200` without a
+  password, and `klist` lists the `HTTP/ipa.ipa.tunatest.lan` ticket. A login of
+  `alice` leaves that cache as it was, and after `kdestroy` the page answers
+  `401` again. `sssd_kcm` runs without its systemd units; `curl` only, no browser.
+
 ## Not covered in CI
 
-- FreeIPA: C6 (Kerberos SSO), C7 (the GDM prompts), and a login that an HBAC rule
-  denies. OTP, passkey, smartcard and external IdP logins neither.
+- FreeIPA: C7 (the GDM prompts), and a login that an HBAC rule denies. OTP,
+  passkey, smartcard and external IdP logins neither.
 - Samba AD: C7, for a password because of the SSSD bug; the other mechanisms have
   no check.
 - Both: real ssh and GDM logins on a VM, C2's measurement with the real broker,
@@ -413,6 +423,6 @@ leaves directory lookups working, and vice versa.
 | C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: scripted broker only |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
-| C6 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker). FreeIPA is open |
+| C6 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | sssd.yml, with the scripted broker, `curl`, and `sssd_kcm` started without its systemd units. No live run |
 | C7 | not run | not run | | Samba AD: password login blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA and the other mechanisms are open |
 | C8 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |

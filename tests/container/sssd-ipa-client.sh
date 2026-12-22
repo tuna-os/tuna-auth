@@ -11,11 +11,12 @@ IPAUSER_PW=$(cat /t/ipauser.pw)
 
 sssd_logs() {
   echo "--- sssd output"; cat /tmp/sssd.out
+  echo "--- sssd_kcm output"; cat /tmp/kcm.out
   for f in /var/log/sssd/*.log; do echo "--- $f"; tail -n 150 "$f"; done
 }
 
 if [ "$LIMIT" != checks ]; then
-  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out
+  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out /tmp/kcm.out
   timeout -k 10 "$LIMIT" bash "$0" checks; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
@@ -31,7 +32,7 @@ die() { echo "$1"; exit 2; }
 
 phase "install packages"
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-client \
-  krb5-workstation pamtester shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm krb5-workstation curl pamtester shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -133,6 +134,8 @@ timeout -k 5 30 kinit -k -c FILE:/tmp/host.ccache host/client.ipa.tunatest.lan |
   die "the host keytab does not work"
 # - access: FreeIPA's own rules (HBAC). A new server has one, allow_all.
 # - selinux_provider: a container has no SELinux policy to write a login to.
+# - ccache: a file, so that a problem with KCM shows in the C6 phase only,
+#   which switches to it.
 # - cache_credentials off: every login below is checked by the server.
 cat >/etc/sssd/sssd.conf <<'CONF'
 [sssd]
@@ -170,6 +173,9 @@ start_sssd() {
   done
   die "SSSD does not resolve $IPAUSER"
 }
+# Drops the caches: with them, start_sssd would take an answer from before the
+# restart for a sign that the server is reachable again.
+stop_sssd() { stop sssd "$SSSD"; rm -f /var/lib/sss/db/*.ldb /var/lib/sss/mc/*; }
 start_sssd
 
 resolves() { # NAME: getent and id both find ipauser, with the same UID
@@ -249,5 +255,81 @@ if grep -q "Authenticate .*user=\"$IPAUSER\" -> UserUnknown" /tmp/idbroker.log
 then ok "C1: tuna-idbroker answered UserUnknown for ipauser"
 else bad "C1: tuna-idbroker answered UserUnknown for ipauser" "not in its log" "$(cat /tmp/idbroker.log)"; fi
 stop tuna-idbroker "$BROKER"; rm -f "$SOCK"
-stop sssd "$SSSD"
+stop_sssd
+
+# ---- C6: pam_sss puts the ticket into KCM, and it opens FreeIPA's own
+# Kerberos sign-in page, which takes nothing else.
+phase "C6: Kerberos SSO through KCM and SPNEGO"
+KCM_SOCK=/run/.heim_org.h5l.kcm-socket
+# What sssd-kcm.socket and sssd-kcm.service do: the socket is root's, open to
+# everyone, and the first client starts the responder as the sssd user.
+start_kcm() {
+  systemd-socket-activate -l "$KCM_SOCK" \
+    setpriv --reuid sssd --regid sssd --init-groups --bounding-set -all,+dac_read_search,+setgid,+setuid \
+    /usr/libexec/sssd/sssd_kcm --logger=files >>/tmp/kcm.out 2>&1 &
+  KCM=$!
+  for _ in $(seq 50); do [ -S "$KCM_SOCK" ] && break; sleep 0.1; done
+  [ -S "$KCM_SOCK" ] || die "the KCM socket did not appear"
+  chmod 0666 "$KCM_SOCK"
+}
+# First in the directory, because the first value counts.
+cat >/etc/krb5.conf.d/00-c6 <<'CONF'
+[libdefaults]
+    default_ccache_name = KCM:
+CONF
+sed -i 's/^krb5_ccname_template = .*/krb5_ccname_template = KCM:/' /etc/sssd/sssd.conf
+printf '\n[kcm]\ndebug_level = 6\n' >>/etc/sssd/sssd.conf
+start_kcm
+start_sssd
+start_broker
+
+ipauser_uid=$(lookup id -u "$IPAUSER") || die "no UID for $IPAUSER"
+ipauser_gid=$(lookup id -g "$IPAUSER") || die "no GID for $IPAUSER"
+# KCM tells users apart by the UID of the process. No input: nothing here may
+# wait for a password.
+as_ipauser() {
+  timeout -k 5 30 setpriv --reuid "$ipauser_uid" --regid "$ipauser_gid" --clear-groups \
+    env -i PATH="$PATH" LC_ALL=C "$@" </dev/null 2>&1
+}
+# FreeIPA refuses a request without its own address as the referer. curl keeps
+# no cookies, so the session of one request cannot let the next one in.
+page() { # NAME STATUS
+  local got
+  got=$(as_ipauser curl --negotiate -u : -sS --max-time 20 -o /dev/null -w '%{http_code}' \
+    --cacert /etc/ipa/ca.crt -e https://ipa.ipa.tunatest.lan/ipa \
+    https://ipa.ipa.tunatest.lan/ipa/session/login_kerberos)
+  if [ "$got" = "$2" ]; then ok "$1"; else bad "$1" "want $2" "$got"; fi
+}
+no_ticket() { # NAME: KCM answers, and has nothing for ipauser
+  local out rc
+  out=$(as_ipauser klist); rc=$?
+  if [ "$rc" -eq 1 ] && grep -q "Credentials cache 'KCM:.*' not found" <<<"$out"; then ok "$1"
+  else bad "$1" "exit $rc" "$out"; fi
+}
+
+no_ticket "C6: before the login: ipauser has no ticket"
+page "C6: before the login: the page answers 401" 401
+
+check "C6: ipauser logs in" 0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate
+tickets=$(as_ipauser klist)
+if grep -q '^Ticket cache: KCM:' <<<"$tickets" && grep -q ' krbtgt/IPA\.TUNATEST\.LAN@' <<<"$tickets"
+then ok "C6: the login put a TGT into KCM"
+else bad "C6: the login put a TGT into KCM" "not in klist" "$tickets"; fi
+page "C6: the page answers 200 without a password" 200
+before=$(as_ipauser klist -A)
+if grep -q ' HTTP/ipa\.ipa\.tunatest\.lan@' <<<"$before"; then ok "C6: klist lists the page's service ticket"
+else bad "C6: klist lists the page's service ticket" "not in klist" "$before"; fi
+
+check "C6: alice logs in through the broker" 0 "correct horse" tuna-sssd alice authenticate acct_mgmt
+after=$(as_ipauser klist -A)
+if grep -q ' krbtgt/' <<<"$before" && [ "$before" = "$after" ]; then ok "C6: alice's login leaves ipauser's KCM cache alone"
+else bad "C6: alice's login leaves ipauser's KCM cache alone" "no TGT before, or changed" "$before"$'\n'"--- after"$'\n'"$after"; fi
+
+out=$(as_ipauser kdestroy); rc=$?
+if [ "$rc" -eq 0 ]; then ok "C6: kdestroy"; else bad "C6: kdestroy" "exit $rc" "$out"; fi
+no_ticket "C6: after kdestroy: ipauser has no ticket"
+page "C6: after kdestroy: the page answers 401" 401
+stop_broker
+stop_sssd
+stop sssd_kcm "$KCM"
 ! grep -q '^FAIL' /tmp/results
