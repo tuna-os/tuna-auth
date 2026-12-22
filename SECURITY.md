@@ -202,7 +202,9 @@ For each reviewer in the gate above. Each item names where to look.
 - [ ] Conversation driver (offer, lock-screen filter, device-flow tokens never
       `Success`): `crates/tuna-auth-conversation`. It verifies no secret
       itself: `on_secret` calls the broker's callback at most once and maps
-      every outcome to a verdict. The callback must be `OfflineAuth::check`
+      every outcome to a verdict. The secret arrives in the `authSelection`
+      reply; `on_reply` returns it as a `Secret` (wiped on drop, not shown by
+      `Debug`). The callback must be `OfflineAuth::check`
       (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
       policy, the lockout and the sealer to the stored record.
 - [ ] The systemd unit's sandboxing (`systemd-analyze security`), and

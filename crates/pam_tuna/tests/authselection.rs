@@ -1,12 +1,14 @@
 //! Golden `authSelection` payloads through the relay.
 //!
-//! The fixtures under `tests/fixtures/authselection` are hand-built to the
-//! shape gnome-shell's `js/gdm/authServicesSSSDSwitchable.js` parses from
-//! SSSD's `gdm-switchable-auth` conversation: `authSelection.mechanisms`
-//! keyed by id, each with `name`, `role`, `selectable` and `initPrompt`;
-//! `eidp` adds `linkPrompt`, `uri`, `code` and `timeout`; `passkey` adds the
-//! PIN and touch prompts. Replies are `authSelection` with `status` and the
-//! selected mechanism. The shim must pass them through untouched.
+//! The fixtures under `tests/fixtures/authselection` are hand-built, with the
+//! fields SSSD 2.13.2 sends on `gdm-switchable-auth`
+//! (`src/responder/pam/pamsrv_json.c`) and gnome-shell 51.2 reads
+//! (`js/gdm/authServicesSSSDSwitchable.js`): `authSelection.mechanisms` keyed
+//! by id, each with `name` and `role`. `password` adds `prompt`; `eidp` adds
+//! `initPrompt`, `linkPrompt`, `uri`, `code` and `timeout`; `passkey` adds
+//! the instructions, the PIN fields, `kerberos` and `cryptoChallenge`.
+//! Replies are `authSelection` with `status` and, under the selected
+//! mechanism, what the user typed. The shim must pass them through untouched.
 
 #![allow(clippy::unwrap_used)]
 
@@ -61,12 +63,33 @@ fn fixtures_have_the_documented_shape() {
         let v: serde_like::Probe = serde_like::probe(json);
         assert!(v.has("\"authSelection\""), "{name}");
         assert!(v.has("\"mechanisms\""), "{name}");
-        assert!(v.has("\"initPrompt\""), "{name}");
+        assert!(!v.has("\"selectable\""), "{name}");
         assert!(serde_like::probe(reply).has("\"status\":\"Ok\""), "{name}");
     }
-    let eidp = serde_like::probe(CASES[2].1);
-    for key in ["\"linkPrompt\"", "\"uri\"", "\"code\""] {
-        assert!(eidp.has(key), "{key}");
+    let passkey: &[&str] = &[
+        "initInstruction",
+        "keyConnected",
+        "pinRequest",
+        "pinAttempts",
+        "pinPrompt",
+        "touchInstruction",
+        "kerberos",
+        "cryptoChallenge",
+    ];
+    let eidp: &[&str] = &["initPrompt", "linkPrompt", "uri", "code", "timeout"];
+    for ((name, json, reply), (keys, reply_keys)) in CASES.into_iter().zip([
+        (&["prompt"][..], &["password"][..]),
+        (passkey, &["pin", "kerberos", "cryptoChallenge"]),
+        (eidp, &[]),
+    ]) {
+        for key in keys {
+            let key = format!("\"{key}\":");
+            assert!(serde_like::probe(json).has(&key), "{name}: {key}");
+        }
+        for key in reply_keys {
+            let key = format!("\"{key}\":");
+            assert!(serde_like::probe(reply).has(&key), "{name}: {key}");
+        }
     }
 }
 

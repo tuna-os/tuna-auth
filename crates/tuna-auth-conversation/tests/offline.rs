@@ -11,12 +11,11 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use tuna_auth_conversation::{Config, Conversation, Outcome};
 use tuna_auth_offline::{HsmType, OfflineAuth, ProviderStatus};
 use tuna_auth_proto::Verdict;
-use tuna_auth_selection::{Context, Role, UserKind};
+use tuna_auth_selection::{Context, UserKind};
 
 const UID: u32 = 60_001;
 const MAX_DAYS: u32 = 14;
 const DAY: Duration = Duration::from_secs(86_400);
-const REPLY: &str = r#"{"authSelection":{"status":"Ok","password":{"selected":"password"}}}"#;
 
 /// The last online login.
 fn t0() -> SystemTime {
@@ -54,7 +53,7 @@ impl StateDir {
 
     /// One unlock with a freshly opened [`OfflineAuth`], like a broker that
     /// restarted.
-    fn unlock(&self, secret: &[u8], provider: ProviderStatus, now: SystemTime) -> Outcome {
+    fn unlock(&self, typed: &str, provider: ProviderStatus, now: SystemTime) -> Outcome {
         let auth = self.auth();
         let enrolled = auth.enrolled(UID).unwrap();
         let mut c = Conversation::new(Config {
@@ -66,8 +65,12 @@ impl StateDir {
             device: None,
         });
         assert!(matches!(c.start(now), Outcome::Prompt(_)));
-        assert_eq!(c.on_reply(REPLY), Outcome::NeedSecret(Role::Password));
-        c.on_secret(|factor| auth.check(UID, factor, secret, provider, MAX_DAYS, now))
+        let reply =
+            format!(r#"{{"authSelection":{{"status":"Ok","password":{{"password":"{typed}"}}}}}}"#);
+        let Outcome::CheckSecret(secret) = c.on_reply(&reply) else {
+            panic!("expected CheckSecret")
+        };
+        c.on_secret(|factor| auth.check(UID, factor, secret.expose(), provider, MAX_DAYS, now))
     }
 }
 
@@ -82,16 +85,16 @@ fn unlock_follows_the_stored_policy() {
     let dir = StateDir::enrolled();
     let offline = ProviderStatus::Unreachable;
     for (secret, provider, now, verdict) in [
-        (&b"local pw"[..], offline, t0() + DAY, Verdict::Success),
-        (b"local px", offline, t0() + DAY, Verdict::AuthErr),
-        (b"local pw", offline, t0() + 15 * DAY, Verdict::PermDenied),
+        ("local pw", offline, t0() + DAY, Verdict::Success),
+        ("local px", offline, t0() + DAY, Verdict::AuthErr),
+        ("local pw", offline, t0() + 15 * DAY, Verdict::PermDenied),
     ] {
         assert_eq!(dir.unlock(secret, provider, now), Outcome::Done(verdict));
         assert!(dir.record().exists());
     }
     // Even with the right password and a recent online login.
     assert_eq!(
-        dir.unlock(b"local pw", ProviderStatus::Disabled, t0() + DAY),
+        dir.unlock("local pw", ProviderStatus::Disabled, t0() + DAY),
         Outcome::Done(Verdict::PermDenied)
     );
     assert!(!dir.record().exists());
@@ -100,13 +103,13 @@ fn unlock_follows_the_stored_policy() {
 #[test]
 fn guesses_are_counted_across_restarts() {
     let dir = StateDir::enrolled();
-    let unlock = |secret: &[u8], now| dir.unlock(secret, ProviderStatus::Unreachable, now);
+    let unlock = |typed: &str, now| dir.unlock(typed, ProviderStatus::Unreachable, now);
     let now = t0() + DAY;
     for _ in 0..4 {
-        assert_eq!(unlock(b"no", now), Outcome::Done(Verdict::AuthErr));
+        assert_eq!(unlock("no", now), Outcome::Done(Verdict::AuthErr));
     }
     // The right password is refused until the delay has passed.
-    assert_eq!(unlock(b"local pw", now), Outcome::Done(Verdict::AuthErr));
+    assert_eq!(unlock("local pw", now), Outcome::Done(Verdict::AuthErr));
     let later = now + Duration::from_secs(2);
-    assert_eq!(unlock(b"local pw", later), Outcome::Done(Verdict::Success));
+    assert_eq!(unlock("local pw", later), Outcome::Done(Verdict::Success));
 }

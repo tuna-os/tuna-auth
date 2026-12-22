@@ -9,6 +9,8 @@
 //! separate PIN mechanism.
 
 use serde_json::Value;
+use tuna_auth_proto::Secret;
+use zeroize::Zeroize;
 
 /// Largest reply accepted, in bytes.
 pub const MAX_REPLY_LEN: usize = 16 * 1024;
@@ -16,44 +18,46 @@ pub const MAX_REPLY_LEN: usize = 16 * 1024;
 /// The PAM service GDM and the lock screen share.
 pub const SWITCHABLE_SERVICE: &str = "gdm-switchable-auth";
 
-/// One selectable authentication mechanism.
+/// One authentication mechanism to offer. The fields and their wire names are
+/// those of SSSD 2.13.2 (`src/responder/pam/pamsrv_json.c`), which gnome-shell
+/// 51.2 (`js/gdm/authServicesSSSDSwitchable.js`) reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Mechanism {
     /// Password prompt.
     Password {
         /// Display name.
         name: String,
-        /// Prompt text.
-        init_prompt: String,
-        /// Whether the user may pick it.
-        selectable: bool,
+        /// The question shown above the password entry.
+        prompt: String,
     },
     /// Passkey device.
     Passkey {
         /// Display name.
         name: String,
-        /// Prompt text.
-        init_prompt: String,
-        /// Whether the user may pick it.
-        selectable: bool,
+        /// Shown while no key is connected.
+        init_instruction: String,
+        /// Whether a key is connected. gnome-shell asks for the PIN only then.
+        key_connected: bool,
         /// Whether a PIN is requested.
         pin_request: bool,
         /// Remaining PIN attempts.
         pin_attempts: u32,
         /// PIN prompt text.
         pin_prompt: String,
-        /// Touch prompt text.
-        touch_prompt: String,
+        /// Shown after the PIN, while the key waits for a touch.
+        touch_instruction: String,
+        /// Whether this is a Kerberos passkey login. Echoed in the reply.
+        kerberos: bool,
+        /// Kerberos challenge, empty without Kerberos. Echoed in the reply.
+        crypto_challenge: String,
     },
     /// Online IdP device flow.
     Eidp {
         /// Display name.
         name: String,
-        /// Prompt text.
+        /// Label of the button that opens the login dialog.
         init_prompt: String,
-        /// Whether the user may pick it.
-        selectable: bool,
-        /// Text of the link button.
+        /// Message in the login dialog, next to the URI and the code.
         link_prompt: String,
         /// Verification URI.
         uri: String,
@@ -107,64 +111,47 @@ impl Mechanism {
 
     fn to_json(&self) -> String {
         let s = |v: &str| Value::from(v).to_string();
-        let (name, init, sel) = match self {
-            Mechanism::Password {
-                name,
-                init_prompt,
-                selectable,
-            }
-            | Mechanism::Passkey {
-                name,
-                init_prompt,
-                selectable,
-                ..
-            }
-            | Mechanism::Eidp {
-                name,
-                init_prompt,
-                selectable,
-                ..
-            } => (name, init_prompt, selectable),
-        };
-        let mut out = format!(
-            "{{\"name\":{},\"role\":\"{}\",\"selectable\":{},\"initPrompt\":{}",
-            s(name),
-            self.role().as_str(),
-            sel,
-            s(init)
-        );
+        let role = self.role().as_str();
         match self {
-            Mechanism::Password { .. } => {}
+            Mechanism::Password { name, prompt } => format!(
+                "{{\"name\":{},\"role\":\"{role}\",\"prompt\":{}}}",
+                s(name),
+                s(prompt)
+            ),
             Mechanism::Passkey {
+                name,
+                init_instruction,
+                key_connected,
                 pin_request,
                 pin_attempts,
                 pin_prompt,
-                touch_prompt,
-                ..
-            } => {
-                out += &format!(
-                    ",\"pinRequest\":{pin_request},\"pinAttempts\":{pin_attempts},\"pinPrompt\":{},\"touchPrompt\":{}",
-                    s(pin_prompt),
-                    s(touch_prompt)
-                );
-            }
+                touch_instruction,
+                kerberos,
+                crypto_challenge,
+            } => format!(
+                "{{\"name\":{},\"role\":\"{role}\",\"initInstruction\":{},\"keyConnected\":{key_connected},\"pinRequest\":{pin_request},\"pinAttempts\":{pin_attempts},\"pinPrompt\":{},\"touchInstruction\":{},\"kerberos\":{kerberos},\"cryptoChallenge\":{}}}",
+                s(name),
+                s(init_instruction),
+                s(pin_prompt),
+                s(touch_instruction),
+                s(crypto_challenge)
+            ),
             Mechanism::Eidp {
+                name,
+                init_prompt,
                 link_prompt,
                 uri,
                 code,
                 timeout,
-                ..
-            } => {
-                out += &format!(
-                    ",\"linkPrompt\":{},\"uri\":{},\"code\":{},\"timeout\":{timeout}",
-                    s(link_prompt),
-                    s(uri),
-                    s(code)
-                );
-            }
+            } => format!(
+                "{{\"name\":{},\"role\":\"{role}\",\"initPrompt\":{},\"linkPrompt\":{},\"uri\":{},\"code\":{},\"timeout\":{timeout}}}",
+                s(name),
+                s(init_prompt),
+                s(link_prompt),
+                s(uri),
+                s(code)
+            ),
         }
-        out.push('}');
-        out
     }
 }
 
@@ -190,13 +177,82 @@ pub fn build_request(mechs: &[Mechanism]) -> String {
     )
 }
 
-/// A parsed reply.
+/// A parsed reply. `Debug` does not show the password or PIN.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Reply {
     /// The `status` string (for example `Ok` or `Cancelled`).
     pub status: String,
-    /// The mechanism the user selected, if any.
-    pub selected: Option<Role>,
+    /// The answer for the mechanism the user selected, if any.
+    pub answer: Option<Answer>,
+}
+
+/// What the user answered, by mechanism.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Answer {
+    /// `{"password": ...}`
+    Password(Secret),
+    /// `{"pin": ..., "kerberos": ..., "cryptoChallenge": ...}`
+    Passkey {
+        /// The PIN; empty if none was typed.
+        pin: Secret,
+        /// `kerberos` from the request.
+        kerberos: bool,
+        /// `cryptoChallenge` from the request.
+        crypto_challenge: String,
+    },
+    /// `{}`: the user pressed "Done" in the login dialog.
+    Eidp,
+}
+
+impl Answer {
+    /// The mechanism this answers.
+    pub fn role(&self) -> Role {
+        match self {
+            Answer::Password(_) => Role::Password,
+            Answer::Passkey { .. } => Role::Passkey,
+            Answer::Eidp => Role::Eidp,
+        }
+    }
+
+    /// Unknown fields are ignored, as SSSD does.
+    fn parse(role: Role, fields: &mut Value) -> Option<Answer> {
+        let fields = fields.as_object_mut()?;
+        Some(match role {
+            Role::Password => Answer::Password(take_secret(fields.get_mut("password")?)?),
+            Role::Passkey => Answer::Passkey {
+                pin: take_secret(fields.get_mut("pin")?)?,
+                kerberos: fields.get("kerberos")?.as_bool()?,
+                crypto_challenge: fields.get("cryptoChallenge")?.as_str()?.to_owned(),
+            },
+            Role::Eidp => Answer::Eidp,
+        })
+    }
+}
+
+/// Move a string out of the JSON tree without copying it.
+fn take_secret(v: &mut Value) -> Option<Secret> {
+    match v {
+        Value::String(s) => Some(Secret::new(std::mem::take(s).into_bytes())),
+        _ => None,
+    }
+}
+
+/// A parsed JSON tree whose string values are wiped on drop, so that a
+/// rejected reply does not leave a password behind.
+struct Wiped(Value);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        fn wipe(v: &mut Value) {
+            match v {
+                Value::String(s) => s.zeroize(),
+                Value::Array(a) => a.iter_mut().for_each(wipe),
+                Value::Object(o) => o.values_mut().for_each(wipe),
+                _ => {}
+            }
+        }
+        wipe(&mut self.0);
+    }
 }
 
 /// Why a reply was rejected.
@@ -213,33 +269,37 @@ pub enum ParseError {
 }
 
 /// Parse a reply `{"authSelection":{"status":...,"<mech>":{...}}}`.
+///
+/// The password or PIN ends up in a [`Secret`], and the parsed tree is wiped.
+/// Buffers inside `serde_json` (used for strings with escapes, and when the
+/// JSON is malformed) are not. `input` is the caller's to wipe.
 pub fn parse_reply(input: &str) -> Result<Reply, ParseError> {
     if input.len() > MAX_REPLY_LEN {
         return Err(ParseError::TooLarge);
     }
-    let v: Value = serde_json::from_str(input).map_err(|_| ParseError::Malformed)?;
-    let obj = v
-        .get("authSelection")
-        .and_then(Value::as_object)
-        .ok_or(ParseError::Malformed)?;
+    let mut v = Wiped(serde_json::from_str(input).map_err(|_| ParseError::Malformed)?);
+    let obj =
+        v.0.get_mut("authSelection")
+            .and_then(Value::as_object_mut)
+            .ok_or(ParseError::Malformed)?;
     let status = obj
         .get("status")
         .ok_or(ParseError::MissingStatus)?
         .as_str()
         .ok_or(ParseError::Malformed)?
         .to_owned();
-    let mut selected = None;
+    let mut answer = None;
     for (k, val) in obj {
         if k == "status" {
             continue;
         }
         let role = Role::parse(k).ok_or_else(|| ParseError::UnknownMechanism(k.clone()))?;
-        if !val.is_object() || selected.is_some() {
+        if answer.is_some() {
             return Err(ParseError::Malformed);
         }
-        selected = Some(role);
+        answer = Some(Answer::parse(role, val).ok_or(ParseError::Malformed)?);
     }
-    Ok(Reply { status, selected })
+    Ok(Reply { status, answer })
 }
 
 /// Kind of user signing in.
