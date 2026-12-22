@@ -26,7 +26,7 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 
 Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered by `credentialsd` plus the Credential portal, not by this repo (status: decided, not shipped).
 
-Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, and to a throwaway FreeIPA domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. With Samba AD it also checks Kerberos SSO: a directory login gets a ticket into KCM, and the ticket opens a web page. Kerberos SSO with FreeIPA, the GDM prompts and the broker's own user database are not done yet.
+Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, and to a throwaway FreeIPA domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. With both it also checks Kerberos SSO: a directory login gets a ticket into KCM, and the ticket opens a web page. The GDM prompts and the broker's own user database are not done yet.
 
 The login prompt uses the `authSelection` JSON on GDM's
 `gdm-switchable-auth` service, the format SSSD defined and gnome-shell 51

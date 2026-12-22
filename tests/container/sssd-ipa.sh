@@ -2,7 +2,9 @@
 # pam_tuna.so beside a real SSSD enrolled in a real, throwaway FreeIPA domain:
 # the FreeIPA part of docs/test-plan-sssd.md (C1, C3, the broker's answer from
 # C2, and the SSSD half of C4 and C8), against the scripted test broker; then
-# C5 and C1 with tuna-idbroker itself. sssd-ad.sh does the same for Samba AD.
+# C5 and C1 with tuna-idbroker itself; then C6, Kerberos SSO through KCM and
+# SPNEGO, with the scripted broker again and FreeIPA's own web server.
+# sssd-ad.sh does the same for Samba AD.
 #
 #   tests/container/sssd-ipa.sh [TARGET_DIR]
 #
