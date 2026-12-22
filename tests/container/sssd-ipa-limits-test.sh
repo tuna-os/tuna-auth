@@ -1,0 +1,50 @@
+#!/usr/bin/bash
+# sssd-ipa.sh must end by itself, clean up and say why when a container
+# blocks, as sssd-ad-limits-test.sh checks for sssd-ad.sh; and it must keep the
+# passwords out of its output and off the engine's command line. Uses a stub
+# engine and a stub cargo, so it needs neither podman nor a build.
+set -uo pipefail
+cd "$(dirname "$0")/../.." || exit 2
+tmp=$(mktemp -d)
+trap 'rm -rf "$tmp"' EXIT
+mkdir -p "$tmp/bin" "$tmp/target/debug/examples"
+touch "$tmp/target/debug/libpam_tuna.so" "$tmp/target/debug/tuna-idbroker" "$tmp/target/debug/examples/scripted_broker"
+printf '#!/usr/bin/bash\n' >"$tmp/bin/cargo"
+cat >"$tmp/bin/podman" <<'STUB'
+#!/usr/bin/bash
+echo "$*" >>"$STUB_CALLS"
+# The server gets the admin password in its environment; its log may show it.
+[ -z "${PASSWORD:-}" ] || echo "$PASSWORD" >"$STUB_CALLS.pw"
+case $1 in
+  "$STUB_BLOCKS") [ "${2:-}" = -d ] || exec sleep 1000 ;;
+  inspect) [[ $* == *Running* ]] && echo true || echo 192.0.2.1 ;;
+  exec) echo "stub file" ;;
+  logs) echo "stub server log, password $(cat "$STUB_CALLS.pw")" ;;
+esac
+STUB
+chmod +x "$tmp/bin/"*
+
+blocked() { # ENGINE_COMMAND MESSAGE
+  local out=$tmp/$1.out calls=$tmp/$1.calls rc why=
+  # To a file: a pipe would stay open for as long as a leftover process.
+  PATH="$tmp/bin:$PATH" STUB_BLOCKS=$1 STUB_CALLS=$calls \
+    SSSDTEST_SERVER_LIMIT=3 SSSDTEST_CLIENT_LIMIT=1 \
+    timeout -k 5 90 tests/container/sssd-ipa.sh "$tmp/target" >"$out" 2>&1; rc=$?
+  # 2 is the script's own exit code; 124 is the limit above.
+  [ "$rc" -eq 2 ] || why="exit $rc, want 2"
+  grep -q "$2" "$out" || why="$why; does not say '$2'"
+  grep -q 'stub server log' "$out" || why="$why; no server log"
+  for call in 'rm -f' 'network rm' 'volume rm'; do
+    grep -q "^$call" "$calls" || why="$why; no '$call'"
+  done
+  if ! [ -s "$calls.pw" ]; then why="$why; the server got no password"
+  elif grep -qFf "$calls.pw" "$out" "$calls"; then why="$why; shows the password"; fi
+  if [ -z "$why" ]; then echo "ok   a blocked '$1' ends the run"
+  else echo "FAIL a blocked '$1' ends the run ($why)"; sed 's/^/     /' "$out"; return 1; fi
+}
+blocked exec "FreeIPA server did not come up" & exec_case=$!
+blocked run "client did not finish" & run_case=$!
+fail=0
+wait "$exec_case" || fail=1
+wait "$run_case" || fail=1
+exit "$fail"

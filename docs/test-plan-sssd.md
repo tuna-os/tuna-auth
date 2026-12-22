@@ -1,7 +1,8 @@
 # Test plan: tuna-auth beside SSSD (FreeIPA and Active Directory)
 
 Issue: tuna-os/tuna-auth#2. Status: **no live run done yet**; see the results
-table. Part of the Samba AD side runs in CI: see [In CI](#in-ci-samba-ad).
+table. Part of both sides runs in CI, in containers: see
+[Samba AD](#in-ci-samba-ad) and [FreeIPA](#in-ci-freeipa).
 
 ## Scope and design
 
@@ -31,10 +32,11 @@ Properties:
 
 Throwaway realms and accounts only. Never join a real domain.
 
-- **Servers.** FreeIPA goes on a karnataka VM (it needs about 2 GB RAM and
-  1.5 GB of image, too much for punjab's disk). The Samba AD part no longer
-  needs karnataka: `tests/container/sssd-ad.sh` runs a throwaway DC in a
-  container.
+- **Servers.** Neither needs a VM for what CI covers: `tests/container/sssd-ad.sh`
+  and `tests/container/sssd-ipa.sh` run a throwaway server in a container, on a
+  GitHub-hosted runner. A live run with a VM client still needs servers that it
+  can reach. karnataka has room for FreeIPA (about 2 GB RAM); punjab's disk has
+  not.
   - FreeIPA: realm `IPA.TUNATEST.LAN`, domain `ipa.tunatest.lan`, user `ipauser`.
   - Samba AD DC: realm `AD.TUNATEST.LAN`, domain `ad.tunatest.lan`, user `aduser`.
   - Each DC gets a fixed IP on a private libvirt network; the client uses the
@@ -137,10 +139,49 @@ and a small PAM client (`tests/container/gdm-json-client.c`) in GDM's place:
 C5 with the real units and a made-up `sssd.conf`, without SSSD: see
 [C5](#c5-one-owner-per-domain).
 
-Not covered: FreeIPA (still open for every property), C7 (for an AD password
-because of the SSSD bug; FreeIPA and the other mechanisms have no check), C2's
-measurement with the real broker, its sign-in backends, and its user database
-(its half of C4 and C8). The last two do not exist yet.
+Not covered: see [Not covered in CI](#not-covered-in-ci).
+
+## In CI: FreeIPA
+
+A second job of `sssd.yml`, on the same events, runs
+`tests/container/sssd-ipa.sh`: the FreeIPA project's own server image, installed
+for `IPA.TUNATEST.LAN` without DNS and NTP, and a Fedora client with SSSD's `ipa`
+provider, the real `pam_tuna.so` and the stack above. It needs podman, rootless
+and without `--privileged`. Time limits and cleanup are as for Samba AD
+(`tests/container/sssd-ipa-limits-test.sh`).
+
+The client is enrolled by hand: a host entry and keytab made on the server, and
+a written `krb5.conf` and `sssd.conf`. So `ipa-client-install` itself is not
+tested. The server's ID range is 60001 to 65000, because a rootless engine does
+not map FreeIPA's default UIDs and the installer refuses a start below 60000.
+
+With `scripted_broker`:
+
+- C1: `ipauser` through `pam_sss`, with the account step under FreeIPA's default
+  `allow_all` rule; a broker user; a local user; wrong passwords. pamtester only.
+- C2: `pam_tuna` alone refuses `ipauser` as unknown, and the broker's log shows
+  `UserUnknown`. Time and traffic are measured in the Samba AD job only.
+- C3: `ipauser` logs in with the broker stopped, a wrong password and the broker
+  user still fail, and `ipauser` fails closed when the broker hangs up.
+- C4 and C8, the SSSD half: `ipauser` resolves with the broker up and stopped,
+  and no name or UID appears twice.
+
+Then, with the real `tuna-idbroker`:
+
+- C5: `--check-config --sssd-dir /etc/sssd` refuses and names `ipa.tunatest.lan`,
+  and accepts `example.org`.
+- C1: `ipauser` logs in, a wrong password fails, and the broker's log shows
+  `UserUnknown` for `ipauser`.
+
+## Not covered in CI
+
+- FreeIPA: C6 (Kerberos SSO), C7 (the GDM prompts), and a login that an HBAC rule
+  denies. OTP, passkey, smartcard and external IdP logins neither.
+- Samba AD: C7, for a password because of the SSSD bug; the other mechanisms have
+  no check.
+- Both: real ssh and GDM logins on a VM, C2's measurement with the real broker,
+  its sign-in backends, and its user database (its half of C4 and C8). The last
+  two do not exist yet.
 
 ## Teardown (remove everything)
 
@@ -367,11 +408,11 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`) |
-| C2 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
-| C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`) |
-| C4 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
-| C5 | not run | not run | | Unit tests. Samba AD: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
-| C6 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: the same, without a user refused by policy (HBAC) |
+| C2 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker). FreeIPA: the `UserUnknown` answer only |
+| C3 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: scripted broker only |
+| C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
+| C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
+| C6 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker). FreeIPA is open |
 | C7 | not run | not run | | Samba AD: password login blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA and the other mechanisms are open |
-| C8 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker) |
+| C8 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
