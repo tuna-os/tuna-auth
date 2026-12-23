@@ -1,7 +1,10 @@
 #!/usr/bin/bash
 # sssd-ad.sh must end by itself, clean up and say why when a container
 # blocks: the CI job's own limit would end it without any of that. Uses a stub
-# engine and a stub cargo, so it needs neither podman nor a build.
+# engine and a stub cargo, so it needs neither podman nor a build. The same for
+# the VM client (SSSDTEST_CLIENT=vm), whose script sssd-ad-vm.sh must also fail
+# without a good result line from the guest; with stubs, so without KVM.
+# shellcheck disable=SC2329 # `start` calls the functions
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
 tmp=$(mktemp -d)
@@ -20,8 +23,8 @@ esac
 STUB
 chmod +x "$tmp/bin/"*
 
-blocked() { # ENGINE_COMMAND MESSAGE
-  local out=$tmp/$1.out calls=$tmp/$1.calls rc
+blocked() { # ENGINE_COMMAND MESSAGE [PREFIX]
+  local out=$tmp/${3:-}$1.out calls=$tmp/${3:-}$1.calls rc
   # To a file: a pipe would stay open for as long as a leftover process.
   PATH="$tmp/bin:$PATH" STUB_BLOCKS=$1 STUB_CALLS=$calls \
     SSSDTEST_DC_LIMIT=3 SSSDTEST_CLIENT_LIMIT=1 \
@@ -29,12 +32,84 @@ blocked() { # ENGINE_COMMAND MESSAGE
   # 2 is the script's own exit code; 124 is the limit above.
   if [ "$rc" -eq 2 ] && grep -q "$2" "$out" && grep -q "stub DC log" "$out" &&
     grep -q '^rm -f' "$calls" && grep -q '^network rm' "$calls"
-  then echo "ok   a blocked '$1' ends the run"
-  else echo "FAIL a blocked '$1' ends the run (exit $rc)"; sed 's/^/     /' "$out"; return 1; fi
+  then echo "ok   ${3:+VM client: }a blocked '$1' ends the run"
+  else echo "FAIL ${3:+VM client: }a blocked '$1' ends the run (exit $rc)"; sed 's/^/     /' "$out"; return 1; fi
 }
-blocked exec "domain controller did not come up" & exec_case=$!
-blocked run "client did not finish" & run_case=$!
+
+# /dev/null stands in for /dev/kvm: a device that can be read and written.
+vm_blocked() {
+  SSSDTEST_CLIENT=vm SSSDTEST_KVM=/dev/null blocked run "client did not finish" vm- || return
+  if grep -q '^run --name .*--device /dev/null:/dev/kvm .*sssd-ad-vm\.sh 192\.0\.2\.1 1$' "$tmp/vm-run.calls"
+  then echo "ok   the VM client gets the KVM device"
+  else echo "FAIL the VM client gets the KVM device"; cat "$tmp/vm-run.calls"; return 1; fi
+}
+refused() { # NAME MESSAGE CLIENT KVM: before anything is built or started
+  local out rc
+  out=$(PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_CALLS=$tmp/refused.calls SSSDTEST_CLIENT=$3 SSSDTEST_KVM=$4 \
+    timeout -k 5 20 tests/container/sssd-ad.sh "$tmp/target" 2>&1); rc=$?
+  if [ "$rc" -eq 2 ] && grep -q "$2" <<<"$out" && [ ! -e "$tmp/refused.calls" ]; then echo "ok   $1"
+  else echo "FAIL $1 (exit $rc)"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
+}
+
+# ---- sssd-ad-vm.sh with stubs for its tools. QEMU's writes what the guest
+# would: the files are the ones named by its -serial options.
+mkdir -p "$tmp/vm-bin" "$tmp/t/dist"
+cp tests/container/sssd-ad-vm.sh "$tmp/t/" || exit 1
+touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-ad-vm-guest.sh,admin.pw,aduser.pw}
+for tool in dnf qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
+# shellcheck disable=SC2016 # for the stub to expand
+printf '#!/usr/bin/bash\necho image >"${@: -2:1}"\n' >"$tmp/vm-bin/curl"
+cat >"$tmp/vm-bin/qemu-system-x86_64" <<'STUB'
+#!/usr/bin/bash
+serial=()
+for arg; do case $arg in file:*) serial+=("${arg#file:}") ;; esac; done
+echo "stub console" >"${serial[0]}"
+[ -z "$STUB_CONSOLE" ] || echo "$STUB_CONSOLE" >>"${serial[0]}"
+[ -z "$STUB_GUEST" ] || echo "$STUB_GUEST" >"${serial[1]}"
+[ "$STUB_QEMU" = exits ] || exec sleep 1000
+STUB
+# shellcheck disable=SC2016 # for the stub to expand
+printf '#!/usr/bin/bash\necho "$5 via 192.0.2.254 dev eth0 src 192.0.2.7 uid 0 \\    cache"\n' >"$tmp/vm-bin/ip"
+# shellcheck disable=SC2016 # for the stub to expand
+printf '#!/usr/bin/bash\n[ ! -e "${@: -1}/user-data" ] || cp "${@: -1}/user-data" "$(dirname "$0")/"\n' >"$tmp/vm-bin/xorrisofs"
+chmod +x "$tmp/vm-bin/"*
+vm() { # NAME EXIT MESSAGE LIMIT GUEST_OUTPUT CONSOLE_OUTPUT [exits|BAD_IMAGE]
+  local out rc bin=$tmp/vm-bin
+  if [ "${7:-}" != BAD_IMAGE ]; then
+    bin=$(mktemp -d "$tmp/bin.XXXXXX"); cp "$tmp/vm-bin/"* "$bin/"
+    printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
+  fi
+  out=$(PATH="$bin:$PATH" STUB_GUEST=$5 STUB_CONSOLE=$6 STUB_QEMU=${7:-} \
+    timeout -k 5 40 bash "$tmp/t/sssd-ad-vm.sh" 192.0.2.1 "$4" 2>&1); rc=$?
+  if [ "$rc" -eq "$2" ] && grep -q "$3" <<<"$out"; then echo "ok   VM: $1"
+  else echo "FAIL VM: $1 (exit $rc, want $2 and '$3')"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
+}
+
+# Samba refuses to set the password of a computer that names another address than
+# the one it is seen with, so the guest must know the container's.
+vm_address() {
+  vm "all checks passed" 0 "RESULT exit=0" 60 "=== RESULT exit=0 passed=9 failed=0 known=1 ===" "" || return
+  # Any case's file will do: they all have the same address.
+  if grep -qE 'sssd-ad-vm-guest\.sh, "192\.0\.2\.1", "-?[0-9]+", "192\.0\.2\.7"\]$' "$tmp"/bin.*/user-data
+  then echo "ok   VM: the guest gets the address that the DC sees"
+  else echo "FAIL VM: the guest gets the address that the DC sees"; cat "$tmp"/bin.*/user-data | tail -n 1; return 1; fi
+}
+
+cases=()
+start() { "$@" & cases+=($!); }
+start blocked exec "domain controller did not come up"
+start blocked run "client did not finish"
+start vm_blocked
+start refused "the VM client without KVM is refused" "needs KVM" vm "$tmp/no-kvm"
+start refused "an unknown client is refused" "SSSDTEST_CLIENT" other /dev/null
+start vm_address
+start vm "a failed check" 1 "stub console" 60 "=== RESULT exit=1 passed=8 failed=1 known=0 ===" ""
+start vm "no check ran" 2 "stub console" 60 "=== RESULT exit=0 passed=0 failed=0 known=0 ===" ""
+start vm "the guest could not run its checks" 2 "stub console" 60 "=== RESULT exit=2 passed=3 failed=0 known=0 ===" ""
+start vm "an incomplete result line is a time-out" 2 "no result within" 7 "=== RESULT exit=0 passed=9" ""
+start vm "a panic" 2 "kernel panic" 60 "" "[ 1.0] Kernel panic - not syncing: stub"
+start vm "QEMU ends without a result" 2 "ended without a result" 60 "ok   one" "" exits
+start vm "an image with another checksum" 2 "checksum" 60 "" "" BAD_IMAGE
 fail=0
-wait "$exec_case" || fail=1
-wait "$run_case" || fail=1
+for case in "${cases[@]}"; do wait "$case" || fail=1; done
 exit "$fail"

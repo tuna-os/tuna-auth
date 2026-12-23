@@ -1,7 +1,8 @@
 name: sssd
 
 # pam_tuna beside SSSD and a throwaway directory server, in two containers: one
-# job with a Samba AD domain controller, one with FreeIPA. See
+# job with a Samba AD domain controller, one with FreeIPA. A third job has the
+# Samba AD domain controller again, and a Fedora VM as its client. See
 # docs/test-plan-sssd.md. Not part of ci.yml's `gate`: it installs a lot from
 # Fedora's mirrors, and a slow mirror must not block unrelated pull requests.
 # No `paths:` filter (see ci.yml's header): the first step after checkout
@@ -64,6 +65,49 @@ jobs:
       # Its own time limits add up to less than timeout-minutes, so that a stall
       # ends with the logs of both containers and not with a cancelled job.
       - if: steps.changes.outputs.run == 'true'
+        run: tests/container/sssd-ad.sh
+
+  samba-ad-vm:
+    name: SSSD with Samba AD (VM)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          # The pull request's merge commit and its parents, for the diff.
+          fetch-depth: 2
+      - name: Does this pull request touch what is tested here?
+        id: changes
+        env:
+          EVENT: ${{ github.event_name }}
+        run: |
+          run=true
+          if [ "$EVENT" = pull_request ]; then
+            # HEAD is the merge commit; its first parent is the base branch.
+            changed=$(git diff --name-only HEAD^1 HEAD -- crates/pam_tuna \
+              crates/tuna-auth-proto crates/tuna-idbroker \
+              crates/tuna-auth-policy tests/container dist \
+              crates/tuna-auth-selection/tests/fixtures/sssd .github/workflows/sssd.yml \
+              Cargo.toml Cargo.lock rust-toolchain.toml)
+            echo "${changed:-nothing relevant changed}"
+            [ -n "$changed" ] || run=false
+          fi
+          echo "run=$run" >>"$GITHUB_OUTPUT"
+      - if: steps.changes.outputs.run == 'true'
+        run: rustup show active-toolchain || rustup toolchain install
+      - if: steps.changes.outputs.run == 'true'
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - if: steps.changes.outputs.run == 'true'
+        run: sudo apt-get install -y --no-install-recommends libpam0g-dev
+      # The runner has KVM, but only root may use it.
+      - if: steps.changes.outputs.run == 'true'
+        run: sudo chmod 0666 /dev/kvm
+      # Time limits as above: they end a stall with the logs of the VM and of the
+      # domain controller. samba-ad runs the test of them.
+      - if: steps.changes.outputs.run == 'true'
+        env:
+          SSSDTEST_CLIENT: vm
         run: tests/container/sssd-ad.sh
 
   freeipa:
