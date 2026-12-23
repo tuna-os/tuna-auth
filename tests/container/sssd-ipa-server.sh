@@ -4,7 +4,8 @@
 #   provision  create ipauser, ipadenied and ipaotp (who needs a one-time code
 #              too), the client's host entry and keytab, and the access rule that
 #              lets only ipauser in; start mock-idp.py, and create ipaidp and
-#              ipaidpwrong, who sign in there
+#              ipaidpwrong, who sign in there; create ipasc, with a key and a
+#              certificate from FreeIPA's CA for the client's smartcard
 #   idp-asked  exit 0 if the mock has told FreeIPA who signed in as ipaidpwrong
 #   logs       print what is needed to understand a failed `provision` or web login
 set -euo pipefail
@@ -87,6 +88,19 @@ add_idp_user() { # NAME PREFIX: NAME signs in at the mock's provider PREFIX
   ipa user-add "$1" --first=Ipa --last=User --user-auth-type=idp \
     --idp="mock-$2" --idp-user-id="$1-subject"
 }
+# Its key and certificate go to /root/NAME.key and /root/NAME.crt, for the client.
+add_cert() { # NAME
+  local base=/root/$1 der out
+  # FreeIPA wants the user's name as the CN and sets the rest of the subject.
+  (umask 077; openssl req -new -newkey rsa:2048 -nodes -subj "/CN=$1" \
+    -keyout "$base.key" -out "$base.csr" 2>"$base.log") || { cat "$base.log" >&2; return 1; }
+  ipa cert-request "$base.csr" --principal="$1" --certificate-out="$base.crt"
+  der=$(openssl x509 -in "$base.crt" -outform DER | base64 -w0)
+  # cert-request has stored it with the user already, if the profile says so, as
+  # the default one does. Then this is refused, for that reason only.
+  out=$(ipa user-add-cert "$1" --certificate="$der" 2>&1) ||
+    grep -q 'already contains one or more values' <<<"$out" || { echo "$out" >&2; return 1; }
+}
 
 case ${1:-} in
   ready)
@@ -119,6 +133,8 @@ case ${1:-} in
     start_idp
     add_idp_user ipaidp right
     add_idp_user ipaidpwrong wrong
+    add_user ipasc
+    add_cert ipasc
     ;;
   idp-asked) grep -qx 'GET /wrong/userinfo 200' "$IDP_LOG" ;;
   logs)

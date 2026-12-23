@@ -233,13 +233,22 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
   the server's container: HTTPS with a certificate that the server trusts,
   OAuth's device flow, and approval without a person or a browser. No real
   provider, GDM or greeter. `authenticate` only, so no HBAC rule is involved.
+- C7, `ipasc`, who has a password and a certificate from FreeIPA's own CA, with
+  `pam_cert_auth = True`: SSSD's JSON request must offer the smartcard and equal
+  `sssd_ipa_smartcard.json` byte for byte. The right PIN signs the user in,
+  through PKINIT at FreeIPA's KDC, and a wrong PIN is refused. The log shows both
+  requests, under `C7: recorded for ipasc`. SSSD checks the certificate against
+  FreeIPA's CA and its OCSP responder. The card is a SoftHSM token in the client
+  container: no real card, reader or `pcscd`, no removal of the card, one
+  certificate only, no GDM or greeter. `authenticate` only.
 
 ## Not covered in CI
 
-- FreeIPA: C7, for a password because of the SSSD bug; passkey and smartcard
-  logins, and logins with a one-time code, have no check. The external IdP is a
-  mock: a real provider, and a person who approves the login in a browser, late or
-  not at all, are not tested.
+- FreeIPA: C7, for a password because of the SSSD bug; passkey logins,
+  and logins with a one-time code, have no check. The external IdP is a mock: a
+  real provider, and a person who approves the login in a browser, late or not at
+  all, are not tested. The smartcard is a token in software: a real card and
+  reader, several certificates, and a locked PIN are not tested.
 - Samba AD: C7, for a password because of the SSSD bug; the other mechanisms have
   no check.
 - Both: real ssh and GDM logins on a VM, the real broker's sign-in backends, and
@@ -449,18 +458,30 @@ refresh them.
   fixed code and URI of the mock provider, not captured. The FreeIPA job compares
   it with what a real SSSD sends. The bug above does not affect this user: SSSD
   has a web login to offer, so building the message does not fail.
-- Still open: passkey and smartcard with FreeIPA, and the other mechanisms with
-  AD.
+- FreeIPA, smartcard: `sssd_ipa_smartcard.json`. Written from SSSD's source and
+  the names that the FreeIPA job gives the token, key and certificate. The job
+  compares it with what a real SSSD sends. The bug above does not affect this
+  user either, and the request offers the password as well. `parse_reply` does not
+  know the reply's `smartcard` answer yet.
+- Still open: passkey with FreeIPA, and the other mechanisms with AD.
+
+For a smartcard login SSSD also needs `pam_cert_auth = True` in `[pam]`, the CA in
+`/etc/sssd/pki/sssd_auth_ca_db.pem`, `krb5-pkinit`, and `pkinit_anchors` for the
+realm in `krb5.conf`. It ignores the certificate, and offers no smartcard, when
+the OCSP responder named in it does not answer. For FreeIPA that is
+`ipa-ca.<domain>`, so that name must resolve. A SoftHSM token must be in a
+removable slot (`slots.removable = true` in `softhsm2.conf`).
 
 To capture another scenario, run `gdm-json-client` as in
 `tests/container/sssd-ad-client.sh`, with the two log settings above. It writes
 the request to a file, also when the login then fails. It can answer the password
-mechanism and, with `eidp` as its last argument, the web login.
+mechanism and, with `eidp` or `smartcard` as its last argument, the web login or
+the smartcard mechanism, with the PIN on stdin.
 
 Pass: files committed, and a `tuna-auth-selection` test parses each one
 (`parse_sssd_request`) and builds the matching reply
 (`build_sssd_password_reply` for a password) or parses it (`parse_reply` for the
-web login), and a real SSSD sends the same
+web login; as plain JSON for the smartcard), and a real SSSD sends the same
 text.
 
 ## C8: both user databases resolve
@@ -486,5 +507,5 @@ leaves directory lookups working, and vice versa.
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
 | C6 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | sssd.yml, with the scripted broker, `curl`, and `sssd_kcm` started without its systemd units. No live run |
-| C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. FreeIPA, external IdP: sssd.yml compares the request with the golden file, and checks that the right identity signs in and a wrong one does not, against a mock provider. No GDM or greeter. Passkey and smartcard (FreeIPA) and the other mechanisms (AD) are open |
+| C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. FreeIPA, external IdP: sssd.yml compares the request with the golden file, and checks that the right identity signs in and a wrong one does not, against a mock provider. FreeIPA, smartcard: sssd.yml compares the request with the golden file, and checks that the right PIN signs in and a wrong one does not, with a SoftHSM token. No GDM or greeter. Passkey (FreeIPA) and the other mechanisms (AD) are open |
 | C8 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |

@@ -255,6 +255,40 @@ fn sssd_golden_eidp_reply_parses() {
 }
 
 #[test]
+fn sssd_golden_smartcard_request_parses() {
+    assert_eq!(
+        parse_sssd_request(&fx("sssd/sssd_ipa_smartcard")),
+        Ok(SssdRequest {
+            mechanisms: vec!["smartcard".into(), "password".into()],
+            password_prompt: Some("Password".into()),
+        })
+    );
+}
+
+// The reply sends the certificate's identifiers back as SSSD sent them, and the
+// PIN. Read as plain JSON: this crate has no smartcard answer yet, and says so.
+#[test]
+fn sssd_golden_smartcard_reply_names_the_offered_certificate() {
+    let request: Value = serde_json::from_str(&fx("sssd/sssd_ipa_smartcard")).unwrap();
+    let reply = fx("sssd/reply_sssd_ipa_smartcard");
+    assert_eq!(
+        parse_reply(&reply),
+        Err(ParseError::UnknownMechanism("smartcard".into()))
+    );
+    let reply: Value = serde_json::from_str(&reply).unwrap();
+    let offered = &request["authSelection"]["mechanisms"]["smartcard"]["certificates"];
+    assert_eq!(offered.as_array().unwrap().len(), 1);
+    assert_eq!(reply["authSelection"]["status"], "Ok");
+    let answer = reply["authSelection"]["smartcard"].as_object().unwrap();
+    assert_eq!(answer.len(), 5);
+    assert_eq!(answer["pin"], "placeholder-pin");
+    for id in ["tokenName", "moduleName", "keyId", "label"] {
+        assert!(offered[0][id].is_string(), "{id}");
+        assert_eq!(answer[id], offered[0][id], "{id}");
+    }
+}
+
+#[test]
 fn sssd_request_keeps_priority_order_and_unknown_mechanisms() {
     let req = r#"{"authSelection":{"mechanisms":{
         "password":{"prompt":"Kennwort"},"retina":7,"smartcard":{},"unlisted":{}},

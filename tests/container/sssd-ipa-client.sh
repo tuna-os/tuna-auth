@@ -18,6 +18,9 @@ IPAOTP_PW=$(cat /t/ipaotp.pw)
 # no password. The provider says that the second one is someone else.
 IPAIDP=ipaidp@ipa.tunatest.lan
 IPAIDPWRONG=ipaidpwrong@ipa.tunatest.lan
+# Has a password too, and a certificate from FreeIPA's CA, here on a smartcard.
+IPASC=ipasc@ipa.tunatest.lan
+IPASC_PIN=246813
 
 sssd_logs() {
   echo "--- sssd output"; cat /tmp/sssd.out
@@ -43,9 +46,11 @@ die() { echo "$1"; exit 2; }
 
 phase "install packages"
 # sssd-idp: the Kerberos plugin for logins at an external identity provider, and
-# the krb5.conf.d snippet that loads it.
+# the krb5.conf.d snippet that loads it. softhsm: a smartcard in software, which
+# registers itself with p11-kit, where SSSD looks for cards. krb5-pkinit: the
+# Kerberos plugin for logins with one.
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-idp sssd-client \
-  sssd-kcm krb5-workstation curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -466,7 +471,7 @@ printf '\n[pam]\npam_json_services = gdm-switchable-auth\ndebug_level = 2\ndebug
 start_sssd
 start_broker
 
-json_login() { # USER PASSWORD REQUEST_FILE [eidp]: sets out and rc
+json_login() { # USER PASSWORD_OR_PIN REQUEST_FILE [eidp|smartcard]: sets out and rc
   out=$(printf '%s\n' "$2" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$1" "$3" "${@:4}" 2>&1); rc=$?
 }
 # Byte for byte, except for one final newline. The x keeps $() from dropping
@@ -577,6 +582,67 @@ offers_eidp "C7: ipaidpwrong: the JSON request offers the web login" /tmp/c7-idp
 # 1 is a refusal by PAM; a time-out has another status.
 if [ "$idpwrong_rc" -eq 1 ]; then ok "C7: ipaidpwrong, someone else at the provider: refused"
 else bad "C7: ipaidpwrong, someone else at the provider: refused" "exit $idpwrong_rc, want 1" "$idpwrong_out"; fi
+stop_broker
+stop_sssd
+
+# The smartcard login. Last, and with SSSD started again for it: a card is there
+# for every user, so nothing above may see it.
+phase "C7: smartcard"
+# - A directory of its own that every process may use: the package's belongs to
+#   another user, and SSSD's helpers run without the capabilities that would let
+#   root in. The key on it is for this run only.
+# - removable: SSSD's p11_child ignores all other slots.
+TOKENS=/var/lib/tunatest-token
+install -d -m 0777 "$TOKENS"
+sed -i -E -e "s|^directories.tokendir *=.*|directories.tokendir = $TOKENS|" \
+  -e 's/^objectstore.umask *=.*/objectstore.umask = 0000/' \
+  -e 's/^slots.removable *=.*/slots.removable = true/' /etc/softhsm2.conf
+{ softhsm2-util --init-token --free --label tunatest --so-pin 13572468 --pin "$IPASC_PIN" &&
+  softhsm2-util --import /t/ipasc.key --import-type keypair --token tunatest --label ipasc --id 01 --pin "$IPASC_PIN" &&
+  softhsm2-util --import /t/ipasc.crt --import-type cert --token tunatest --label ipasc --id 01 --pin "$IPASC_PIN"
+} >/tmp/softhsm.log 2>&1 || { cat /tmp/softhsm.log; die "cannot make the smartcard"; }
+chmod -R a+rwX "$TOKENS"
+modules=$(timeout -k 5 15 p11-kit list-modules 2>&1)
+grep -q '^ *token: tunatest$' <<<"$modules" || { echo "$modules"; die "p11-kit does not list the smartcard"; }
+# The CA that p11_child checks the certificate against, and the one that the
+# KDC's certificate comes from, as ipa-client-install sets it.
+install -D -m 0644 /t/ca.crt /etc/sssd/pki/sssd_auth_ca_db.pem || die "no CA certificate for SSSD"
+cat >/etc/krb5.conf.d/00-c7 <<'CONF'
+[realms]
+    IPA.TUNATEST.LAN = {
+        pkinit_anchors = FILE:/etc/ipa/ca.crt
+    }
+CONF
+sed -i 's/^\[pam\]$/&\npam_cert_auth = True/' /etc/sssd/sssd.conf
+start_sssd
+start_broker
+
+resolves "C7: ipasc resolves" "$IPASC"
+json_login "$IPASC" "$IPASC_PIN" /tmp/c7-sc.json      smartcard; sc_rc=$rc sc_out=$out
+json_login "$IPASC" 000000       /tmp/c7-scwrong.json smartcard; scwrong_rc=$rc scwrong_out=$out
+echo "--- C7: recorded for ipasc (smartcard), $(rpm -q sssd)"
+show_json_login "$sc_rc" "$sc_out" /tmp/c7-sc.json
+echo "--- C7: recorded for ipasc (smartcard, wrong PIN)"
+show_json_login "$scwrong_rc" "$scwrong_out" /tmp/c7-scwrong.json
+echo "--- end of the record for ipasc"
+sc_failed=false
+if [ -s /tmp/c7-sc.json ] && grep -q '"smartcard": *{' /tmp/c7-sc.json; then ok "C7: ipasc: the JSON request offers the smartcard"
+else bad "C7: ipasc: the JSON request offers the smartcard" "no smartcard in it"; sc_failed=true; fi
+[ ! -s /tmp/c7-sc.json ] || equals_golden /tmp/c7-sc.json sssd_ipa_smartcard.json
+if [ "$sc_rc" -eq 0 ]; then ok "C7: ipasc logs in with the smartcard"
+else bad "C7: ipasc logs in with the smartcard" "exit $sc_rc, want 0" "$sc_out"; sc_failed=true; fi
+# 1 is a refusal by PAM after a JSON conversation; a time-out has another status.
+if [ "$scwrong_rc" -eq 1 ]; then ok "C7: ipasc, wrong PIN: refused"
+else bad "C7: ipasc, wrong PIN: refused" "exit $scwrong_rc, want 1" "$scwrong_out"; sc_failed=true; fi
+# SSSD's own log says little at the low level that keeps the PIN out of it. So
+# take its two steps again: find and check the certificate, then the KDC.
+if [ "$sc_failed" = true ]; then
+  echo "--- p11_child, as SSSD runs it before the login"
+  timeout -k 5 20 /usr/libexec/sssd/p11_child -d 9 --logger=stderr --pre --ca_db /etc/sssd/pki/sssd_auth_ca_db.pem 2>&1
+  echo "--- kinit with the smartcard"
+  printf '%s\n' "$IPASC_PIN" | KRB5_TRACE=/dev/stdout timeout -k 5 20 kinit -c FILE:/tmp/sc.ccache \
+    -X X509_user_identity=PKCS11:module_name=/usr/lib64/pkcs11/libsofthsm2.so:token=tunatest:certid=01 ipasc 2>&1
+fi
 stop_broker
 stop_sssd
 ! grep -q '^FAIL' /tmp/results

@@ -1,16 +1,18 @@
 /* Test-only PAM application that answers GDM's CustomJSON prompt, as
  * gnome-shell does for SSSD's password mechanism or, with "eidp", for its web
- * login. Built by sssd-ad.sh and sssd-ipa.sh.
+ * login or, with "smartcard", for its smartcard mechanism. Built by sssd-ad.sh
+ * and sssd-ipa.sh.
  *
  *   gdm-json-client SERVICE USER REQUEST_FILE <password
  *   gdm-json-client SERVICE USER REQUEST_FILE eidp
+ *   gdm-json-client SERVICE USER REQUEST_FILE smartcard <PIN
  *
  * With "eidp" it reads no password, and says at once that the user is done at
- * the provider.
+ * the provider. With "smartcard" it picks the first certificate offered.
  * Writes the JSON it is sent to REQUEST_FILE, unchanged. Calls
  * pam_authenticate only. Exit status: 0 signed in; 1 refused by PAM after a
  * correct JSON conversation; 2 anything else, for example a password prompt
- * outside the JSON protocol. Never prints the password or the reply.
+ * outside the JSON protocol. Never prints the password, the PIN or the reply.
  */
 #define _GNU_SOURCE
 #include <endian.h>
@@ -29,6 +31,7 @@
 #define PROTOCOL "auth-mechanisms"
 #define REPLY_HEAD "{\"authSelection\":{\"status\":\"Ok\",\"password\":{\"password\":\""
 #define REPLY_TAIL "\"}}}"
+#define REPLY_SMARTCARD "{\"authSelection\":{\"status\":\"Ok\",\"smartcard\":{\"pin\":\""
 /* tests/fixtures/sssd/reply_sssd_ipa_eidp.json of tuna-auth-selection */
 #define REPLY_EIDP "{\"authSelection\":{\"status\":\"Ok\",\"eidp\":{}}}"
 
@@ -48,10 +51,11 @@ _Static_assert(offsetof(struct gdm_json, version) == 72, "version");
 _Static_assert(offsetof(struct gdm_json, json) == 80, "json");
 
 static const char *request_file;
-static char password[1024];
-static int eidp;     /* answer the web login, not the password */
-static int requests; /* JSON requests answered */
-static int broken;   /* the conversation was not the expected one */
+static char password[1024]; /* or the PIN */
+static int eidp;      /* answer the web login, not the password */
+static int smartcard; /* answer the smartcard mechanism, not the password */
+static int requests;  /* JSON requests answered */
+static int broken;    /* the conversation was not the expected one */
 
 static int fail(const char *why) {
   fprintf(stderr, "gdm-json-client: %s\n", why);
@@ -59,14 +63,10 @@ static int fail(const char *why) {
   return PAM_CONV_ERR;
 }
 
-/* The reply for `eidp` or `password`, malloc'd, or NULL. */
-static char *reply_json(void) {
-  if (eidp) return strdup(REPLY_EIDP);
-  /* An escaped byte takes at most six. */
-  char *out = malloc(sizeof REPLY_HEAD + 6 * strlen(password) + sizeof REPLY_TAIL);
-  if (!out) return NULL;
-  char *p = stpcpy(out, REPLY_HEAD);
-  for (const char *s = password; *s; s++) {
+/* Writes `text` to `p` as the inside of a JSON string: at most six bytes for
+ * each of its own. Returns the new end. */
+static char *escape(char *p, const char *text) {
+  for (const char *s = text; *s; s++) {
     if (*s == '"' || *s == '\\') {
       *p++ = '\\';
       *p++ = *s;
@@ -76,7 +76,59 @@ static char *reply_json(void) {
       *p++ = *s;
     }
   }
-  strcpy(p, REPLY_TAIL);
+  *p = '\0';
+  return p;
+}
+
+/* Writes `,"key":"value"` to `p`, with the first value that `key` has in `json`
+ * as it stands there, escapes included. Returns the new end, or NULL if there
+ * is none. Knows only the spacing of SSSD's own formatter. */
+static char *copy_field(char *p, const char *json, const char *key) {
+  char start[32];
+  snprintf(start, sizeof start, "\"%s\": \"", key);
+  const char *value = strstr(json, start);
+  if (!value) return NULL;
+  value += strlen(start);
+  const char *end = value;
+  while (*end && *end != '"') end += end[0] == '\\' && end[1] ? 2 : 1;
+  if (!*end) return NULL;
+  return p + sprintf(p, ",\"%s\":\"%.*s\"", key, (int)(end - value), value);
+}
+
+/* tests/fixtures/sssd/reply_sssd_ipa_smartcard.json of tuna-auth-selection, with
+ * the PIN from stdin: SSSD wants the certificate's four names back
+ * (json_unpack_smartcard() in its pamsrv_json.c). malloc'd, or NULL. */
+static char *reply_smartcard(const char *request) {
+  static const char *const names[] = {"tokenName", "moduleName", "keyId", "label"};
+  const char *offer = strstr(request, "\"certificates\": [{");
+  if (!offer) {
+    fail("no certificate in the request");
+    return NULL;
+  }
+  /* The names and values come from the request, once each. */
+  char *out = malloc(sizeof REPLY_SMARTCARD + 6 * strlen(password) + 2 * strlen(request) + sizeof REPLY_TAIL);
+  if (!out) return NULL;
+  char *p = escape(stpcpy(out, REPLY_SMARTCARD), password);
+  *p++ = '"';
+  for (size_t i = 0; i < sizeof names / sizeof *names; i++) {
+    p = copy_field(p, offer, names[i]);
+    if (!p) {
+      fail("a certificate without one of its names");
+      free(out);
+      return NULL;
+    }
+  }
+  strcpy(p, "}}}");
+  return out;
+}
+
+/* The reply for the chosen mechanism, malloc'd, or NULL. */
+static char *reply_json(const char *request) {
+  if (eidp) return strdup(REPLY_EIDP);
+  if (smartcard) return reply_smartcard(request);
+  char *out = malloc(sizeof REPLY_HEAD + 6 * strlen(password) + sizeof REPLY_TAIL);
+  if (!out) return NULL;
+  strcpy(escape(stpcpy(out, REPLY_HEAD), password), REPLY_TAIL);
   return out;
 }
 
@@ -95,11 +147,11 @@ static int answer(const struct gdm_json *req, struct pam_response *resp) {
 
   /* The module frees both. */
   struct gdm_json *out = calloc(1, sizeof *out);
-  char *json = reply_json();
+  char *json = reply_json(req->json);
   if (!out || !json) {
     free(out);
     free(json);
-    return fail("out of memory");
+    return broken ? PAM_CONV_ERR : fail("out of memory");
   }
   out->header.length = htobe32(sizeof *out);
   strcpy(out->protocol_name, PROTOCOL);
@@ -137,13 +189,15 @@ static int conversation(int n, const struct pam_message **msg, struct pam_respon
 
 int main(int argc, char **argv) {
   eidp = argc == 5 && strcmp(argv[4], "eidp") == 0;
-  if (argc != 4 && !eidp) {
+  smartcard = argc == 5 && strcmp(argv[4], "smartcard") == 0;
+  if (argc != 4 && !eidp && !smartcard) {
     fprintf(stderr, "usage: %s SERVICE USER REQUEST_FILE <password\n", argv[0]);
     fprintf(stderr, "       %s SERVICE USER REQUEST_FILE eidp\n", argv[0]);
+    fprintf(stderr, "       %s SERVICE USER REQUEST_FILE smartcard <PIN\n", argv[0]);
     return 2;
   }
   request_file = argv[3];
-  if (!eidp && !fgets(password, sizeof password, stdin)) return fail("no password on stdin"), 2;
+  if (!eidp && !fgets(password, sizeof password, stdin)) return fail("no password or PIN on stdin"), 2;
   password[strcspn(password, "\n")] = '\0';
   if (setenv("GDM_SUPPORTED_PAM_EXTENSIONS", EXTENSION, 1) != 0) return 2;
 
