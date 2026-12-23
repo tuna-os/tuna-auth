@@ -1,9 +1,12 @@
 /* Test-only PAM application that answers GDM's CustomJSON prompt, as
- * gnome-shell does for SSSD's password mechanism. Built by sssd-ad.sh
- * and sssd-ipa.sh.
+ * gnome-shell does for SSSD's password mechanism or, with "eidp", for its web
+ * login. Built by sssd-ad.sh and sssd-ipa.sh.
  *
  *   gdm-json-client SERVICE USER REQUEST_FILE <password
+ *   gdm-json-client SERVICE USER REQUEST_FILE eidp
  *
+ * With "eidp" it reads no password, and says at once that the user is done at
+ * the provider.
  * Writes the JSON it is sent to REQUEST_FILE, unchanged. Calls
  * pam_authenticate only. Exit status: 0 signed in; 1 refused by PAM after a
  * correct JSON conversation; 2 anything else, for example a password prompt
@@ -26,6 +29,8 @@
 #define PROTOCOL "auth-mechanisms"
 #define REPLY_HEAD "{\"authSelection\":{\"status\":\"Ok\",\"password\":{\"password\":\""
 #define REPLY_TAIL "\"}}}"
+/* tests/fixtures/sssd/reply_sssd_ipa_eidp.json of tuna-auth-selection */
+#define REPLY_EIDP "{\"authSelection\":{\"status\":\"Ok\",\"eidp\":{}}}"
 
 /* GdmPamExtensionJSONProtocol, as in crates/pam_tuna/src/ffi.rs. */
 struct gdm_json {
@@ -44,6 +49,7 @@ _Static_assert(offsetof(struct gdm_json, json) == 80, "json");
 
 static const char *request_file;
 static char password[1024];
+static int eidp;     /* answer the web login, not the password */
 static int requests; /* JSON requests answered */
 static int broken;   /* the conversation was not the expected one */
 
@@ -53,8 +59,9 @@ static int fail(const char *why) {
   return PAM_CONV_ERR;
 }
 
-/* The reply for `password`, malloc'd, or NULL. */
+/* The reply for `eidp` or `password`, malloc'd, or NULL. */
 static char *reply_json(void) {
+  if (eidp) return strdup(REPLY_EIDP);
   /* An escaped byte takes at most six. */
   char *out = malloc(sizeof REPLY_HEAD + 6 * strlen(password) + sizeof REPLY_TAIL);
   if (!out) return NULL;
@@ -129,12 +136,14 @@ static int conversation(int n, const struct pam_message **msg, struct pam_respon
 }
 
 int main(int argc, char **argv) {
-  if (argc != 4) {
+  eidp = argc == 5 && strcmp(argv[4], "eidp") == 0;
+  if (argc != 4 && !eidp) {
     fprintf(stderr, "usage: %s SERVICE USER REQUEST_FILE <password\n", argv[0]);
+    fprintf(stderr, "       %s SERVICE USER REQUEST_FILE eidp\n", argv[0]);
     return 2;
   }
   request_file = argv[3];
-  if (!fgets(password, sizeof password, stdin)) return fail("no password on stdin"), 2;
+  if (!eidp && !fgets(password, sizeof password, stdin)) return fail("no password on stdin"), 2;
   password[strcspn(password, "\n")] = '\0';
   if (setenv("GDM_SUPPORTED_PAM_EXTENSIONS", EXTENSION, 1) != 0) return 2;
 

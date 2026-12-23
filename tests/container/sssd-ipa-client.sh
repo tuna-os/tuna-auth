@@ -14,6 +14,10 @@ IPADENIED_PW=$(cat /t/ipadenied.pw)
 # Needs a one-time code besides the password.
 IPAOTP=ipaotp@ipa.tunatest.lan
 IPAOTP_PW=$(cat /t/ipaotp.pw)
+# Sign in at an external identity provider, mock-idp.py on the server, and have
+# no password. The provider says that the second one is someone else.
+IPAIDP=ipaidp@ipa.tunatest.lan
+IPAIDPWRONG=ipaidpwrong@ipa.tunatest.lan
 
 sssd_logs() {
   echo "--- sssd output"; cat /tmp/sssd.out
@@ -38,7 +42,9 @@ phase() { echo "=== client: $1 (at ${SECONDS}s)"; }
 die() { echo "$1"; exit 2; }
 
 phase "install packages"
-timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-client \
+# sssd-idp: the Kerberos plugin for logins at an external identity provider, and
+# the krb5.conf.d snippet that loads it.
+timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-idp sssd-client \
   sssd-kcm krb5-workstation curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
@@ -434,9 +440,9 @@ stop_broker
 stop_sssd
 stop sssd_kcm "$KCM"
 
-# ---- C7: the JSON that pam_sss sends to GDM for a password login, answered
-# as gnome-shell does, and compared with the golden file. That is the one for
-# AD: SSSD builds the same text for both.
+# ---- C7: the JSON that pam_sss sends to GDM, answered as gnome-shell does, and
+# compared with the golden file. For a password login that is the one for AD:
+# SSSD builds the same text for both.
 phase "C7: GDM's JSON protocol, FreeIPA"
 # The SSSD bug that keeps C7 from passing: for a user who has only a password
 # SSSD fails to build the JSON, and pam_sss asks with a plain prompt. While this
@@ -460,8 +466,20 @@ printf '\n[pam]\npam_json_services = gdm-switchable-auth\ndebug_level = 2\ndebug
 start_sssd
 start_broker
 
-json_login() { # USER PASSWORD REQUEST_FILE: sets out and rc
-  out=$(printf '%s\n' "$2" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$1" "$3" 2>&1); rc=$?
+json_login() { # USER PASSWORD REQUEST_FILE [eidp]: sets out and rc
+  out=$(printf '%s\n' "$2" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$1" "$3" "${@:4}" 2>&1); rc=$?
+}
+# Byte for byte, except for one final newline. The x keeps $() from dropping
+# the others.
+text() { local t; t=$(cat "$1" && printf x); t=${t%x}; printf '%sx' "${t%$'\n'}"; }
+equals_golden() { # REQUEST_FILE GOLDEN: GOLDEN is a name in /t
+  local golden request
+  golden=$(text "/t/$2") request=$(text "$1")
+  if [ "$golden" != x ] && [ "$request" = "$golden" ]; then ok "C7: the request equals $2"
+  else
+    bad "C7: the request equals $2" "it differs" \
+      "golden: ${golden%x}"$'\n'"SSSD:   ${request%x}"$'\n'"$(rpm -q sssd)"
+  fi
 }
 json_login "$IPAUSER" "$IPAUSER_PW" /tmp/c7-right.json; right_rc=$rc right_out=$out
 json_login "$IPAUSER" "wrong"       /tmp/c7-wrong.json; wrong_rc=$rc wrong_out=$out
@@ -501,16 +519,7 @@ else
   else bad "C7: ipauser, wrong password" "exit $wrong_rc, want 1" "$wrong_out"; fi
   if [ -s /tmp/c7-wrong.json ]; then ok "C7: wrong password: the JSON request was received"
   else bad "C7: wrong password: the JSON request was received" "no request"; fi
-
-  # Byte for byte, except for one final newline. The x keeps $() from dropping
-  # the others.
-  text() { local t; t=$(cat "$1" && printf x); t=${t%x}; printf '%sx' "${t%$'\n'}"; }
-  golden=$(text /t/sssd_ad_password.json) request=$(text /tmp/c7-right.json)
-  if [ "$golden" != x ] && [ "$request" = "$golden" ]; then ok "C7: the request equals sssd_ad_password.json"
-  else
-    bad "C7: the request equals sssd_ad_password.json" "it differs" \
-      "golden: ${golden%x}"$'\n'"SSSD:   ${request%x}"$'\n'"$(rpm -q sssd)"
-  fi
+  equals_golden /tmp/c7-right.json sssd_ad_password.json
 fi
 
 # A user who needs a password plus a one-time code, with the right password and
@@ -526,19 +535,48 @@ refused() { # NAME RC OUTPUT: ran to its end and did not sign in
        else ok "$1"; fi ;;
   esac
 }
+show_json_login() { # RC OUTPUT REQUEST_FILE
+  echo "gdm-json-client, exit $1:"; printf '%s\n' "$2" | sed 's/^/     /'
+  if [ -e "$3" ]; then echo "JSON request:"; sed 's/^/     /' "$3"; echo
+  else echo "JSON request: none"; fi
+}
 json_login "$IPAOTP" "$IPAOTP_PW" /tmp/c7-otp.json; otp_json_rc=$rc otp_json_out=$out
 # The empty line answers a prompt for the code, if there is one.
 otp_plain_out=$(printf '%s\n\n' "$IPAOTP_PW" | timeout -k 5 30 pamtester gdm-switchable-auth "$IPAOTP" authenticate 2>&1)
 otp_plain_rc=$?
 echo "--- C7: recorded for ipaotp (password plus OTP), $(rpm -q sssd)"
-echo "gdm-json-client, exit $otp_json_rc:"; printf '%s\n' "$otp_json_out" | sed 's/^/     /'
-if [ -e /tmp/c7-otp.json ]; then echo "JSON request:"; sed 's/^/     /' /tmp/c7-otp.json; echo
-else echo "JSON request: none"; fi
+show_json_login "$otp_json_rc" "$otp_json_out" /tmp/c7-otp.json
 # 134 is an abort: pam_sss does that to pamtester when SSSD sends JSON.
 echo "pamtester, exit $otp_plain_rc:"; printf '%s\n' "$otp_plain_out" | sed 's/^/     /'
 echo "--- end of the record for ipaotp"
 refused "C7: ipaotp, password without a code: not signed in (gdm-json-client)" "$otp_json_rc" "$otp_json_out"
 refused "C7: ipaotp, password without a code: not signed in (pamtester)" "$otp_plain_rc" "$otp_plain_out"
+
+# The web login. The mock approves without a person, so the reply can say at once
+# that the user is done. The SSSD bug above does not matter here: it is about
+# users for whom SSSD has no web login to offer.
+resolves "C7: ipaidp resolves" "$IPAIDP"
+resolves "C7: ipaidpwrong resolves" "$IPAIDPWRONG"
+json_login "$IPAIDP"      "" /tmp/c7-idp.json      eidp; idp_rc=$rc idp_out=$out
+json_login "$IPAIDPWRONG" "" /tmp/c7-idpwrong.json eidp; idpwrong_rc=$rc idpwrong_out=$out
+echo "--- C7: recorded for ipaidp (external IdP), $(rpm -q sssd)"
+show_json_login "$idp_rc" "$idp_out" /tmp/c7-idp.json
+echo "--- C7: recorded for ipaidpwrong (external IdP, wrong identity)"
+show_json_login "$idpwrong_rc" "$idpwrong_out" /tmp/c7-idpwrong.json
+echo "--- end of the record for ipaidp and ipaidpwrong"
+offers_eidp() { # NAME REQUEST_FILE
+  if [ ! -s "$2" ]; then bad "$1" "no request"
+  elif grep -q '"eidp": *{' "$2"; then ok "$1"
+  else bad "$1" "no eidp in it" "$(cat "$2")"; fi
+}
+offers_eidp "C7: ipaidp: the JSON request offers the web login" /tmp/c7-idp.json
+[ ! -s /tmp/c7-idp.json ] || equals_golden /tmp/c7-idp.json sssd_ipa_eidp.json
+if [ "$idp_rc" -eq 0 ]; then ok "C7: ipaidp logs in through the web login"
+else bad "C7: ipaidp logs in through the web login" "exit $idp_rc, want 0" "$idp_out"; fi
+offers_eidp "C7: ipaidpwrong: the JSON request offers the web login" /tmp/c7-idpwrong.json
+# 1 is a refusal by PAM; a time-out has another status.
+if [ "$idpwrong_rc" -eq 1 ]; then ok "C7: ipaidpwrong, someone else at the provider: refused"
+else bad "C7: ipaidpwrong, someone else at the provider: refused" "exit $idpwrong_rc, want 1" "$idpwrong_out"; fi
 stop_broker
 stop_sssd
 ! grep -q '^FAIL' /tmp/results
