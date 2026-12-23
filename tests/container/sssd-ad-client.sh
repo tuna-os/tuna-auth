@@ -42,10 +42,10 @@ phase "install packages"
 # softhsm: a smartcard in software, which registers itself with p11-kit, where
 # SSSD looks for cards. krb5-pkinit: the Kerberos plugin for logins with one.
 # sssd-passkey: SSSD's helper that talks to security keys. openssh-*: for C1's
-# ssh logins.
+# ssh logins. util-linux and python3: login and its driver, for C1's console logins.
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ad sssd-client adcli \
   sssd-kcm sssd-passkey krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump \
-  openssh-server openssh-clients shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  openssh-server openssh-clients shadow-utils util-linux python3 >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -137,6 +137,8 @@ idbroker_said_unknown() { # NAME
 
 # shellcheck source=tests/container/sssd-ssh.sh
 . /t/sssd-ssh.sh || die "no sssd-ssh.sh"
+# shellcheck source=tests/container/sssd-console.sh
+. /t/sssd-console.sh || die "no sssd-console.sh"
 
 # ---- C2: "unknown user" at once and without network traffic. Before the
 # join and before sssd starts, so that nothing else here uses the network.
@@ -336,6 +338,14 @@ start_sshd
 ssh_logins "$ADUSER" "$ADUSER_PW"
 idbroker_said_unknown "C1: ssh: tuna-idbroker answered UserUnknown for aduser"
 stop_sshd
+stop_idbroker
+
+# ---- The same at a terminal: see sssd-console.sh.
+phase "C1: console login"
+start_idbroker c1-console
+write_login_pam
+console_logins "$ADUSER" "$ADUSER_PW"
+idbroker_said_unknown "C1: console: tuna-idbroker answered UserUnknown for aduser"
 stop_idbroker
 stop_sssd
 

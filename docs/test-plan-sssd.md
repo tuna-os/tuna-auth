@@ -131,6 +131,13 @@ Later, with SSSD running and `tuna-idbroker` again:
   `/etc/pam.d/sshd` takes its `auth` and `account` lines from the stack above, not
   from Fedora's `password-auth`, and its `session` part is only `pam_unix` and
   `pam_sss`: no SELinux, systemd, keyring or loginuid. No home directory is made.
+- C1, real console logins: util-linux's `login` on a pseudo-terminal in the client
+  container (`tests/container/sssd-console.sh`, driven by `console-login.py`), with
+  a fresh `tuna-idbroker`. `aduser` gets a shell, where `id -un` prints the full name
+  and `tty` that terminal, and leaves it. A wrong password gets `Login incorrect` and
+  no shell. The local user `bob` gets a shell too, and the broker's log shows
+  `UserUnknown` for `aduser`. The container's `/etc/pam.d/login` is made like its
+  `sshd` file. No `agetty`: root starts `login` with the user name as its argument.
 - C3: `aduser` logs in after the broker is stopped.
 - C5: `--check-config --sssd-dir /etc/sssd` accepts `example.org`, and refuses
   and names `ad.tunatest.lan` when the provider owns that instead.
@@ -223,6 +230,9 @@ Later, with SSSD running and `tuna-idbroker` again:
 - C1, real ssh logins: as for Samba AD, with `ipauser`. In addition `ipadenied`,
   with the right password, is refused, and sshd's log shows that the account step
   (HBAC) did it.
+- C1, real console logins: as for Samba AD, with `ipauser`. In addition `ipadenied`,
+  with the right password, gets `Permission denied` from `login` and no shell. That
+  is the account step (HBAC): a failed authentication gets `Login incorrect`.
 - C3: `ipauser` logs in when the broker is stopped (no socket), when it was killed
   (a socket nobody listens on), and when an invalid configuration keeps it from
   starting. In the first two cases a wrong password still fails, and with the
@@ -296,8 +306,9 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
   The web login does not apply (see [C7](#c7-sssd-gdm-json-prompts-as-golden-files)).
   The smartcard has the same limits as for FreeIPA, and its certificate
   is not checked for revocation.
-- Both: a console or GDM login, any login on a VM (ssh included, with Fedora's own
-  `sshd` PAM file), the real broker's sign-in backends, and its user database (its
+- Both: a GDM or greeter login, a console login through `agetty` and Fedora's own
+  `login` PAM file, any login on a VM (ssh included, with Fedora's own `sshd` PAM
+  file), the real broker's sign-in backends, and its user database (its
   half of C4 and C8). The last two do not exist yet.
 
 ## Teardown (remove everything)
@@ -587,7 +598,7 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, with `tuna-idbroker`. No console/GDM login, no login on a VM, no live run |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. No GDM or greeter login, no `agetty`, no login on a VM, no live run |
 | C2 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | Both: measured with `tuna-idbroker`, which has no sign-in backend yet; measure again when one lands. No live run |
 | C3 | covered in CI: `SSSD with FreeIPA (containers)` | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: `tuna-idbroker` stopped, killed, and unable to start. A broker that hangs or hangs up fails closed by design. No live run |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |

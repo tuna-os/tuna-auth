@@ -5,7 +5,8 @@
 # access rules (HBAC) let in and one whom they refuse; C2's time and network
 # traffic with tuna-idbroker itself; C5, C1 and C3 (stopped, crashed, unable to
 # start) with tuna-idbroker too, C1 also with real ssh logins through sshd
-# (sssd-ssh.sh); then C6, Kerberos SSO through KCM and SPNEGO,
+# (sssd-ssh.sh) and console logins through login on a pseudo-terminal
+# (sssd-console.sh); then C6, Kerberos SSO through KCM and SPNEGO,
 # with the scripted broker again and FreeIPA's own web server; then C7, a login
 # through SSSD's JSON protocol for GDM: with a password, which an SSSD bug still
 # blocks (see C7_BLOCKED_BY in sssd-ipa-client.sh), by a user who needs a
@@ -94,7 +95,8 @@ trap 'exit 143' TERM
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" \
   tests/container/sssd-ipa-server.sh tests/container/sssd-ipa-client.sh \
-  tests/container/sssd-ssh.sh tests/container/mock-idp.py "$work/"
+  tests/container/sssd-ssh.sh tests/container/sssd-console.sh tests/container/console-login.py \
+  tests/container/mock-idp.py "$work/"
 cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_{ad_password,ipa_eidp,ipa_passkey,ipa_smartcard}.json "$work/"
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
