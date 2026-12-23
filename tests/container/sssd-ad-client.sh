@@ -30,6 +30,7 @@ if [ "$LIMIT" != checks ]; then
   echo "--- scripted broker log"; cat /tmp/broker.log
   for f in /tmp/idbroker-*.log; do [ ! -e "$f" ] || { echo "--- tuna-idbroker log: $f"; cat "$f"; }; done
   [ "$rc" -eq 0 ] || sssd_logs
+  if [ "$rc" -ne 0 ] && [ -e /tmp/sshd.log ]; then echo "--- sshd log"; cat /tmp/sshd.log; fi
   echo "sssd-ad: $pass passed, $fail failed, $known known failures as expected"
   exit "$rc"
 fi
@@ -40,9 +41,11 @@ die() { echo "$1"; exit 2; }
 phase "install packages"
 # softhsm: a smartcard in software, which registers itself with p11-kit, where
 # SSSD looks for cards. krb5-pkinit: the Kerberos plugin for logins with one.
-# sssd-passkey: SSSD's helper that talks to security keys.
+# sssd-passkey: SSSD's helper that talks to security keys. openssh-*: for C1's
+# ssh logins.
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ad sssd-client adcli \
-  sssd-kcm sssd-passkey krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm sssd-passkey krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump \
+  openssh-server openssh-clients shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -131,6 +134,9 @@ idbroker_said_unknown() { # NAME
   if grep -q "Authenticate .*user=\"$ADUSER\" -> UserUnknown" "$IDBROKER_LOG"; then ok "$1"
   else bad "$1" "not in its log" "$(cat "$IDBROKER_LOG")"; fi
 }
+
+# shellcheck source=tests/container/sssd-ssh.sh
+. /t/sssd-ssh.sh || die "no sssd-ssh.sh"
 
 # ---- C2: "unknown user" at once and without network traffic. Before the
 # join and before sssd starts, so that nothing else here uses the network.
@@ -322,6 +328,15 @@ check "C1: tuna-idbroker: aduser, wrong password"  1 "wrong"      tuna-sssd "$AD
 idbroker_said_unknown "C1: tuna-idbroker answered UserUnknown for aduser"
 stop_idbroker
 check "C3: tuna-idbroker stopped: aduser logs in"  0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate acct_mgmt
+
+# ---- C1 with a real login instead of pamtester: see sssd-ssh.sh.
+phase "C1: ssh login"
+start_idbroker c1-ssh
+start_sshd
+ssh_logins "$ADUSER" "$ADUSER_PW"
+idbroker_said_unknown "C1: ssh: tuna-idbroker answered UserUnknown for aduser"
+stop_sshd
+stop_idbroker
 stop_sssd
 
 # ---- C6: pam_sss puts the ticket into KCM, and it opens a web page that
