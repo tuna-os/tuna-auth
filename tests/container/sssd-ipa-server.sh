@@ -5,7 +5,9 @@
 #              too), the client's host entry and keytab, and the access rule that
 #              lets only ipauser in; start mock-idp.py, and create ipaidp and
 #              ipaidpwrong, who sign in there; create ipasc, with a key and a
-#              certificate from FreeIPA's CA for the client's smartcard
+#              certificate from FreeIPA's CA for the client's smartcard; create
+#              ipapk, with a passkey and no password, and install what the KDC
+#              needs for that
 #   idp-asked  exit 0 if the mock has told FreeIPA who signed in as ipaidpwrong
 #   logs       print what is needed to understand a failed `provision` or web login
 set -euo pipefail
@@ -102,6 +104,19 @@ add_cert() { # NAME
     grep -q 'already contains one or more values' <<<"$out" || { echo "$out" >&2; return 1; }
 }
 
+# The KDC's plugin for passkeys, and passkey_child, with which ipa-otpd would
+# check a reply. FreeIPA only recommends the package, and the image is built
+# without recommended ones.
+install_passkey() {
+  if ! rpm -q sssd-passkey; then
+    timeout -k 5 90 dnf -y --setopt=install_weak_deps=False install sssd-passkey >/root/dnf.log 2>&1 ||
+      { cat /root/dnf.log >&2; echo "cannot install sssd-passkey (or not within 90 s)" >&2; return 1; }
+  fi
+  # The second one makes the KDC load the plugin; it does so only at its start.
+  ls /usr/libexec/sssd/passkey_child /etc/krb5.conf.d/sssd_enable_passkey
+  systemctl restart krb5kdc
+}
+
 case ${1:-} in
   ready)
     # The image's own message, after ipa-server-install has succeeded.
@@ -112,6 +127,8 @@ case ${1:-} in
   provision)
     set -E # the trap holds in functions too
     trap 'report_failure "$?" "$LINENO" "$BASH_COMMAND"' ERR
+    # First: everything below needs the KDC, and so shows that it is back.
+    install_passkey
     kinit admin </t/admin.pw >/dev/null
     add_user ipauser
     add_user ipadenied
@@ -135,14 +152,18 @@ case ${1:-} in
     add_idp_user ipaidpwrong wrong
     add_user ipasc
     add_cert ipasc
+    # No password: with one, the KDC would offer that too.
+    ipa user-add ipapk --first=Ipa --last=User --user-auth-type=passkey
+    ipa user-add-passkey ipapk "$(cat /t/ipapk.passkey)"
     ;;
   idp-asked) grep -qx 'GET /wrong/userinfo 200' "$IDP_LOG" ;;
   logs)
     set +e
-    # The KDC's plugin and oidc_child are both in sssd-idp.
-    rpm -q freeipa-server sssd-idp
+    # The KDC's plugin and oidc_child are both in sssd-idp; sssd-passkey has the
+    # same two for passkeys.
+    rpm -q freeipa-server sssd-idp sssd-passkey
     echo "--- mock IdP log"; cat "$IDP_LOG"
-    # ipa-otpd's, with what oidc_child says.
+    # ipa-otpd's, with what oidc_child says. It also makes the passkey challenge.
     echo "--- ipa-otpd journal"; journalctl --no-pager -o cat -n 150 -u 'ipa-otpd*'
     echo "--- krb5kdc.log"; tail -n 60 /var/log/krb5kdc.log
     # Last, where a reader of the job's log looks first.
