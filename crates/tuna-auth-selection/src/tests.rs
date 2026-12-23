@@ -237,6 +237,24 @@ fn sssd_golden_password_reply_is_built() {
 }
 
 #[test]
+fn sssd_golden_eidp_request_parses() {
+    assert_eq!(
+        parse_sssd_request(&fx("sssd/sssd_ipa_eidp")),
+        Ok(SssdRequest {
+            mechanisms: vec!["eidp".into()],
+            password_prompt: None,
+        })
+    );
+}
+
+#[test]
+fn sssd_golden_eidp_reply_parses() {
+    let r = parse_reply(&fx("sssd/reply_sssd_ipa_eidp")).unwrap();
+    assert_eq!(r.status, "Ok");
+    assert_eq!(r.answer, Some(Answer::Eidp));
+}
+
+#[test]
 fn sssd_request_keeps_priority_order_and_unknown_mechanisms() {
     let req = r#"{"authSelection":{"mechanisms":{
         "password":{"prompt":"Kennwort"},"retina":7,"smartcard":{},"unlisted":{}},

@@ -1,0 +1,1 @@
+{"authSelection": {"mechanisms": {"eidp": {"name": "Web Login", "role": "eidp", "initPrompt": "Log In", "linkPrompt": "Log in online with another device", "uri": "https://idp.tunatest.lan/device", "code": "WDJB-MJHT", "timeout": 300}}, "priority": ["eidp"]}}
