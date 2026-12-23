@@ -38,7 +38,8 @@ Throwaway realms and accounts only. Never join a real domain.
   can reach. karnataka has room for FreeIPA (about 2 GB RAM); punjab's disk has
   not.
   - FreeIPA: realm `IPA.TUNATEST.LAN`, domain `ipa.tunatest.lan`, user `ipauser`,
-    and `ipadenied`, whom no HBAC rule lets in.
+    `ipadenied`, whom no HBAC rule lets in, and `ipaotp`, who needs password plus
+    OTP.
   - Samba AD DC: realm `AD.TUNATEST.LAN`, domain `ad.tunatest.lan`, user `aduser`.
   - Each DC gets a fixed IP on a private libvirt network; the client uses the
     DCs as its DNS.
@@ -199,7 +200,7 @@ Later, with SSSD running and `tuna-idbroker` again:
   accepts the connection and then hangs or hangs up fails closed by design (see
   [C3](#c3-broker-down-does-not-block-directory-logins-broken-fails-closed)).
 
-Last, with `scripted_broker` again and SSSD's cache switched to `KCM:`:
+Then, with `scripted_broker` again and SSSD's cache switched to `KCM:`:
 
 - C6: as for Samba AD, but the page is FreeIPA's own Kerberos sign-in,
   `https://ipa.ipa.tunatest.lan/ipa/session/login_kerberos`, so no extra web
@@ -209,10 +210,24 @@ Last, with `scripted_broker` again and SSSD's cache switched to `KCM:`:
   `alice` leaves that cache as it was, and after `kdestroy` the page answers
   `401` again. `sssd_kcm` runs without its systemd units; `curl` only, no browser.
 
+Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
+
+- C7, password login of `ipauser`: **not proven**. The run expects the same SSSD
+  bug as the Samba AD job and reports it as `KNOWN`, not `ok`: no JSON, and a
+  plain password prompt that signs `ipauser` in and refuses a wrong password. It
+  fails as soon as SSSD sends JSON. Then `C7_BLOCKED_BY` in
+  `tests/container/sssd-ipa-client.sh` is to be emptied, and the checks proper
+  count, with `sssd_ad_password.json` as the expected request. No GDM or greeter.
+- C7, `ipaotp`, who has a TOTP token and the auth type `otp`: the right password
+  without a code does not sign the user in, neither through `gdm-json-client` nor
+  through pamtester, and neither attempt times out. The log shows what the user
+  gets, under `C7: recorded for ipaotp`; the prompts are not checked. A login
+  with a code is not tested.
+
 ## Not covered in CI
 
-- FreeIPA: C7 (the GDM prompts), and OTP, passkey, smartcard and external IdP
-  logins.
+- FreeIPA: C7, for a password because of the SSSD bug; passkey, smartcard and
+  external IdP logins, and logins with a one-time code, have no check.
 - Samba AD: C7, for a password because of the SSSD bug; the other mechanisms have
   no check.
 - Both: real ssh and GDM logins on a VM, the real broker's sign-in backends, and
@@ -404,7 +419,9 @@ too, on every machine that uses this protocol.
 
 `sssd.conf(5)` says that two-factor authentication is not supported with this
 protocol, and not to turn it on where 2FA is required. So there is no golden
-file for a FreeIPA user with password plus OTP; check only what such a user gets.
+file for a FreeIPA user with password plus OTP. The FreeIPA job checks only that
+the password alone does not sign such a user in, and prints what the user gets
+(look for `C7: recorded for ipaotp` in its log).
 
 The files are in `crates/tuna-auth-selection/tests/fixtures/sssd/`, as
 `sssd_<scenario>.json` (what SSSD sends) and `reply_sssd_<scenario>.json` (what
@@ -413,8 +430,11 @@ refresh them.
 
 - Samba AD, password: `sssd_ad_password.json`. Written from SSSD's source, not
   captured. The check against a real SSSD is in CI but blocked by the bug above.
-- Still open: FreeIPA (password, passkey, smartcard, external IdP), and the
-  other mechanisms with AD.
+- FreeIPA, password: no file of its own, because SSSD's formatter is the same.
+  The check compares with `sssd_ad_password.json`; it is in CI too, and expects
+  the same bug, so this is not proven either.
+- Still open: passkey, smartcard and external IdP with FreeIPA, and the other
+  mechanisms with AD.
 
 To capture another scenario, run `gdm-json-client` as in
 `tests/container/sssd-ad-client.sh`, with the two log settings above. It writes
@@ -449,5 +469,5 @@ leaves directory lookups working, and vice versa.
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
 | C6 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | sssd.yml, with the scripted broker, `curl`, and `sssd_kcm` started without its systemd units. No live run |
-| C7 | not run | not run | | Samba AD: password login blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA and the other mechanisms are open |
+| C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. The other mechanisms are open |
 | C8 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
