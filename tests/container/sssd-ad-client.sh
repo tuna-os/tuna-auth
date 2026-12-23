@@ -16,13 +16,13 @@ sssd_logs() {
 }
 
 if [ "$LIMIT" != checks ]; then
-  touch /tmp/results /tmp/broker.log /tmp/idbroker.log /tmp/sssd.out /tmp/kcm.out
+  touch /tmp/results /tmp/broker.log /tmp/sssd.out /tmp/kcm.out
   timeout -k 10 "$LIMIT" bash "$0" "$DC_IP" checks; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
   known=$(grep -c '^KNOWN' /tmp/results)
   echo "--- scripted broker log"; cat /tmp/broker.log
-  echo "--- tuna-idbroker log"; cat /tmp/idbroker.log
+  for f in /tmp/idbroker-*.log; do [ ! -e "$f" ] || { echo "--- tuna-idbroker log: $f"; cat "$f"; }; done
   [ "$rc" -eq 0 ] || sssd_logs
   echo "sssd-ad: $pass passed, $fail failed, $known known failures as expected"
   exit "$rc"
@@ -95,10 +95,49 @@ start_broker() { # ARGS...
 }
 stop_broker() { stop "the scripted broker" "$BROKER"; rm -f "$SOCK"; }
 
+auth_d=$(mktemp -d /tmp/auth.d.XXXXXX)
+provider_owns() { # DOMAIN
+  cat >"$auth_d/home.toml" <<TOML
+[[provider]]
+id = "home"
+kind = "oidc"
+issuer = "https://mail.example.org/"
+client_id = "tuna-login"
+domains = ["$1"]
+allow = ["anyone"]
+TOML
+}
+# One log per start, so that no check is met by a line from an earlier start.
+start_idbroker() { # NAME
+  IDBROKER_LOG=/tmp/idbroker-$1.log
+  : >"$IDBROKER_LOG"
+  /t/tuna-idbroker --config-dir "$auth_d" --pam-socket "$SOCK" 2>"$IDBROKER_LOG" &
+  BROKER=$!
+  # Its log, not the socket: it sets the socket's mode after creating it.
+  for _ in $(seq 50); do grep -q 'ready: 1 provider' "$IDBROKER_LOG" && return; sleep 0.1; done
+  die "tuna-idbroker did not start"
+}
+stop_idbroker() { stop tuna-idbroker "$BROKER"; rm -f "$SOCK"; }
+idbroker_said_unknown() { # NAME
+  if grep -q "Authenticate .*user=\"$ADUSER\" -> UserUnknown" "$IDBROKER_LOG"; then ok "$1"
+  else bad "$1" "not in its log" "$(cat "$IDBROKER_LOG")"; fi
+}
+
 # ---- C2: "unknown user" at once and without network traffic. Before the
 # join and before sssd starts, so that nothing else here uses the network.
+# The scripted broker's answer first; the measurement is with tuna-idbroker.
 phase "C2: unknown user, no network traffic"
 start_broker
+out=$(printf '%s\n' "$ADUSER_PW" | timeout -k 5 30 pamtester tuna-test "$ADUSER" authenticate 2>&1); rc=$?
+if [ "$rc" -ne 0 ] && grep -q 'User not known' <<<"$out"; then ok "C2: pam_tuna alone: aduser is an unknown user"
+else bad "C2: pam_tuna alone: aduser is an unknown user" "exit $rc" "$out"; fi
+if grep -A1 "Authenticate user=$ADUSER " /tmp/broker.log | grep -q 'verdict UserUnknown'
+then ok "C2: the broker answered UserUnknown"
+else bad "C2: the broker answered UserUnknown" "not in its log" "$(cat /tmp/broker.log)"; fi
+stop_broker
+
+provider_owns example.org
+start_idbroker c2
 # A copy, because Ubuntu's AppArmor profile for /usr/bin/tcpdump also applies
 # to that path in a container. It takes signals from unconfined processes only,
 # which those of a rootless podman container (label "crun") are not: tcpdump
@@ -124,16 +163,16 @@ stop tcpdump "$TCPDUMP"
 control=$(c2-capture -nr /tmp/c2.pcap "udp dst port 9 and dst host $DC_IP" 2>/dev/null)
 packets=$(c2-capture -nr /tmp/c2.pcap "not (udp dst port 9 and dst host $DC_IP)" 2>/dev/null)
 
-if [ "$rc" -ne 0 ] && grep -q 'User not known' <<<"$out"; then ok "C2: pam_tuna alone: aduser is an unknown user"
-else bad "C2: pam_tuna alone: aduser is an unknown user" "exit $rc" "$out"; fi
-if grep -A1 "Authenticate user=$ADUSER " /tmp/broker.log | grep -q 'verdict UserUnknown'
-then ok "C2: the broker answered UserUnknown"
-else bad "C2: the broker answered UserUnknown" "not in its log" "$(cat /tmp/broker.log)"; fi
-if [ "$ms" -lt 2000 ]; then ok "C2: answered in $ms ms (bound 2000 ms)"
-else bad "C2: answered at once" "$ms ms, bound 2000 ms"; fi
-if [ -z "$control" ]; then bad "C2: no network traffic" "the capture missed the control packet" "$(cat /tmp/tcpdump.log)"
-elif [ -n "$packets" ]; then bad "C2: no network traffic" "packets sent during the call" "$packets"
-else ok "C2: no network traffic"; fi
+if [ "$rc" -ne 0 ] && grep -q 'User not known' <<<"$out"; then ok "C2: tuna-idbroker: aduser is an unknown user"
+else bad "C2: tuna-idbroker: aduser is an unknown user" "exit $rc" "$out"; fi
+idbroker_said_unknown "C2: tuna-idbroker answered UserUnknown"
+if [ "$ms" -lt 2000 ]; then ok "C2: tuna-idbroker: answered in $ms ms (bound 2000 ms)"
+else bad "C2: tuna-idbroker: answered at once" "$ms ms, bound 2000 ms"; fi
+if [ -z "$control" ]; then bad "C2: tuna-idbroker: no network traffic" "the capture missed the control packet" "$(cat /tmp/tcpdump.log)"
+elif [ -n "$packets" ]; then bad "C2: tuna-idbroker: no network traffic" "packets sent during the call" "$packets"
+else ok "C2: tuna-idbroker: no network traffic"; fi
+stop_idbroker
+start_broker
 
 # ---- Join the domain and start SSSD.
 phase "join the domain"
@@ -256,18 +295,6 @@ check "C1: sssd down: local user logs in"        0 "local pw"      tuna-sssd bob
 phase "tuna-idbroker: C5, C1, C3"
 sed -i 's/^access_provider = .*/access_provider = permit/' /etc/sssd/sssd.conf
 start_sssd
-auth_d=$(mktemp -d /tmp/auth.d.XXXXXX)
-provider_owns() { # DOMAIN
-  cat >"$auth_d/home.toml" <<TOML
-[[provider]]
-id = "home"
-kind = "oidc"
-issuer = "https://mail.example.org/"
-client_id = "tuna-login"
-domains = ["$1"]
-allow = ["anyone"]
-TOML
-}
 check_config() { timeout -k 5 30 /t/tuna-idbroker --check-config --config-dir "$auth_d" --sssd-dir /etc/sssd 2>&1; }
 
 provider_owns ad.tunatest.lan
@@ -280,17 +307,11 @@ out=$(check_config); rc=$?
 if [ "$rc" -eq 0 ]; then ok "C5: another provider domain is accepted"
 else bad "C5: another provider domain is accepted" "exit $rc" "$out"; fi
 
-/t/tuna-idbroker --config-dir "$auth_d" --pam-socket "$SOCK" 2>>/tmp/idbroker.log &
-BROKER=$!
-# Its log, not the socket: it sets the socket's mode after creating it.
-for _ in $(seq 50); do grep -q 'ready: 1 provider' /tmp/idbroker.log && break; sleep 0.1; done
-grep -q 'ready: 1 provider' /tmp/idbroker.log || die "tuna-idbroker did not start"
+start_idbroker c1
 check "C1: tuna-idbroker: aduser logs in"          0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate acct_mgmt
 check "C1: tuna-idbroker: aduser, wrong password"  1 "wrong"      tuna-sssd "$ADUSER" authenticate
-if grep -q "Authenticate .*user=\"$ADUSER\" -> UserUnknown" /tmp/idbroker.log
-then ok "C1: tuna-idbroker answered UserUnknown for aduser"
-else bad "C1: tuna-idbroker answered UserUnknown for aduser" "not in its log" "$(cat /tmp/idbroker.log)"; fi
-stop tuna-idbroker "$BROKER"; rm -f "$SOCK"
+idbroker_said_unknown "C1: tuna-idbroker answered UserUnknown for aduser"
+stop_idbroker
 check "C3: tuna-idbroker stopped: aduser logs in"  0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate acct_mgmt
 stop_sssd
 
