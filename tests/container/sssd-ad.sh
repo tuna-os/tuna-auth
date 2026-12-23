@@ -176,7 +176,8 @@ dc_ip=$(engine 15 inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{
 phase "client: at most ${CLIENT_LIMIT}s"
 if [ "$CLIENT" = vm ]; then
   # QEMU's user-mode network sends the guest's traffic from this container, so
-  # the guest reaches the DC by its address. Limits: as for the container below.
+  # the guest reaches the DC by its address, and the DC sees the container's.
+  # Limits: as for the container below.
   rc=0
   engine $((CLIENT_LIMIT + 30)) run --name "$client" --network "$net" --device "$KVM:/dev/kvm" -v "$work:/t:ro,z" \
     "$IMAGE" bash /t/sssd-ad-vm.sh "$dc_ip" "$CLIENT_LIMIT" || rc=$?

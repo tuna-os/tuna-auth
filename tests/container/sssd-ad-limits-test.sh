@@ -56,7 +56,7 @@ refused() { # NAME MESSAGE CLIENT KVM: before anything is built or started
 mkdir -p "$tmp/vm-bin" "$tmp/t/dist"
 cp tests/container/sssd-ad-vm.sh "$tmp/t/" || exit 1
 touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-ad-vm-guest.sh,admin.pw,aduser.pw}
-for tool in dnf xorrisofs qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
+for tool in dnf qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho image >"${@: -2:1}"\n' >"$tmp/vm-bin/curl"
 cat >"$tmp/vm-bin/qemu-system-x86_64" <<'STUB'
@@ -68,6 +68,10 @@ echo "stub console" >"${serial[0]}"
 [ -z "$STUB_GUEST" ] || echo "$STUB_GUEST" >"${serial[1]}"
 [ "$STUB_QEMU" = exits ] || exec sleep 1000
 STUB
+# shellcheck disable=SC2016 # for the stub to expand
+printf '#!/usr/bin/bash\necho "$5 via 192.0.2.254 dev eth0 src 192.0.2.7 uid 0 \\    cache"\n' >"$tmp/vm-bin/ip"
+# shellcheck disable=SC2016 # for the stub to expand
+printf '#!/usr/bin/bash\n[ ! -e "${@: -1}/user-data" ] || cp "${@: -1}/user-data" "$(dirname "$0")/"\n' >"$tmp/vm-bin/xorrisofs"
 chmod +x "$tmp/vm-bin/"*
 vm() { # NAME EXIT MESSAGE LIMIT GUEST_OUTPUT CONSOLE_OUTPUT [exits|BAD_IMAGE]
   local out rc bin=$tmp/vm-bin
@@ -81,6 +85,16 @@ vm() { # NAME EXIT MESSAGE LIMIT GUEST_OUTPUT CONSOLE_OUTPUT [exits|BAD_IMAGE]
   else echo "FAIL VM: $1 (exit $rc, want $2 and '$3')"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
 }
 
+# Samba refuses to set the password of a computer that names another address than
+# the one it is seen with, so the guest must know the container's.
+vm_address() {
+  vm "all checks passed" 0 "RESULT exit=0" 60 "=== RESULT exit=0 passed=9 failed=0 known=1 ===" "" || return
+  # Any case's file will do: they all have the same address.
+  if grep -qE 'sssd-ad-vm-guest\.sh, "192\.0\.2\.1", "-?[0-9]+", "192\.0\.2\.7"\]$' "$tmp"/bin.*/user-data
+  then echo "ok   VM: the guest gets the address that the DC sees"
+  else echo "FAIL VM: the guest gets the address that the DC sees"; cat "$tmp"/bin.*/user-data | tail -n 1; return 1; fi
+}
+
 cases=()
 start() { "$@" & cases+=($!); }
 start blocked exec "domain controller did not come up"
@@ -88,7 +102,7 @@ start blocked run "client did not finish"
 start vm_blocked
 start refused "the VM client without KVM is refused" "needs KVM" vm "$tmp/no-kvm"
 start refused "an unknown client is refused" "SSSDTEST_CLIENT" other /dev/null
-start vm "all checks passed" 0 "RESULT exit=0" 60 "=== RESULT exit=0 passed=9 failed=0 known=1 ===" ""
+start vm_address
 start vm "a failed check" 1 "stub console" 60 "=== RESULT exit=1 passed=8 failed=1 known=0 ===" ""
 start vm "no check ran" 2 "stub console" 60 "=== RESULT exit=0 passed=0 failed=0 known=0 ===" ""
 start vm "the guest could not run its checks" 2 "stub console" 60 "=== RESULT exit=2 passed=3 failed=0 known=0 ===" ""

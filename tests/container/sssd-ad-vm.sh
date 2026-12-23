@@ -23,8 +23,11 @@ phase() { echo "=== VM: $1 (at ${SECONDS}s)"; }
 die() { echo "$1"; exit 2; }
 
 phase "install QEMU"
-timeout -k 10 180 dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-img xorriso >/tmp/dnf.log 2>&1 ||
+timeout -k 10 180 dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-img xorriso iproute >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install QEMU (or not within 180 s)"; }
+# This container's address, which the DC sees as the guest's: see the guest's script.
+CLIENT_IP=$(ip -4 -o route get "$DC_IP" | sed -nE 's/.* src ([0-9.]+).*/\1/p')
+[ -n "$CLIENT_IP" ] || die "this container has no route to the DC at $DC_IP"
 
 vm=$(mktemp -d)
 QEMU='' TAIL=''
@@ -70,7 +73,7 @@ prefer_fqdn_over_hostname: true
 runcmd:
   - [mkdir, -m, "0700", /t]
   - [mount, -o, ro, /dev/disk/by-label/TUNATEST, /t]
-  - [systemd-run, --no-block, --unit=tunatest, bash, /t/sssd-ad-vm-guest.sh, "$DC_IP", "$guest_limit"]
+  - [systemd-run, --no-block, --unit=tunatest, bash, /t/sssd-ad-vm-guest.sh, "$DC_IP", "$guest_limit", "$CLIENT_IP"]
 YAML
 # cidata: the label that cloud-init looks for.
 { xorrisofs -quiet -V cidata -J -R -o "$vm/seed.iso" "$vm/seed" && xorrisofs -quiet -V TUNATEST -R -o "$vm/t.iso" "$vm/t"; } \

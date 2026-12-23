@@ -1,6 +1,7 @@
 #!/usr/bin/bash
 # Runs inside the VM that sssd-ad-vm.sh boots, as root and as a systemd unit:
-#   sssd-ad-vm-guest.sh DC_IP LIMIT
+#   sssd-ad-vm-guest.sh DC_IP LIMIT CLIENT_IP
+# CLIENT_IP is the address that the DC sees for this VM, behind QEMU's NAT.
 # Joins the VM to the throwaway Samba AD domain and checks, for
 # docs/test-plan-sssd.md: C5, that systemd refuses to start tuna-idbroker while
 # SSSD serves its provider's domain; and C1, ssh logins through Fedora's own
@@ -11,6 +12,7 @@
 set -uo pipefail
 DC_IP=$1
 LIMIT=$2
+CLIENT_IP=$3
 ADUSER=aduser@ad.tunatest.lan
 RUN=/run/tunatest
 RESULTS=$RUN/results
@@ -19,7 +21,7 @@ if [ "$LIMIT" != checks ]; then
   exec </dev/null >/dev/ttyS1 2>&1
   stty -F /dev/ttyS1 -opost
   mkdir -m 0700 "$RUN" && touch "$RESULTS"
-  timeout -k 10 "$LIMIT" bash "$0" "$DC_IP" checks; rc=$?
+  timeout -k 10 "$LIMIT" bash "$0" "$DC_IP" checks "$CLIENT_IP"; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   [ "$rc" -le 1 ] || rc=2
   pass=$(grep -c '^ok' "$RESULTS") fail=$(grep -c '^FAIL' "$RESULTS") known=$(grep -c '^KNOWN' "$RESULTS")
@@ -110,6 +112,12 @@ printf '[main]\ndns=none\n' >/etc/NetworkManager/conf.d/90-tunatest.conf
 rm -f /etc/resolv.conf
 printf 'search ad.tunatest.lan\nnameserver %s\n' "$DC_IP" >/etc/resolv.conf
 restorecon /etc/resolv.conf
+# QEMU's user-mode network is a NAT, but the message that sets the computer's
+# password names its sender's address, and Samba refuses one that came from
+# another ("gensec_unwrap failed"). So the guest talks to the DC from the address
+# that the DC sees. 10.0.2.2 is QEMU's gateway.
+{ ip address add "$CLIENT_IP/32" dev lo && ip route add "$DC_IP/32" via 10.0.2.2 src "$CLIENT_IP"; } ||
+  die "cannot use the address $CLIENT_IP towards the DC"
 # --stdin-password reads to the end of input, so no newline.
 printf %s "$(cat /t/admin.pw)" | timeout -k 5 90 adcli join --stdin-password -U Administrator \
   --host-fqdn=client.ad.tunatest.lan ad.tunatest.lan || die "cannot join the domain (or not within 90 s)"

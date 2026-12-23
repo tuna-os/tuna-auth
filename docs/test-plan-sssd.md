@@ -195,6 +195,11 @@ QEMU/KVM in a container beside the DC (`tests/container/sssd-ad-vm.sh`). To run 
 elsewhere, `/dev/kvm` must be readable and writable for the user; without it the
 script stops at once, and never uses emulation. The disk is a throwaway overlay.
 
+The VM is behind QEMU's user-mode NAT. The message that sets the computer's password
+in the join names its sender's address, and Samba refuses it when it arrives from
+another one (`gensec_unwrap failed - NT_STATUS_ACCESS_DENIED`). So the guest takes the
+address of its container for its traffic to the DC.
+
 In the guest, `tests/container/sssd-ad-vm-guest.sh` joins the domain with `adcli`,
 selects authselect's `sssd` profile, upgrades `c-ares` (with the image's 1.34.8, SSSD
 rejects the DC's DNS answers), starts `sssd.service`, and installs the real
