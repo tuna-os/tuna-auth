@@ -41,7 +41,8 @@ Throwaway realms and accounts only. Never join a real domain.
     `ipadenied`, whom no HBAC rule lets in, `ipaotp`, who needs password plus
     OTP, and `ipaidp` and `ipaidpwrong`, who sign in at an external identity
     provider (a mock in CI).
-  - Samba AD DC: realm `AD.TUNATEST.LAN`, domain `ad.tunatest.lan`, user `aduser`.
+  - Samba AD DC: realm `AD.TUNATEST.LAN`, domain `ad.tunatest.lan`, user `aduser`,
+    and `adsc`, who has a smartcard too.
   - Each DC gets a fixed IP on a private libvirt network; the client uses the
     DCs as its DNS.
 - **Client:** a Fedora 45 VM or container until Ohio ships the packages
@@ -144,6 +145,15 @@ and a small PAM client (`tests/container/gdm-json-client.c`) in GDM's place:
   be emptied, and the checks proper count: `aduser` signs in through the JSON
   conversation, a wrong password fails after the same request, and the request
   equals `sssd_ad_password.json` byte for byte. No GDM or greeter.
+- C7, `adsc`, who has a password and a certificate from a CA made for the run, with
+  `pam_cert_auth = True`: SSSD's JSON request must offer the smartcard and equal
+  `sssd_ad_smartcard.json` byte for byte. The right PIN signs the user in, through
+  PKINIT at Samba's KDC, and a wrong PIN is refused. The log shows both requests,
+  under `C7: recorded for adsc`. Fedora's Samba uses MIT Kerberos, so the DC has
+  `krb5-pkinit` and `pkinit_*` settings in `/var/lib/samba/private/kdc.conf`. The
+  card is a SoftHSM token in the client container: no real card, reader or
+  `pcscd`, no removal of the card, one certificate only, no revocation check (the
+  certificate names no OCSP responder), no GDM or greeter. `authenticate` only.
 
 `tests/container/systemd.sh` (the `systemd` job of `ci.yml`) covers the rest of
 C5 with the real units and a made-up `sssd.conf`, without SSSD: see
@@ -249,8 +259,9 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
   real provider, and a person who approves the login in a browser, late or not at
   all, are not tested. The smartcard is a token in software: a real card and
   reader, several certificates, and a locked PIN are not tested.
-- Samba AD: C7, for a password because of the SSSD bug; the other mechanisms have
-  no check.
+- Samba AD: C7, for a password because of the SSSD bug; passkey and web logins have
+  no check. The smartcard has the same limits as for FreeIPA, and its certificate
+  is not checked for revocation.
 - Both: real ssh and GDM logins on a VM, the real broker's sign-in backends, and
   its user database (its half of C4 and C8). The last two do not exist yet.
 
@@ -463,7 +474,10 @@ refresh them.
   compares it with what a real SSSD sends. The bug above does not affect this
   user either, and the request offers the password as well. `parse_reply` does not
   know the reply's `smartcard` answer yet.
-- Still open: passkey with FreeIPA, and the other mechanisms with AD.
+- Samba AD, smartcard: `sssd_ad_smartcard.json`. The FreeIPA file with the names
+  and the subject that the Samba AD job uses. That job compares it with what a real
+  SSSD sends.
+- Still open: passkey with both, and the web login with AD.
 
 For a smartcard login SSSD also needs `pam_cert_auth = True` in `[pam]`, the CA in
 `/etc/sssd/pki/sssd_auth_ca_db.pem`, `krb5-pkinit`, and `pkinit_anchors` for the
@@ -471,6 +485,12 @@ realm in `krb5.conf`. It ignores the certificate, and offers no smartcard, when
 the OCSP responder named in it does not answer. For FreeIPA that is
 `ipa-ca.<domain>`, so that name must resolve. A SoftHSM token must be in a
 removable slot (`slots.removable = true` in `softhsm2.conf`).
+
+With Samba AD, `ldap_user_certificate = userCertificate` must be in the domain's
+section too. The `ad` provider searches for `userCertificate;binary` by default;
+Samba (seen with 4.25.3) finds nobody for that, and SSSD offers no smartcard.
+Samba's KDC needs `pkinit_eku_checking = scLogin` and `pkinit_allow_upn = true` for
+a certificate with Microsoft's key usage and user principal name.
 
 To capture another scenario, run `gdm-json-client` as in
 `tests/container/sssd-ad-client.sh`, with the two log settings above. It writes
@@ -507,5 +527,5 @@ leaves directory lookups working, and vice versa.
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
 | C6 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | sssd.yml, with the scripted broker, `curl`, and `sssd_kcm` started without its systemd units. No live run |
-| C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. FreeIPA, external IdP: sssd.yml compares the request with the golden file, and checks that the right identity signs in and a wrong one does not, against a mock provider. FreeIPA, smartcard: sssd.yml compares the request with the golden file, and checks that the right PIN signs in and a wrong one does not, with a SoftHSM token. No GDM or greeter. Passkey (FreeIPA) and the other mechanisms (AD) are open |
+| C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. FreeIPA, external IdP: sssd.yml compares the request with the golden file, and checks that the right identity signs in and a wrong one does not, against a mock provider. FreeIPA, smartcard: sssd.yml compares the request with the golden file, and checks that the right PIN signs in and a wrong one does not, with a SoftHSM token. Samba AD, smartcard: the same checks, with PKINIT at Samba's KDC and no revocation check. No GDM or greeter. Passkey (both) and the web login (AD) are open |
 | C8 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |

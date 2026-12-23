@@ -265,12 +265,22 @@ fn sssd_golden_smartcard_request_parses() {
     );
 }
 
+#[test]
+fn sssd_golden_ad_smartcard_request_parses() {
+    assert_eq!(
+        parse_sssd_request(&fx("sssd/sssd_ad_smartcard")),
+        Ok(SssdRequest {
+            mechanisms: vec!["smartcard".into(), "password".into()],
+            password_prompt: Some("Password".into()),
+        })
+    );
+}
+
 // The reply sends the certificate's identifiers back as SSSD sent them, and the
 // PIN. Read as plain JSON: this crate has no smartcard answer yet, and says so.
-#[test]
-fn sssd_golden_smartcard_reply_names_the_offered_certificate() {
-    let request: Value = serde_json::from_str(&fx("sssd/sssd_ipa_smartcard")).unwrap();
-    let reply = fx("sssd/reply_sssd_ipa_smartcard");
+fn check_smartcard_reply(request: &str, reply: &str) {
+    let request: Value = serde_json::from_str(&fx(request)).unwrap();
+    let reply = fx(reply);
     assert_eq!(
         parse_reply(&reply),
         Err(ParseError::UnknownMechanism("smartcard".into()))
@@ -286,6 +296,16 @@ fn sssd_golden_smartcard_reply_names_the_offered_certificate() {
         assert!(offered[0][id].is_string(), "{id}");
         assert_eq!(answer[id], offered[0][id], "{id}");
     }
+}
+
+#[test]
+fn sssd_golden_smartcard_reply_names_the_offered_certificate() {
+    check_smartcard_reply("sssd/sssd_ipa_smartcard", "sssd/reply_sssd_ipa_smartcard");
+}
+
+#[test]
+fn sssd_golden_ad_smartcard_reply_names_the_offered_certificate() {
+    check_smartcard_reply("sssd/sssd_ad_smartcard", "sssd/reply_sssd_ad_smartcard");
 }
 
 #[test]

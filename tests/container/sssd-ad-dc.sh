@@ -1,7 +1,8 @@
 #!/usr/bin/bash
 # The throwaway Samba AD domain controller of sssd-ad.sh, with a web page that
-# needs a Kerberos ticket (C6). Runs as root inside its container. With the
-# argument "ready": exit 0 once the DC and the page's server answer.
+# needs a Kerberos ticket (C6) and a KDC that takes a smartcard (C7). Runs as
+# root inside its container. With the argument "ready": exit 0 once the DC and
+# the page's server answer.
 set -uo pipefail
 if [ "${1:-}" = ready ]; then
   set -e
@@ -14,7 +15,7 @@ phase() { echo "=== DC: $1 (at ${SECONDS}s)"; }
 
 phase "install packages"
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install samba-dc bind-utils \
-  httpd mod_auth_gssapi >/tmp/dnf.log 2>&1 ||
+  krb5-pkinit ldb-tools openssl httpd mod_auth_gssapi >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; echo "cannot install the DC packages (or not within 240 s)"; exit 2; }
 
 # The packaged smb.conf is for a file server; provision writes its own.
@@ -28,6 +29,29 @@ timeout -k 10 180 samba-tool domain provision --realm=AD.TUNATEST.LAN --domain=A
   --server-role=dc --dns-backend=SAMBA_INTERNAL --host-name=dc \
   --adminpass="$(cat /t/admin.pw)" || { echo "cannot provision the domain"; exit 2; }
 timeout -k 10 60 samba-tool user create aduser "$(cat /t/aduser.pw)" || { echo "cannot create aduser"; exit 2; }
+
+# ---- C7: adsc signs in with a smartcard.
+phase "smartcard logins"
+timeout -k 10 60 samba-tool user create adsc "$(cat /t/adsc.pw)" || { echo "cannot create adsc"; exit 2; }
+# SSSD finds the owner of a card by the certificate in the directory.
+cert=$(openssl x509 -in /t/adsc.crt -outform DER | base64 -w0)
+[ -n "$cert" ] || { echo "cannot read the certificate of adsc"; exit 2; }
+timeout -k 10 60 ldbmodify -H /var/lib/samba/private/sam.ldb <<LDIF || { echo "cannot store the certificate of adsc"; exit 2; }
+dn: CN=adsc,CN=Users,DC=ad,DC=tunatest,DC=lan
+changetype: modify
+add: userCertificate
+userCertificate:: $cert
+LDIF
+# Fedora builds Samba with MIT Kerberos: samba starts krb5kdc with this file,
+# which provision wrote, and krb5-pkinit is its plugin. The certificate of adsc
+# has Microsoft's key usage and user principal name, not those of RFC 4556.
+KDC_CONF=/var/lib/samba/private/kdc.conf
+sed -i '/^\[kdcdefaults\]$/a\
+\tpkinit_identity = FILE:/t/kdc.crt,/t/kdc.key\
+\tpkinit_anchors = FILE:/t/ca.crt\
+\tpkinit_eku_checking = scLogin\
+\tpkinit_allow_upn = true' "$KDC_CONF"
+grep -q 'pkinit_identity' "$KDC_CONF" || { echo "no [kdcdefaults] in $KDC_CONF"; cat "$KDC_CONF"; exit 2; }
 
 # What systemd-tmpfiles would do, and the krb5.conf (default realm) that
 # provision writes for the KDC.
