@@ -6,7 +6,8 @@
 # Kerberos SSO through KCM and SPNEGO, with the scripted broker again and a web
 # page on the domain controller; then C7, an AD password login through SSSD's
 # JSON protocol for GDM, which an SSSD bug still blocks: see C7_BLOCKED_BY in
-# sssd-ad-client.sh; and a smartcard login through the same protocol.
+# sssd-ad-client.sh; and, through the same protocol, what SSSD asks a user with a
+# passkey, and a smartcard login.
 #
 #   tests/container/sssd-ad.sh [TARGET_DIR]
 #
@@ -61,12 +62,19 @@ trap 'exit 143' TERM
 
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh "$work/"
-cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_{password,smartcard}.json "$work/"
+cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_{password,passkey,smartcard}.json "$work/"
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run. The prefix meets AD's complexity rule.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
-(umask 077; for name in admin aduser adsc; do random_password >"$work/$name.pw"; done)
+(umask 077; for name in admin aduser adpk adsc; do random_password >"$work/$name.pw"; done)
+
+# adpk's passkey, as SSSD's passkey_child registers one: a credential ID and the
+# public key's DER form, both in base64. No security key has the private half,
+# which is not kept.
+passkey_id=$(head -c 32 /dev/urandom | base64 -w0)
+passkey_pub=$(openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 | openssl pkey -pubout -outform DER | base64 -w0)
+echo "passkey:$passkey_id,$passkey_pub" >"$work/adpk.passkey"
 
 # For the smartcard login: a CA, the KDC's certificate, and the one on adsc's
 # card. No OCSP address in it: SSSD would ignore the card without an answer.

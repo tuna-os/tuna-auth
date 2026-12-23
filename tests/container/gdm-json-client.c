@@ -1,14 +1,16 @@
 /* Test-only PAM application that answers GDM's CustomJSON prompt, as
  * gnome-shell does for SSSD's password mechanism or, with "eidp", for its web
- * login or, with "smartcard", for its smartcard mechanism. Built by sssd-ad.sh
- * and sssd-ipa.sh.
+ * login or, with "smartcard" or "passkey", for that mechanism. Built by
+ * sssd-ad.sh and sssd-ipa.sh.
  *
  *   gdm-json-client SERVICE USER REQUEST_FILE <password
  *   gdm-json-client SERVICE USER REQUEST_FILE eidp
  *   gdm-json-client SERVICE USER REQUEST_FILE smartcard <PIN
+ *   gdm-json-client SERVICE USER REQUEST_FILE passkey <PIN
  *
  * With "eidp" it reads no password, and says at once that the user is done at
- * the provider. With "smartcard" it picks the first certificate offered.
+ * the provider. With "smartcard" it picks the first certificate offered. With
+ * "passkey" it answers a request without a Kerberos challenge.
  * Writes the JSON it is sent to REQUEST_FILE, unchanged. Calls
  * pam_authenticate only. Exit status: 0 signed in; 1 refused by PAM after a
  * correct JSON conversation; 2 anything else, for example a password prompt
@@ -32,6 +34,9 @@
 #define REPLY_HEAD "{\"authSelection\":{\"status\":\"Ok\",\"password\":{\"password\":\""
 #define REPLY_TAIL "\"}}}"
 #define REPLY_SMARTCARD "{\"authSelection\":{\"status\":\"Ok\",\"smartcard\":{\"pin\":\""
+/* tests/fixtures/sssd/reply_sssd_ad_passkey.json of tuna-auth-selection */
+#define REPLY_PASSKEY "{\"authSelection\":{\"status\":\"Ok\",\"passkey\":{\"pin\":\""
+#define TAIL_PASSKEY "\",\"kerberos\":false,\"cryptoChallenge\":\"\"}}}"
 /* tests/fixtures/sssd/reply_sssd_ipa_eidp.json of tuna-auth-selection */
 #define REPLY_EIDP "{\"authSelection\":{\"status\":\"Ok\",\"eidp\":{}}}"
 
@@ -54,6 +59,7 @@ static const char *request_file;
 static char password[1024]; /* or the PIN */
 static int eidp;      /* answer the web login, not the password */
 static int smartcard; /* answer the smartcard mechanism, not the password */
+static int passkey;   /* answer the passkey mechanism, not the password */
 static int requests;  /* JSON requests answered */
 static int broken;    /* the conversation was not the expected one */
 
@@ -126,9 +132,11 @@ static char *reply_smartcard(const char *request) {
 static char *reply_json(const char *request) {
   if (eidp) return strdup(REPLY_EIDP);
   if (smartcard) return reply_smartcard(request);
-  char *out = malloc(sizeof REPLY_HEAD + 6 * strlen(password) + sizeof REPLY_TAIL);
+  const char *head = passkey ? REPLY_PASSKEY : REPLY_HEAD;
+  const char *tail = passkey ? TAIL_PASSKEY : REPLY_TAIL;
+  char *out = malloc(strlen(head) + 6 * strlen(password) + strlen(tail) + 1);
   if (!out) return NULL;
-  strcpy(escape(stpcpy(out, REPLY_HEAD), password), REPLY_TAIL);
+  strcpy(escape(stpcpy(out, head), password), tail);
   return out;
 }
 
@@ -190,10 +198,12 @@ static int conversation(int n, const struct pam_message **msg, struct pam_respon
 int main(int argc, char **argv) {
   eidp = argc == 5 && strcmp(argv[4], "eidp") == 0;
   smartcard = argc == 5 && strcmp(argv[4], "smartcard") == 0;
-  if (argc != 4 && !eidp && !smartcard) {
+  passkey = argc == 5 && strcmp(argv[4], "passkey") == 0;
+  if (argc != 4 && !eidp && !smartcard && !passkey) {
     fprintf(stderr, "usage: %s SERVICE USER REQUEST_FILE <password\n", argv[0]);
     fprintf(stderr, "       %s SERVICE USER REQUEST_FILE eidp\n", argv[0]);
     fprintf(stderr, "       %s SERVICE USER REQUEST_FILE smartcard <PIN\n", argv[0]);
+    fprintf(stderr, "       %s SERVICE USER REQUEST_FILE passkey <PIN\n", argv[0]);
     return 2;
   }
   request_file = argv[3];

@@ -309,6 +309,35 @@ fn sssd_golden_ad_smartcard_reply_names_the_offered_certificate() {
 }
 
 #[test]
+fn sssd_golden_ad_passkey_request_parses() {
+    assert_eq!(
+        parse_sssd_request(&fx("sssd/sssd_ad_passkey")),
+        Ok(SssdRequest {
+            mechanisms: vec!["passkey".into(), "password".into()],
+            password_prompt: Some("Password".into()),
+        })
+    );
+}
+
+// The passkey values as SSSD sent them: `kerberos` and `cryptoChallenge` go back
+// to it unchanged.
+#[test]
+fn sssd_golden_ad_passkey_reply_parses() {
+    let r = parse_reply(&fx("sssd/reply_sssd_ad_passkey")).unwrap();
+    assert_eq!(r.status, "Ok");
+    let request: Value = serde_json::from_str(&fx("sssd/sssd_ad_passkey")).unwrap();
+    let offered = &request["authSelection"]["mechanisms"]["passkey"];
+    assert_eq!(
+        r.answer,
+        Some(Answer::Passkey {
+            pin: "placeholder-pin".into(),
+            kerberos: offered["kerberos"].as_bool().unwrap(),
+            crypto_challenge: offered["cryptoChallenge"].as_str().unwrap().into(),
+        })
+    );
+}
+
+#[test]
 fn sssd_request_keeps_priority_order_and_unknown_mechanisms() {
     let req = r#"{"authSelection":{"mechanisms":{
         "password":{"prompt":"Kennwort"},"retina":7,"smartcard":{},"unlisted":{}},

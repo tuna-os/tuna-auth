@@ -30,6 +30,16 @@ timeout -k 10 180 samba-tool domain provision --realm=AD.TUNATEST.LAN --domain=A
   --adminpass="$(cat /t/admin.pw)" || { echo "cannot provision the domain"; exit 2; }
 timeout -k 10 60 samba-tool user create aduser "$(cat /t/aduser.pw)" || { echo "cannot create aduser"; exit 2; }
 
+# ---- C7: adpk has a passkey, where SSSD's ad provider looks for it.
+phase "passkey user"
+timeout -k 10 60 samba-tool user create adpk "$(cat /t/adpk.pw)" || { echo "cannot create adpk"; exit 2; }
+timeout -k 10 60 ldbmodify -H /var/lib/samba/private/sam.ldb <<LDIF || { echo "cannot store the passkey of adpk"; exit 2; }
+dn: CN=adpk,CN=Users,DC=ad,DC=tunatest,DC=lan
+changetype: modify
+add: altSecurityIdentities
+altSecurityIdentities: $(cat /t/adpk.passkey)
+LDIF
+
 # ---- C7: adsc signs in with a smartcard.
 phase "smartcard logins"
 timeout -k 10 60 samba-tool user create adsc "$(cat /t/adsc.pw)" || { echo "cannot create adsc"; exit 2; }
