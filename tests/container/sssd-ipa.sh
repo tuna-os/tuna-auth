@@ -8,9 +8,10 @@
 # with the scripted broker again and FreeIPA's own web server; then C7, a login
 # through SSSD's JSON protocol for GDM: with a password, which an SSSD bug still
 # blocks (see C7_BLOCKED_BY in sssd-ipa-client.sh), by a user who needs a
-# password plus a one-time code, for whom the run only shows what they get, and
-# by two users of an external identity provider, one of whom signs in there as
-# someone else. That provider is mock-idp.py, in the server's container.
+# password plus a one-time code, for whom the run only shows what they get, by
+# two users of an external identity provider, one of whom signs in there as
+# someone else, and by a user with a smartcard. The provider is mock-idp.py, in
+# the server's container; the smartcard is a SoftHSM token in the client's.
 # sssd-ad.sh does the same for Samba AD.
 #
 #   tests/container/sssd-ipa.sh [TARGET_DIR]
@@ -92,12 +93,12 @@ cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" \
   tests/container/sssd-ipa-server.sh tests/container/sssd-ipa-client.sh \
   tests/container/mock-idp.py "$work/"
-cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_{ad_password,ipa_eidp}.json "$work/"
+cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_{ad_password,ipa_eidp,ipa_smartcard}.json "$work/"
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run: letters, digits and "-" only, see redact.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
-(umask 077; for name in admin ipauser ipadenied ipaotp idp-secret; do random_password >"$work/$name.pw"; done)
+(umask 077; for name in admin ipauser ipadenied ipaotp ipasc idp-secret; do random_password >"$work/$name.pw"; done)
 
 phase "images, network and volume"
 pull() { # SECONDS IMAGE
@@ -135,26 +136,32 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 [ "$ready" = true ] || { echo "the FreeIPA server did not come up" >&2; exit 2; }
 
-phase "FreeIPA server: create the users, the client's host entry, the access rule and the mock IdP"
-engine 120 exec "$server" timeout 110 bash /t/sssd-ipa-server.sh provision ||
-  { echo "cannot provision the FreeIPA server (or not within 110 s)" >&2; exit 2; }
+phase "FreeIPA server: create the users, the client's host entry, the access rule, the mock IdP and a certificate"
+engine 150 exec "$server" timeout 140 bash /t/sssd-ipa-server.sh provision ||
+  { echo "cannot provision the FreeIPA server (or not within 140 s)" >&2; exit 2; }
 fetch() { # FILE_IN_SERVER NAME
   (umask 077; engine 15 exec "$server" cat "$1" >"$work/$2") && [ -s "$work/$2" ] ||
     { echo "cannot get $2 from the FreeIPA server" >&2; exit 2; }
 }
 fetch /root/client.keytab client.keytab
 fetch /etc/ipa/ca.crt ca.crt
+fetch /root/ipasc.key ipasc.key
+fetch /root/ipasc.crt ipasc.crt
 server_ip=$(engine 15 inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")
 
 phase "client: at most ${CLIENT_LIMIT}s"
 # NET_RAW: tcpdump (podman does not grant it by default). DAC_READ_SEARCH:
 # SSSD's PAM responder and its Kerberos and LDAP helpers carry it as a file
 # capability, and it is not in the engine's default set.
+# ipa-ca is the name in every certificate from FreeIPA's CA for its OCSP
+# responder. SSSD asks there whether the smartcard's certificate is revoked, and
+# ignores the certificate when it gets no answer.
 # The client keeps to its limit itself, so that it can print its logs. The
 # limit here is for a client that cannot even do that.
 rc=0
 engine $((CLIENT_LIMIT + 30)) run --name "$client" --hostname client.ipa.tunatest.lan --network "$net" \
-  --add-host "$SERVER_NAME:$server_ip" --cap-add NET_RAW --cap-add DAC_READ_SEARCH \
+  --add-host "$SERVER_NAME:$server_ip" --add-host "ipa-ca.ipa.tunatest.lan:$server_ip" \
+  --cap-add NET_RAW --cap-add DAC_READ_SEARCH \
   -v "$work:/t:ro,z" \
   "$IMAGE" bash /t/sssd-ipa-client.sh "$CLIENT_LIMIT" || rc=$?
 case $rc in 124 | 137) echo "the client did not finish within its limit" >&2; rc=2 ;; esac
