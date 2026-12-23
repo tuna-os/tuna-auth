@@ -3,7 +3,8 @@
 # the Samba AD part of docs/test-plan-sssd.md (C1, C2, C3, and the SSSD half
 # of C4 and C8), against the scripted test broker; C2's time and network
 # traffic with tuna-idbroker itself; C1, C3 and C5 with it too, C1 also with real
-# ssh logins through sshd (sssd-ssh.sh); then C6, Kerberos SSO through KCM and
+# ssh logins through sshd (sssd-ssh.sh) and console logins through login on a
+# pseudo-terminal (sssd-console.sh); then C6, Kerberos SSO through KCM and
 # SPNEGO, with the scripted broker again and a web page on the domain controller;
 # then C7, an AD password login through SSSD's JSON protocol for GDM, which an
 # SSSD bug still blocks: see C7_BLOCKED_BY in
@@ -63,7 +64,7 @@ trap 'exit 143' TERM
 
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh \
-  tests/container/sssd-ssh.sh "$work/"
+  tests/container/sssd-ssh.sh tests/container/sssd-console.sh tests/container/console-login.py "$work/"
 cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_{password,passkey,smartcard}.json "$work/"
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
