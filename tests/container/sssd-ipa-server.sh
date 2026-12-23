@@ -6,13 +6,20 @@
 #              lets only ipauser in; start mock-idp.py, and create ipaidp and
 #              ipaidpwrong, who sign in there
 #   idp-asked  exit 0 if the mock has told FreeIPA who signed in as ipaidpwrong
-#   logs       print what is needed to understand a failed web login
+#   logs       print what is needed to understand a failed `provision` or web login
 set -euo pipefail
 export KRB5CCNAME=FILE:/root/admin.ccache
 CLIENT=client.ipa.tunatest.lan
 RULE=tunatest_ipauser
 IDP_HOST=ipa.ipa.tunatest.lan IDP_PORT=9443 IDP_CLIENT=tunatest
 IDP_LOG=/root/mock-idp.log
+PROVISION_ERR=/root/provision.err
+
+# For the ERR trap: name the command that ends the run. $BASH_COMMAND is not
+# expanded, so it shows no password. `set -e` keeps the command's exit status.
+report_failure() { # STATUS LINE COMMAND
+  echo "provision: line $2: exit $1: $3" | tee -a "$PROVISION_ERR" >&2 || true
+}
 
 add_user() { # NAME: with the password in /t/NAME.pw
   ipa user-add "$1" --first=Ipa --last=User --password <"/t/$1.pw"
@@ -47,6 +54,11 @@ CONF
   openssl req -x509 -config "$dir/openssl.cnf" -newkey rsa:2048 -nodes -days 2 \
     -keyout "$dir/key.pem" -out "$dir/cert.pem" 2>"$dir/openssl.log" || { cat "$dir/openssl.log" >&2; return 1; }
   cp "$dir/cert.pem" /etc/pki/ca-trust/source/anchors/tunatest-mock-idp.pem
+  # In this image /etc/pki/tls/certs is a symlink into /data. Fedora 45's
+  # update-ca-trust deletes its old hash links there with a `find` that does not
+  # follow it, and then fails to make them again: "File exists". So delete them
+  # first; the slash after the path makes find follow the symlink.
+  find /etc/pki/tls/certs/ -type l -regextype posix-extended -regex '.*/[0-9a-f]{8}\.[0-9]+' -delete
   update-ca-trust
   # In a session of its own and without this one's output: it must live on, and
   # not keep `podman exec` waiting. The wrong user signs in as someone else.
@@ -84,6 +96,8 @@ case ${1:-} in
     ipa user-show admin
     ;;
   provision)
+    set -E # the trap holds in functions too
+    trap 'report_failure "$?" "$LINENO" "$BASH_COMMAND"' ERR
     kinit admin </t/admin.pw >/dev/null
     add_user ipauser
     add_user ipadenied
@@ -115,6 +129,8 @@ case ${1:-} in
     # ipa-otpd's, with what oidc_child says.
     echo "--- ipa-otpd journal"; journalctl --no-pager -o cat -n 150 -u 'ipa-otpd*'
     echo "--- krb5kdc.log"; tail -n 60 /var/log/krb5kdc.log
+    # Last, where a reader of the job's log looks first.
+    if [ -e "$PROVISION_ERR" ]; then echo "--- failed provision command"; cat "$PROVISION_ERR"; fi
     ;;
   *) echo "usage: $0 ready|provision|idp-asked|logs" >&2; exit 2 ;;
 esac

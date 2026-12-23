@@ -64,15 +64,17 @@ cleanup() {
   local rc=$?
   trap - EXIT
   if [ "$rc" -ne 0 ]; then
-    echo "--- FreeIPA server: the web login"
-    engine 10 exec "$server" bash /t/sssd-ipa-server.sh logs 2>&1 | redact || true
     echo "--- FreeIPA server log"
     engine 20 logs --tail 200 "$server" 2>&1 | redact || true
-    # cp, not exec: a failed installation stops the container.
-    if engine 20 cp "$server:/data/var/log/ipaserver-install.log" "$work/install.log" 2>/dev/null; then
+    # Only for a failed installation: 150 lines about a good one would hide the
+    # step that failed. cp, not exec: a failed installation stops the container.
+    if [ "$ready" = false ] && engine 20 cp "$server:/data/var/log/ipaserver-install.log" "$work/install.log" 2>/dev/null; then
       echo "--- ipaserver-install.log"
       tail -n 150 "$work/install.log" | redact || true
     fi
+    # Last: it ends with the command that failed, if `provision` did.
+    echo "--- FreeIPA server: the web login"
+    engine 10 exec "$server" bash /t/sssd-ipa-server.sh logs 2>&1 | redact || true
   fi
   # -v: the image declares volumes besides /data.
   engine 40 rm -f -v "$client" "$server" >/dev/null || true
@@ -81,6 +83,7 @@ cleanup() {
   rm -rf "$work"
   exit "$rc"
 }
+ready=false # cleanup reads it
 trap cleanup EXIT
 trap 'exit 130' INT
 trap 'exit 143' TERM
@@ -123,7 +126,6 @@ PASSWORD=$(cat "$work/admin.pw") engine 30 run -d --name "$server" --hostname "$
   "$IPA_IMAGE" ipa-server-install -U -r IPA.TUNATEST.LAN -n ipa.tunatest.lan \
   --no-ntp --no-host-dns --skip-mem-check --idstart=60001 --idmax=65000 >/dev/null
 
-ready=false
 deadline=$((SECONDS + SERVER_LIMIT))
 while [ "$SECONDS" -lt "$deadline" ]; do
   # Two limits: the outer one ends the engine's client, not the process inside.
