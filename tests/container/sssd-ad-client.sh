@@ -8,6 +8,9 @@ DC_IP=$1
 LIMIT=$2
 ADUSER=aduser@ad.tunatest.lan
 ADUSER_PW=$(cat /t/aduser.pw)
+# Has a password too, and a passkey in the directory. No security key is here.
+ADPK=adpk@ad.tunatest.lan
+ADPK_PIN=135792
 # Has a password too, and a certificate, here on a smartcard.
 ADSC=adsc@ad.tunatest.lan
 ADSC_PIN=246813
@@ -37,8 +40,9 @@ die() { echo "$1"; exit 2; }
 phase "install packages"
 # softhsm: a smartcard in software, which registers itself with p11-kit, where
 # SSSD looks for cards. krb5-pkinit: the Kerberos plugin for logins with one.
+# sssd-passkey: SSSD's helper that talks to security keys.
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ad sssd-client adcli \
-  sssd-kcm krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm sssd-passkey krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -421,7 +425,7 @@ printf '\n[pam]\npam_json_services = gdm-switchable-auth\ndebug_level = 2\ndebug
 start_sssd
 start_broker
 
-json_login() { # USER PASSWORD_OR_PIN REQUEST_FILE [smartcard]: sets out and rc
+json_login() { # USER PASSWORD_OR_PIN REQUEST_FILE [smartcard|passkey]: sets out and rc
   out=$(printf '%s\n' "$2" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$1" "$3" "${@:4}" 2>&1); rc=$?
 }
 # Byte for byte, except for one final newline. The x keeps $() from dropping
@@ -435,6 +439,11 @@ equals_golden() { # REQUEST_FILE GOLDEN: GOLDEN is a name in /t
     bad "C7: the request equals $2" "it differs" \
       "golden: ${golden%x}"$'\n'"SSSD:   ${request%x}"$'\n'"$(rpm -q sssd)"
   fi
+}
+show_json_login() { # RC OUTPUT REQUEST_FILE
+  echo "gdm-json-client, exit $1:"; printf '%s\n' "$2" | sed 's/^/     /'
+  if [ -e "$3" ]; then echo "JSON request:"; sed 's/^/     /' "$3"; echo
+  else echo "JSON request: none"; fi
 }
 json_login "$ADUSER" "$ADUSER_PW" /tmp/c7-right.json; right_rc=$rc right_out=$out
 json_login "$ADUSER" "wrong"      /tmp/c7-wrong.json; wrong_rc=$rc wrong_out=$out
@@ -479,14 +488,36 @@ fi
 stop_broker
 stop_sssd
 
+# What SSSD asks a user with a passkey. It builds that from the directory alone;
+# only the login needs the security key, and there is none. passkey_child looks
+# for one for about 14 s, less than its own limit (passkey_child_timeout, 15 s)
+# and json_login's.
+phase "C7: passkey request"
+# local_auth_policy: by default SSSD offers only what the KDC does, and Samba's
+# knows no passkeys. Both settings are for this phase only.
+sed -i -e 's/^\[pam\]$/&\npam_passkey_auth = True/' \
+  -e 's/^\[domain\/.*\]$/&\nlocal_auth_policy = enable:passkey/' /etc/sssd/sssd.conf
+start_sssd
+start_broker
+
+resolves "C7: adpk resolves" "$ADPK"
+json_login "$ADPK" "$ADPK_PIN" /tmp/c7-pk.json passkey; pk_rc=$rc pk_out=$out
+echo "--- C7: recorded for adpk (passkey, no security key), $(rpm -q sssd)"
+show_json_login "$pk_rc" "$pk_out" /tmp/c7-pk.json
+echo "--- end of the record for adpk"
+if [ -s /tmp/c7-pk.json ] && grep -q '"passkey": *{' /tmp/c7-pk.json; then ok "C7: adpk: the JSON request offers the passkey"
+else bad "C7: adpk: the JSON request offers the passkey" "no passkey in it"; fi
+[ ! -s /tmp/c7-pk.json ] || equals_golden /tmp/c7-pk.json sssd_ad_passkey.json
+# 1 is a refusal by PAM after a JSON conversation; a time-out has another status.
+if [ "$pk_rc" -eq 1 ]; then ok "C7: adpk, no security key: refused"
+else bad "C7: adpk, no security key: refused" "exit $pk_rc, want 1" "$pk_out"; fi
+stop_broker
+stop_sssd
+sed -i -e '/^pam_passkey_auth = /d' -e '/^local_auth_policy = /d' /etc/sssd/sssd.conf
+
 # The smartcard login. Last, and with SSSD started again for it: a card is there
 # for every user, so nothing above may see it.
 phase "C7: smartcard"
-show_json_login() { # RC OUTPUT REQUEST_FILE
-  echo "gdm-json-client, exit $1:"; printf '%s\n' "$2" | sed 's/^/     /'
-  if [ -e "$3" ]; then echo "JSON request:"; sed 's/^/     /' "$3"; echo
-  else echo "JSON request: none"; fi
-}
 # - A directory of its own that every process may use: the package's belongs to
 #   another user, and SSSD's helpers run without the capabilities that would let
 #   root in. The key on it is for this run only.

@@ -5,6 +5,7 @@ and the reply it accepts. tuna-greeter tests read them from here.
 | Scenario | Request from SSSD | Reply |
 |----------|-------------------|-------|
 | Samba AD, password | `sssd_ad_password.json` | `reply_sssd_ad_password.json` (made-up password) |
+| Samba AD, passkey | `sssd_ad_passkey.json` | `reply_sssd_ad_passkey.json` (made-up PIN) |
 | Samba AD, smartcard | `sssd_ad_smartcard.json` | `reply_sssd_ad_smartcard.json` (made-up PIN) |
 | FreeIPA, external IdP (web login) | `sssd_ipa_eidp.json` | `reply_sssd_ipa_eidp.json` |
 | FreeIPA, smartcard | `sssd_ipa_smartcard.json` | `reply_sssd_ipa_smartcard.json` (made-up PIN) |
@@ -12,9 +13,9 @@ and the reply it accepts. tuna-greeter tests read them from here.
 A FreeIPA user with only a password should get the same request: SSSD's
 formatter is the same. So the FreeIPA check below uses this file too.
 
-Not here yet: passkey for both directories, and the web login for Samba AD.
-There will be no file for FreeIPA's password plus OTP: SSSD does not support 2FA
-with this protocol.
+Not here yet: passkey for FreeIPA. There will be no file for a web login with
+Samba AD, whose KDC has no such mechanism (see the test plan), nor for FreeIPA's
+password plus OTP: SSSD does not support 2FA with this protocol.
 
 **Password: not captured, and not sent by SSSD yet.** The request was written from the
 source of SSSD 2.13.2, the version in Fedora 45
@@ -48,6 +49,13 @@ them. This crate's `parse_reply` does not know that answer yet.
 gives the key and the subject that `sssd-ad.sh` gives the certificate. Fedora 45's
 SSSD 2.13.2 sent the same bytes in a trial against its Samba 4.25.3.
 
+**Passkey, Samba AD:** written from the same source: `obtain_passkey_data()` and
+`json_format_mechanisms()` in `pamsrv_json.c`, the prompts from `pamsrv_json.h`.
+Nothing in it depends on the user's passkey or on a security key. The user has a
+password too, so SSSD offers both. Fedora 45's SSSD 2.13.2 sent the same bytes in a
+trial against its Samba 4.25.3. Only the request is checked against SSSD: no login
+with this reply has succeeded, because that needs the key.
+
 **Check:** `tests/container/sssd-ad.sh` (workflow `sssd`) signs in to a real
 SSSD joined to a Samba AD domain. While `C7_BLOCKED_BY` is set in
 `sssd-ad-client.sh`, it expects the bug above, reports it as `KNOWN`, and fails
@@ -61,18 +69,20 @@ that user in. For a user of an external IdP it compares SSSD's request with
 succeed, or to be refused when the provider names someone else. For the smartcard
 it compares the request with `sssd_ipa_smartcard.json`, and expects the right PIN
 to sign in and a wrong one to be refused. The Samba AD script does the same with
-`sssd_ad_smartcard.json`. The unit tests of this crate parse the
-requests and the web login's reply, build the password's, and check that the
-smartcard replies name the certificate offered; they do not need SSSD.
+`sssd_ad_smartcard.json`. It also compares the passkey request with
+`sssd_ad_passkey.json`, and expects a refusal because there is no security key.
+The unit tests of this crate parse the requests and the replies for the web login
+and the passkey, build the password's, and check that the smartcard replies name
+the certificate offered; they do not need SSSD.
 
 **When that check fails after an SSSD update:**
 
 - `SSSD sends JSON now`: the bug is fixed. Empty `C7_BLOCKED_BY` in the
   script that failed, and name the first fixed version here and in the test plan.
 - `the request equals sssd_ad_password.json (it differs)`, or the same for
-  `sssd_ipa_eidp.json`, `sssd_ipa_smartcard.json` or `sssd_ad_smartcard.json`,
-  and SSSD's text is in the log: commit that text here, and update the
-  version above and, if needed, the parser. Do not loosen the check.
+  `sssd_ipa_eidp.json`, `sssd_ipa_smartcard.json`, `sssd_ad_smartcard.json` or
+  `sssd_ad_passkey.json`, and SSSD's text is in the log: commit that
+  text here, and update the version above and, if needed, the parser. Do not loosen the check.
 - A failed check for `ipaidp` or `ipaidpwrong` without such a difference: read
   `FreeIPA server: the web login` in the log. It has the mock's requests and what
   FreeIPA's `ipa-otpd` and SSSD's `oidc_child` said.
