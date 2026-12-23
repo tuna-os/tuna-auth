@@ -40,6 +40,7 @@ if [ "$LIMIT" != checks ]; then
   echo "--- scripted broker log"; cat /tmp/broker.log
   for f in /tmp/idbroker-*.log; do [ ! -e "$f" ] || { echo "--- tuna-idbroker log: $f"; cat "$f"; }; done
   [ "$rc" -eq 0 ] || sssd_logs
+  if [ "$rc" -ne 0 ] && [ -e /tmp/sshd.log ]; then echo "--- sshd log"; cat /tmp/sshd.log; fi
   echo "sssd-ipa: $pass passed, $fail failed, $known known failures as expected"
   exit "$rc"
 fi
@@ -52,9 +53,10 @@ phase "install packages"
 # the krb5.conf.d snippet that loads it. sssd-passkey: the same for passkeys, and
 # SSSD's helper that talks to security keys. softhsm: a smartcard in software, which
 # registers itself with p11-kit, where SSSD looks for cards. krb5-pkinit: the
-# Kerberos plugin for logins with one.
+# Kerberos plugin for logins with one. openssh-*: for C1's ssh logins.
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-idp sssd-passkey sssd-client \
-  sssd-kcm krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump \
+  openssh-server openssh-clients shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -151,6 +153,9 @@ idbroker_said_unknown() { # NAME
   if grep -q "Authenticate .*user=\"$IPAUSER\" -> UserUnknown" "$IDBROKER_LOG"; then ok "$1"
   else bad "$1" "not in its log" "$(cat "$IDBROKER_LOG")"; fi
 }
+
+# shellcheck source=tests/container/sssd-ssh.sh
+. /t/sssd-ssh.sh || die "no sssd-ssh.sh"
 
 # ---- C2: "unknown user" at once and without network traffic. Before the
 # enrolment and before sssd starts, so that nothing else here uses the network.
@@ -346,10 +351,21 @@ start_idbroker c1
 check "C1: tuna-idbroker: ipauser logs in"          0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate acct_mgmt
 check "C1: tuna-idbroker: ipauser, wrong password"  1 "wrong"       tuna-sssd "$IPAUSER" authenticate
 idbroker_said_unknown "C1: tuna-idbroker answered UserUnknown for ipauser"
+stop_idbroker
+
+# ---- C1 with a real login instead of pamtester: see sssd-ssh.sh.
+phase "C1: ssh login"
+start_idbroker c1-ssh
+start_sshd
+ssh_logins "$IPAUSER" "$IPAUSER_PW"
+ssh_account_refused "C1: ssh: ipadenied: login refused by HBAC" "$IPADENIED" "$IPADENIED_PW"
+idbroker_said_unknown "C1: ssh: tuna-idbroker answered UserUnknown for ipauser"
+stop_sshd
+stop_idbroker
 
 # "Broken" here is a broker that does not listen. One that accepts and then
 # hangs up fails closed by design, see the --hangup check above.
-stop_idbroker
+phase "tuna-idbroker: C3"
 check "C3: tuna-idbroker stopped: ipauser logs in"          0 "$IPAUSER_PW" tuna-sssd "$IPAUSER" authenticate acct_mgmt
 check "C3: tuna-idbroker stopped: ipauser, wrong password"  1 "wrong"       tuna-sssd "$IPAUSER" authenticate
 denied "C3: tuna-idbroker stopped: ipadenied still refused by HBAC" ""      tuna-sssd "$IPADENIED" acct_mgmt
