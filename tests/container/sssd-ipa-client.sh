@@ -11,6 +11,9 @@ IPAUSER_PW=$(cat /t/ipauser.pw)
 # No access rule on the server lets this one in.
 IPADENIED=ipadenied@ipa.tunatest.lan
 IPADENIED_PW=$(cat /t/ipadenied.pw)
+# Needs a one-time code besides the password.
+IPAOTP=ipaotp@ipa.tunatest.lan
+IPAOTP_PW=$(cat /t/ipaotp.pw)
 
 sssd_logs() {
   echo "--- sssd output"; cat /tmp/sssd.out
@@ -23,10 +26,11 @@ if [ "$LIMIT" != checks ]; then
   timeout -k 10 "$LIMIT" bash "$0" checks; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   pass=$(grep -c '^ok' /tmp/results) fail=$(grep -c '^FAIL' /tmp/results)
+  known=$(grep -c '^KNOWN' /tmp/results)
   echo "--- scripted broker log"; cat /tmp/broker.log
   for f in /tmp/idbroker-*.log; do [ ! -e "$f" ] || { echo "--- tuna-idbroker log: $f"; cat "$f"; }; done
   [ "$rc" -eq 0 ] || sssd_logs
-  echo "sssd-ipa: $pass passed, $fail failed"
+  echo "sssd-ipa: $pass passed, $fail failed, $known known failures as expected"
   exit "$rc"
 fi
 
@@ -62,6 +66,7 @@ bad() { # NAME WHY [OUTPUT]
   echo "FAIL $1 ($2)" | tee -a /tmp/results
   [ -z "${3:-}" ] || printf '%s\n' "$3" | sed 's/^/     /'
 }
+known() { echo "KNOWN $1" | tee -a /tmp/results; } # a known failure, still as expected
 check() { # NAME EXPECT(0|1) INPUT ARGS...
   local name=$1 want=$2 input=$3; shift 3
   local out rc
@@ -428,4 +433,112 @@ page "C6: after kdestroy: the page answers 401" 401
 stop_broker
 stop_sssd
 stop sssd_kcm "$KCM"
+
+# ---- C7: the JSON that pam_sss sends to GDM for a password login, answered
+# as gnome-shell does, and compared with the golden file. That is the one for
+# AD: SSSD builds the same text for both.
+phase "C7: GDM's JSON protocol, FreeIPA"
+# The SSSD bug that keeps C7 from passing: for a user who has only a password
+# SSSD fails to build the JSON, and pam_sss asks with a plain prompt. While this
+# is set, exactly that is expected. Once SSSD sends JSON the run fails: then
+# make this empty, and the checks proper count.
+C7_BLOCKED_BY=https://github.com/SSSD/sssd/pull/9824
+# The service GDM uses. No pam_unix: it would ask for a password itself.
+cat >/etc/pam.d/gdm-switchable-auth <<'PAM'
+auth    [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+auth    sufficient pam_sss.so forward_pass
+auth    required   pam_deny.so
+account [success=done user_unknown=ignore authinfo_unavail=ignore default=die] /t/pam_tuna.so
+account [success=ok user_unknown=ignore default=bad] pam_sss.so
+PAM
+rm /etc/krb5.conf.d/00-c6
+sed -i 's/^krb5_ccname_template = .*/krb5_ccname_template = FILE:\/tmp\/krb5cc_%U/' /etc/sssd/sssd.conf
+# SSSD logs the reply, with the password in it, at level 6. A low debug_level is
+# not enough: after an error the debug backtrace, on by default, writes the
+# messages of higher levels too.
+printf '\n[pam]\npam_json_services = gdm-switchable-auth\ndebug_level = 2\ndebug_backtrace_enabled = false\n' >>/etc/sssd/sssd.conf
+start_sssd
+start_broker
+
+json_login() { # USER PASSWORD REQUEST_FILE: sets out and rc
+  out=$(printf '%s\n' "$2" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$1" "$3" 2>&1); rc=$?
+}
+json_login "$IPAUSER" "$IPAUSER_PW" /tmp/c7-right.json; right_rc=$rc right_out=$out
+json_login "$IPAUSER" "wrong"       /tmp/c7-wrong.json; wrong_rc=$rc wrong_out=$out
+
+no_json() { # NAME RC OUTPUT: the known failure, and nothing else
+  if [ "$2" -eq 2 ] && grep -q '^prompt: Password: *$' <<<"$3" &&
+    grep -q 'a prompt outside the JSON protocol' <<<"$3"
+  then known "$1"
+  else bad "$1" "not the known failure: exit $2" "$3"; fi
+}
+# A request means that the bug is gone. The checks proper then run even while
+# C7_BLOCKED_BY is set, so that this run also shows how SSSD's JSON compares.
+proper=true
+if [ -n "$C7_BLOCKED_BY" ]; then
+  if [ -e /tmp/c7-right.json ] || [ -e /tmp/c7-wrong.json ]; then
+    bad "C7: still blocked by $C7_BLOCKED_BY" "SSSD sends JSON now: empty C7_BLOCKED_BY in sssd-ipa-client.sh and update the docs"
+  else proper=false; fi
+fi
+if [ "$proper" = false ]; then
+  echo "C7 is not proven: blocked by $C7_BLOCKED_BY, $(rpm -q sssd)"
+  no_json "C7: right password: a plain prompt, no JSON" "$right_rc" "$right_out"
+  no_json "C7: wrong password: a plain prompt, no JSON" "$wrong_rc" "$wrong_out"
+  # pam_sss also asks plainly when it cannot reach SSSD at all.
+  if grep -q 'Failed to initialize authentication data' /var/log/sssd/sssd_pam.log &&
+    grep -q 'failed to generate JSON message' /var/log/sssd/sssd_pam.log
+  then known "C7: SSSD failed to generate the JSON"
+  else bad "C7: SSSD failed to generate the JSON" "not in sssd_pam.log"; fi
+  # What a greeter has to rely on until then.
+  check "C7: ipauser logs in through the plain prompt"    0 "$IPAUSER_PW" gdm-switchable-auth "$IPAUSER" authenticate
+  check "C7: plain prompt, wrong password"                1 "wrong"       gdm-switchable-auth "$IPAUSER" authenticate
+else
+  # The client's 1 is "refused after a JSON conversation"; anything else that
+  # went wrong, a time-out too, has another status.
+  if [ "$right_rc" -eq 0 ]; then ok "C7: ipauser logs in through the JSON protocol"
+  else bad "C7: ipauser logs in through the JSON protocol" "exit $right_rc, want 0" "$right_out"; fi
+  if [ "$wrong_rc" -eq 1 ]; then ok "C7: ipauser, wrong password"
+  else bad "C7: ipauser, wrong password" "exit $wrong_rc, want 1" "$wrong_out"; fi
+  if [ -s /tmp/c7-wrong.json ]; then ok "C7: wrong password: the JSON request was received"
+  else bad "C7: wrong password: the JSON request was received" "no request"; fi
+
+  # Byte for byte, except for one final newline. The x keeps $() from dropping
+  # the others.
+  text() { local t; t=$(cat "$1" && printf x); t=${t%x}; printf '%sx' "${t%$'\n'}"; }
+  golden=$(text /t/sssd_ad_password.json) request=$(text /tmp/c7-right.json)
+  if [ "$golden" != x ] && [ "$request" = "$golden" ]; then ok "C7: the request equals sssd_ad_password.json"
+  else
+    bad "C7: the request equals sssd_ad_password.json" "it differs" \
+      "golden: ${golden%x}"$'\n'"SSSD:   ${request%x}"$'\n'"$(rpm -q sssd)"
+  fi
+fi
+
+# A user who needs a password plus a one-time code, with the right password and
+# no code. sssd.conf(5) does not support 2FA with this protocol, so only the
+# refusal is checked; what the user sees is printed, not judged.
+resolves "C7: ipaotp resolves" "$IPAOTP"
+refused() { # NAME RC OUTPUT: ran to its end and did not sign in
+  case $2 in
+    124 | 137) bad "$1" "timed out" "$3" ;;
+    125 | 126 | 127) bad "$1" "did not run: exit $2" "$3" ;;
+    # gdm-json-client's status is 2 after a plain prompt, whatever PAM said.
+    *) if [ "$2" -eq 0 ] || grep -q '^pam_authenticate: Success' <<<"$3"; then bad "$1" "signed in" "$3"
+       else ok "$1"; fi ;;
+  esac
+}
+json_login "$IPAOTP" "$IPAOTP_PW" /tmp/c7-otp.json; otp_json_rc=$rc otp_json_out=$out
+# The empty line answers a prompt for the code, if there is one.
+otp_plain_out=$(printf '%s\n\n' "$IPAOTP_PW" | timeout -k 5 30 pamtester gdm-switchable-auth "$IPAOTP" authenticate 2>&1)
+otp_plain_rc=$?
+echo "--- C7: recorded for ipaotp (password plus OTP), $(rpm -q sssd)"
+echo "gdm-json-client, exit $otp_json_rc:"; printf '%s\n' "$otp_json_out" | sed 's/^/     /'
+if [ -e /tmp/c7-otp.json ]; then echo "JSON request:"; sed 's/^/     /' /tmp/c7-otp.json; echo
+else echo "JSON request: none"; fi
+# 134 is an abort: pam_sss does that to pamtester when SSSD sends JSON.
+echo "pamtester, exit $otp_plain_rc:"; printf '%s\n' "$otp_plain_out" | sed 's/^/     /'
+echo "--- end of the record for ipaotp"
+refused "C7: ipaotp, password without a code: not signed in (gdm-json-client)" "$otp_json_rc" "$otp_json_out"
+refused "C7: ipaotp, password without a code: not signed in (pamtester)" "$otp_plain_rc" "$otp_plain_out"
+stop_broker
+stop_sssd
 ! grep -q '^FAIL' /tmp/results

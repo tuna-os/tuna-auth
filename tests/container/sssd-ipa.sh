@@ -5,7 +5,10 @@
 # access rules (HBAC) let in and one whom they refuse; C2's time and network
 # traffic with tuna-idbroker itself; C5, C1 and C3 (stopped, crashed, unable to
 # start) with tuna-idbroker too; then C6, Kerberos SSO through KCM and SPNEGO,
-# with the scripted broker again and FreeIPA's own web server.
+# with the scripted broker again and FreeIPA's own web server; then C7, a login
+# through SSSD's JSON protocol for GDM: with a password, which an SSSD bug still
+# blocks (see C7_BLOCKED_BY in sssd-ipa-client.sh), and by a user who needs a
+# password plus a one-time code, for whom the run only shows what they get.
 # sssd-ad.sh does the same for Samba AD.
 #
 #   tests/container/sssd-ipa.sh [TARGET_DIR]
@@ -81,10 +84,12 @@ trap 'exit 143' TERM
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" \
   tests/container/sssd-ipa-server.sh tests/container/sssd-ipa-client.sh "$work/"
+cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_password.json "$work/"
+cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run: letters, digits and "-" only, see redact.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
-(umask 077; for name in admin ipauser ipadenied; do random_password >"$work/$name.pw"; done)
+(umask 077; for name in admin ipauser ipadenied ipaotp; do random_password >"$work/$name.pw"; done)
 
 phase "images, network and volume"
 pull() { # SECONDS IMAGE

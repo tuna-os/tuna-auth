@@ -1,8 +1,9 @@
 #!/usr/bin/bash
 # Runs inside the FreeIPA server container started by sssd-ipa.sh, as root.
 #   ready      exit 0 once the installation is finished and `ipa` works
-#   provision  create ipauser and ipadenied, the client's host entry and keytab,
-#              and the access rule that lets only ipauser in
+#   provision  create ipauser, ipadenied and ipaotp (who needs a one-time code
+#              too), the client's host entry and keytab, and the access rule that
+#              lets only ipauser in
 set -euo pipefail
 export KRB5CCNAME=FILE:/root/admin.ccache
 CLIENT=client.ipa.tunatest.lan
@@ -29,6 +30,11 @@ case ${1:-} in
     kinit admin </t/admin.pw >/dev/null
     add_user ipauser
     add_user ipadenied
+    add_user ipaotp
+    # Prints the token's secret, which nobody needs: no login here uses a code.
+    ipa otptoken-add --type=totp --owner=ipaotp --no-qrcode >/dev/null
+    # After add_user, whose kinit has only the password.
+    ipa user-mod ipaotp --user-auth-type=otp
     # What ipa-client-install would do. It expects systemd and D-Bus, which the
     # client container does not have. --force: the name is not in any DNS.
     ipa host-add "$CLIENT" --force

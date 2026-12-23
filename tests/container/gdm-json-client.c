@@ -1,5 +1,6 @@
 /* Test-only PAM application that answers GDM's CustomJSON prompt, as
- * gnome-shell does for SSSD's password mechanism. Built by sssd-ad.sh.
+ * gnome-shell does for SSSD's password mechanism. Built by sssd-ad.sh
+ * and sssd-ipa.sh.
  *
  *   gdm-json-client SERVICE USER REQUEST_FILE <password
  *
