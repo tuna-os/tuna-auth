@@ -5,15 +5,16 @@ and the reply it accepts. tuna-greeter tests read them from here.
 | Scenario | Request from SSSD | Reply |
 |----------|-------------------|-------|
 | Samba AD, password | `sssd_ad_password.json` | `reply_sssd_ad_password.json` (made-up password) |
+| Samba AD, smartcard | `sssd_ad_smartcard.json` | `reply_sssd_ad_smartcard.json` (made-up PIN) |
 | FreeIPA, external IdP (web login) | `sssd_ipa_eidp.json` | `reply_sssd_ipa_eidp.json` |
 | FreeIPA, smartcard | `sssd_ipa_smartcard.json` | `reply_sssd_ipa_smartcard.json` (made-up PIN) |
 
 A FreeIPA user with only a password should get the same request: SSSD's
 formatter is the same. So the FreeIPA check below uses this file too.
 
-Not here yet: passkey for both directories, and the smartcard and web logins for
-Samba AD. There will be no file for FreeIPA's password plus OTP: SSSD does not
-support 2FA with this protocol.
+Not here yet: passkey for both directories, and the web login for Samba AD.
+There will be no file for FreeIPA's password plus OTP: SSSD does not support 2FA
+with this protocol.
 
 **Password: not captured, and not sent by SSSD yet.** The request was written from the
 source of SSSD 2.13.2, the version in Fedora 45
@@ -43,6 +44,10 @@ password too, so SSSD offers both. The reply has the PIN and the certificate's
 four names, as gnome-shell 51.2 sends them and `json_unpack_smartcard()` reads
 them. This crate's `parse_reply` does not know that answer yet.
 
+**Smartcard, Samba AD:** the FreeIPA pair with the names that `sssd-ad-client.sh`
+gives the key and the subject that `sssd-ad.sh` gives the certificate. Fedora 45's
+SSSD 2.13.2 sent the same bytes in a trial against its Samba 4.25.3.
+
 **Check:** `tests/container/sssd-ad.sh` (workflow `sssd`) signs in to a real
 SSSD joined to a Samba AD domain. While `C7_BLOCKED_BY` is set in
 `sssd-ad-client.sh`, it expects the bug above, reports it as `KNOWN`, and fails
@@ -55,24 +60,25 @@ that user in. For a user of an external IdP it compares SSSD's request with
 `sssd_ipa_eidp.json` in the same way, sends the reply, and expects the login to
 succeed, or to be refused when the provider names someone else. For the smartcard
 it compares the request with `sssd_ipa_smartcard.json`, and expects the right PIN
-to sign in and a wrong one to be refused. The unit tests of this crate parse the
+to sign in and a wrong one to be refused. The Samba AD script does the same with
+`sssd_ad_smartcard.json`. The unit tests of this crate parse the
 requests and the web login's reply, build the password's, and check that the
-smartcard's names the certificate offered; they do not need SSSD.
+smartcard replies name the certificate offered; they do not need SSSD.
 
 **When that check fails after an SSSD update:**
 
 - `SSSD sends JSON now`: the bug is fixed. Empty `C7_BLOCKED_BY` in the
   script that failed, and name the first fixed version here and in the test plan.
 - `the request equals sssd_ad_password.json (it differs)`, or the same for
-  `sssd_ipa_eidp.json` or `sssd_ipa_smartcard.json`, and SSSD's text is in the
-  log: commit that text here, and
-  update the version above and, if needed, the parser. Do not loosen the check.
+  `sssd_ipa_eidp.json`, `sssd_ipa_smartcard.json` or `sssd_ad_smartcard.json`,
+  and SSSD's text is in the log: commit that text here, and update the
+  version above and, if needed, the parser. Do not loosen the check.
 - A failed check for `ipaidp` or `ipaidpwrong` without such a difference: read
   `FreeIPA server: the web login` in the log. It has the mock's requests and what
   FreeIPA's `ipa-otpd` and SSSD's `oidc_child` said.
-- A failed check for `ipasc`: read `p11_child, as SSSD runs it before the login`
+- A failed check for `ipasc` or `adsc`: read `p11_child, as SSSD runs it before the login`
   and `kinit with the smartcard` in the log. They show whether SSSD's helper
-  accepts the certificate, OCSP included, and whether the KDC does.
+  accepts the certificate, OCSP included (FreeIPA only), and whether the KDC does.
 - `a prompt outside the JSON protocol` with `C7_BLOCKED_BY` empty: SSSD sent no
   JSON and fell back to the plain prompt, so there is no text to commit. Do not
   touch the golden file. Look for `failed to generate JSON message` in

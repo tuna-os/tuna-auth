@@ -8,6 +8,9 @@ DC_IP=$1
 LIMIT=$2
 ADUSER=aduser@ad.tunatest.lan
 ADUSER_PW=$(cat /t/aduser.pw)
+# Has a password too, and a certificate, here on a smartcard.
+ADSC=adsc@ad.tunatest.lan
+ADSC_PIN=246813
 
 sssd_logs() {
   echo "--- sssd output"; cat /tmp/sssd.out
@@ -32,8 +35,10 @@ phase() { echo "=== client: $1 (at ${SECONDS}s)"; }
 die() { echo "$1"; exit 2; }
 
 phase "install packages"
+# softhsm: a smartcard in software, which registers itself with p11-kit, where
+# SSSD looks for cards. krb5-pkinit: the Kerberos plugin for logins with one.
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ad sssd-client adcli \
-  sssd-kcm krb5-workstation curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
+  sssd-kcm krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
 SOCK=/run/tuna-auth/pam.sock
@@ -236,10 +241,10 @@ stop_sssd() { stop sssd "$SSSD"; rm -f /var/lib/sss/db/*.ldb /var/lib/sss/mc/*; 
 phase "start SSSD"
 start_sssd
 
-resolves() { # NAME: getent and id both find aduser, with the same UID
-  local entry uid
-  entry=$(lookup getent passwd "$ADUSER"); uid=$(lookup id -u "$ADUSER" 2>&1)
-  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$ADUSER:$uid" ]; then ok "$1"
+resolves() { # NAME [USER]: getent and id both find the user, with the same UID
+  local entry uid user=${2:-$ADUSER}
+  entry=$(lookup getent passwd "$user"); uid=$(lookup id -u "$user" 2>&1)
+  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$user:$uid" ]; then ok "$1"
   else bad "$1" "getent and id disagree" "getent: $entry"$'\n'"id: $uid"; fi
 }
 
@@ -416,11 +421,23 @@ printf '\n[pam]\npam_json_services = gdm-switchable-auth\ndebug_level = 2\ndebug
 start_sssd
 start_broker
 
-json_login() { # PASSWORD REQUEST_FILE: sets out and rc
-  out=$(printf '%s\n' "$1" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$ADUSER" "$2" 2>&1); rc=$?
+json_login() { # USER PASSWORD_OR_PIN REQUEST_FILE [smartcard]: sets out and rc
+  out=$(printf '%s\n' "$2" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$1" "$3" "${@:4}" 2>&1); rc=$?
 }
-json_login "$ADUSER_PW" /tmp/c7-right.json; right_rc=$rc right_out=$out
-json_login "wrong"      /tmp/c7-wrong.json; wrong_rc=$rc wrong_out=$out
+# Byte for byte, except for one final newline. The x keeps $() from dropping
+# the others.
+text() { local t; t=$(cat "$1" && printf x); t=${t%x}; printf '%sx' "${t%$'\n'}"; }
+equals_golden() { # REQUEST_FILE GOLDEN: GOLDEN is a name in /t
+  local golden request
+  golden=$(text "/t/$2") request=$(text "$1")
+  if [ "$golden" != x ] && [ "$request" = "$golden" ]; then ok "C7: the request equals $2"
+  else
+    bad "C7: the request equals $2" "it differs" \
+      "golden: ${golden%x}"$'\n'"SSSD:   ${request%x}"$'\n'"$(rpm -q sssd)"
+  fi
+}
+json_login "$ADUSER" "$ADUSER_PW" /tmp/c7-right.json; right_rc=$rc right_out=$out
+json_login "$ADUSER" "wrong"      /tmp/c7-wrong.json; wrong_rc=$rc wrong_out=$out
 
 no_json() { # NAME RC OUTPUT: the known failure, and nothing else
   if [ "$2" -eq 2 ] && grep -q '^prompt: Password: *$' <<<"$3" &&
@@ -457,16 +474,78 @@ else
   else bad "C7: aduser, wrong password" "exit $wrong_rc, want 1" "$wrong_out"; fi
   if [ -s /tmp/c7-wrong.json ]; then ok "C7: wrong password: the JSON request was received"
   else bad "C7: wrong password: the JSON request was received" "no request"; fi
+  equals_golden /tmp/c7-right.json sssd_ad_password.json
+fi
+stop_broker
+stop_sssd
 
-  # Byte for byte, except for one final newline. The x keeps $() from dropping
-  # the others.
-  text() { local t; t=$(cat "$1" && printf x); t=${t%x}; printf '%sx' "${t%$'\n'}"; }
-  golden=$(text /t/sssd_ad_password.json) request=$(text /tmp/c7-right.json)
-  if [ "$golden" != x ] && [ "$request" = "$golden" ]; then ok "C7: the request equals sssd_ad_password.json"
-  else
-    bad "C7: the request equals sssd_ad_password.json" "it differs" \
-      "golden: ${golden%x}"$'\n'"SSSD:   ${request%x}"$'\n'"$(rpm -q sssd)"
-  fi
+# The smartcard login. Last, and with SSSD started again for it: a card is there
+# for every user, so nothing above may see it.
+phase "C7: smartcard"
+show_json_login() { # RC OUTPUT REQUEST_FILE
+  echo "gdm-json-client, exit $1:"; printf '%s\n' "$2" | sed 's/^/     /'
+  if [ -e "$3" ]; then echo "JSON request:"; sed 's/^/     /' "$3"; echo
+  else echo "JSON request: none"; fi
+}
+# - A directory of its own that every process may use: the package's belongs to
+#   another user, and SSSD's helpers run without the capabilities that would let
+#   root in. The key on it is for this run only.
+# - removable: SSSD's p11_child ignores all other slots.
+TOKENS=/var/lib/tunatest-token
+install -d -m 0777 "$TOKENS"
+sed -i -E -e "s|^directories.tokendir *=.*|directories.tokendir = $TOKENS|" \
+  -e 's/^objectstore.umask *=.*/objectstore.umask = 0000/' \
+  -e 's/^slots.removable *=.*/slots.removable = true/' /etc/softhsm2.conf
+{ softhsm2-util --init-token --free --label tunatest --so-pin 13572468 --pin "$ADSC_PIN" &&
+  softhsm2-util --import /t/adsc.key --import-type keypair --token tunatest --label adsc --id 01 --pin "$ADSC_PIN" &&
+  softhsm2-util --import /t/adsc.crt --import-type cert --token tunatest --label adsc --id 01 --pin "$ADSC_PIN"
+} >/tmp/softhsm.log 2>&1 || { cat /tmp/softhsm.log; die "cannot make the smartcard"; }
+chmod -R a+rwX "$TOKENS"
+modules=$(timeout -k 5 15 p11-kit list-modules 2>&1)
+grep -q '^ *token: tunatest$' <<<"$modules" || { echo "$modules"; die "p11-kit does not list the smartcard"; }
+# One CA for both: p11_child checks the certificate on the card against it, and
+# the Kerberos plugin the KDC's. Copies, because only root may read /t.
+CA=/etc/pki/tls/certs/tunatest-ca.pem
+{ install -D -m 0644 /t/ca.crt /etc/sssd/pki/sssd_auth_ca_db.pem && install -D -m 0644 /t/ca.crt "$CA"; } ||
+  die "cannot install the CA certificate"
+cat >/etc/krb5.conf.d/00-c7 <<CONF
+[realms]
+    AD.TUNATEST.LAN = {
+        pkinit_anchors = FILE:$CA
+    }
+CONF
+# ldap_user_certificate: the AD provider's default is "userCertificate;binary",
+# and a search for that finds nobody in Samba's LDAP server.
+sed -i -e 's/^\[pam\]$/&\npam_cert_auth = True/' \
+  -e 's/^\[domain\/.*\]$/&\nldap_user_certificate = userCertificate/' /etc/sssd/sssd.conf
+start_sssd
+start_broker
+
+resolves "C7: adsc resolves" "$ADSC"
+json_login "$ADSC" "$ADSC_PIN" /tmp/c7-sc.json      smartcard; sc_rc=$rc sc_out=$out
+json_login "$ADSC" 000000      /tmp/c7-scwrong.json smartcard; scwrong_rc=$rc scwrong_out=$out
+echo "--- C7: recorded for adsc (smartcard), $(rpm -q sssd)"
+show_json_login "$sc_rc" "$sc_out" /tmp/c7-sc.json
+echo "--- C7: recorded for adsc (smartcard, wrong PIN)"
+show_json_login "$scwrong_rc" "$scwrong_out" /tmp/c7-scwrong.json
+echo "--- end of the record for adsc"
+sc_failed=false
+if [ -s /tmp/c7-sc.json ] && grep -q '"smartcard": *{' /tmp/c7-sc.json; then ok "C7: adsc: the JSON request offers the smartcard"
+else bad "C7: adsc: the JSON request offers the smartcard" "no smartcard in it"; sc_failed=true; fi
+[ ! -s /tmp/c7-sc.json ] || equals_golden /tmp/c7-sc.json sssd_ad_smartcard.json
+if [ "$sc_rc" -eq 0 ]; then ok "C7: adsc logs in with the smartcard"
+else bad "C7: adsc logs in with the smartcard" "exit $sc_rc, want 0" "$sc_out"; sc_failed=true; fi
+# 1 is a refusal by PAM after a JSON conversation; a time-out has another status.
+if [ "$scwrong_rc" -eq 1 ]; then ok "C7: adsc, wrong PIN: refused"
+else bad "C7: adsc, wrong PIN: refused" "exit $scwrong_rc, want 1" "$scwrong_out"; sc_failed=true; fi
+# SSSD's own log says little at the low level that keeps the PIN out of it. So
+# take its two steps again: find and check the certificate, then the KDC.
+if [ "$sc_failed" = true ]; then
+  echo "--- p11_child, as SSSD runs it before the login"
+  timeout -k 5 20 /usr/libexec/sssd/p11_child -d 9 --logger=stderr --pre --ca_db /etc/sssd/pki/sssd_auth_ca_db.pem 2>&1
+  echo "--- kinit with the smartcard"
+  printf '%s\n' "$ADSC_PIN" | KRB5_TRACE=/dev/stdout timeout -k 5 20 kinit -c FILE:/tmp/sc.ccache \
+    -X X509_user_identity=PKCS11:module_name=/usr/lib64/pkcs11/libsofthsm2.so:token=tunatest:certid=01 adsc@AD.TUNATEST.LAN 2>&1
 fi
 stop_broker
 stop_sssd

@@ -6,7 +6,7 @@
 # Kerberos SSO through KCM and SPNEGO, with the scripted broker again and a web
 # page on the domain controller; then C7, an AD password login through SSSD's
 # JSON protocol for GDM, which an SSSD bug still blocks: see C7_BLOCKED_BY in
-# sssd-ad-client.sh.
+# sssd-ad-client.sh; and a smartcard login through the same protocol.
 #
 #   tests/container/sssd-ad.sh [TARGET_DIR]
 #
@@ -61,12 +61,63 @@ trap 'exit 143' TERM
 
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh "$work/"
-cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_password.json "$work/"
+cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_{password,smartcard}.json "$work/"
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run. The prefix meets AD's complexity rule.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
-(umask 077; random_password >"$work/admin.pw"; random_password >"$work/aduser.pw")
+(umask 077; for name in admin aduser adsc; do random_password >"$work/$name.pw"; done)
+
+# For the smartcard login: a CA, the KDC's certificate, and the one on adsc's
+# card. No OCSP address in it: SSSD would ignore the card without an answer.
+cat >"$work/pki.cnf" <<'CONF'
+[req]
+distinguished_name = dn
+[dn]
+[ca]
+basicConstraints = critical,CA:TRUE
+keyUsage = critical,keyCertSign,cRLSign
+subjectKeyIdentifier = hash
+[kdc]
+basicConstraints = CA:FALSE
+keyUsage = digitalSignature,keyEncipherment,keyAgreement
+# id-pkinit-KPKdc
+extendedKeyUsage = 1.3.6.1.5.2.3.5
+# id-pkinit-san
+subjectAltName = DNS:dc.ad.tunatest.lan,otherName:1.3.6.1.5.2.2;SEQUENCE:kdc_name
+[kdc_name]
+realm = EXP:0,GeneralString:AD.TUNATEST.LAN
+principal = EXP:1,SEQUENCE:kdc_principal
+[kdc_principal]
+type = EXP:0,INTEGER:2
+name = EXP:1,SEQUENCE:kdc_components
+[kdc_components]
+service = GeneralString:krbtgt
+instance = GeneralString:AD.TUNATEST.LAN
+[adsc]
+basicConstraints = CA:FALSE
+keyUsage = critical,digitalSignature
+# clientAuth and Microsoft's smartcard logon
+extendedKeyUsage = clientAuth,1.3.6.1.4.1.311.20.2.2
+# Microsoft's user principal name
+subjectAltName = otherName:1.3.6.1.4.1.311.20.2.3;UTF8:adsc@AD.TUNATEST.LAN
+CONF
+make_cert() { # NAME SUBJECT [SIGNING OPTIONS...]: self-signed without them
+  local name=$1 subject=$2; shift 2
+  [ $# -gt 0 ] || set -- -signkey "$work/$name.key"
+  (
+    umask 077
+    openssl req -new -newkey rsa:2048 -nodes -config "$work/pki.cnf" -subj "$subject" \
+      -keyout "$work/$name.key" -out "$work/$name.csr" &&
+      openssl x509 -req -in "$work/$name.csr" -days 2 -sha256 -extfile "$work/pki.cnf" -extensions "$name" \
+        -out "$work/$name.crt" "$@"
+  ) >"$work/openssl.log" 2>&1 || { cat "$work/openssl.log" >&2; echo "cannot make the certificate $name" >&2; exit 2; }
+}
+make_cert ca "/O=AD.TUNATEST.LAN/CN=tunatest CA"
+make_cert kdc "/O=AD.TUNATEST.LAN/CN=dc.ad.tunatest.lan" -CA "$work/ca.crt" -CAkey "$work/ca.key" -set_serial 2
+# The subject is in sssd_ad_smartcard.json.
+make_cert adsc "/O=AD.TUNATEST.LAN/CN=adsc" -CA "$work/ca.crt" -CAkey "$work/ca.key" -set_serial 3
+rm "$work/ca.key"
 
 phase "image and network"
 engine 20 image inspect "$IMAGE" >/dev/null 2>&1 || engine 120 pull -q "$IMAGE" ||
