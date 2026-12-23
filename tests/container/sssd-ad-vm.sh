@@ -1,0 +1,117 @@
+#!/usr/bin/bash
+# Runs inside the container that sssd-ad.sh starts with SSSDTEST_CLIENT=vm, as
+# root:
+#   sssd-ad-vm.sh DC_IP LIMIT
+# Boots Fedora's own cloud image with QEMU/KVM, and has it run
+# sssd-ad-vm-guest.sh, which does the checks. Takes at most LIMIT seconds.
+# Exits with 0 only if the guest reported that its checks passed: a missing
+# result line, a kernel panic and a time-out are failures.
+set -uo pipefail
+DC_IP=$1
+LIMIT=$2
+SRC=$(dirname "$0")
+
+# The hash is from Fedora-Cloud-45-1.4-x86_64-CHECKSUM beside the image, whose
+# signature by the Fedora 45 key was checked. The first host sends us to a mirror,
+# the second is Fedora's own and slower. After Fedora 45's end of life both drop
+# the file: then take a newer release, together with sssd-ad.sh's image.
+VM_IMAGE=Fedora-Cloud-Base-Generic-45-1.4.x86_64.qcow2
+VM_IMAGE_SHA256=50bdc5e70f6a24f540932d15411c1c6ae9fcfa40fb990d876d83c5cc823b2ad0
+VM_IMAGE_DIR=pub/fedora/linux/releases/45/Cloud/x86_64/images
+
+phase() { echo "=== VM: $1 (at ${SECONDS}s)"; }
+die() { echo "$1"; exit 2; }
+
+phase "install QEMU"
+timeout -k 10 180 dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-img xorriso >/tmp/dnf.log 2>&1 ||
+  { cat /tmp/dnf.log; die "cannot install QEMU (or not within 180 s)"; }
+
+vm=$(mktemp -d)
+QEMU='' TAIL=''
+# shellcheck disable=SC2329 # the trap below calls it
+cleanup() {
+  # shellcheck disable=SC2086 # empty until they run
+  [ -z "$QEMU$TAIL" ] || kill -KILL $QEMU $TAIL 2>/dev/null
+  rm -rf "$vm"
+}
+trap cleanup EXIT
+
+phase "get $VM_IMAGE"
+got=false
+for host in download.fedoraproject.org dl.fedoraproject.org; do
+  # 110 s each. A mirror slower than 5 MB/s would not make it.
+  if timeout -k 5 115 curl -sSfL --connect-timeout 10 --max-time 110 --speed-limit 5000000 --speed-time 20 \
+    -o "$vm/base.qcow2" "https://$host/$VM_IMAGE_DIR/$VM_IMAGE"; then got=true; break; fi
+  echo "cannot get it from $host"
+done
+[ "$got" = true ] || die "cannot download the VM's image"
+echo "$VM_IMAGE_SHA256  $vm/base.qcow2" | sha256sum -c --quiet - || die "the VM's image has another checksum than the pinned one"
+
+phase "prepare the VM"
+# An overlay, larger than the image; cloud-init grows the file system.
+qemu-img create -q -f qcow2 -F qcow2 -b "$vm/base.qcow2" "$vm/disk.qcow2" 12G || die "cannot make the VM's disk"
+# What the guest needs, on a CD that only its root can read the passwords on (-R
+# keeps the modes). They are in no argument and not in the cloud-init data,
+# which cloud-init logs.
+(umask 077 && mkdir "$vm/t" "$vm/seed") || die "cannot make the VM's files"
+cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-ad-vm-guest.sh" "$SRC/admin.pw" "$SRC/aduser.pw" "$vm/t/" ||
+  die "cannot copy the VM's files"
+chmod 0400 "$vm/t/"*.pw
+# The rest of the time, less 60 s for the boot and 20 s for the logs here.
+guest_limit=$((LIMIT - SECONDS - 80))
+echo "instance-id: tunatest" >"$vm/seed/meta-data"
+# A unit of its own, so that the checks run neither in cloud-init's SELinux
+# domain nor under its time limits.
+cat >"$vm/seed/user-data" <<YAML
+#cloud-config
+hostname: client
+fqdn: client.ad.tunatest.lan
+prefer_fqdn_over_hostname: true
+runcmd:
+  - [mkdir, -m, "0700", /t]
+  - [mount, -o, ro, /dev/disk/by-label/TUNATEST, /t]
+  - [systemd-run, --no-block, --unit=tunatest, bash, /t/sssd-ad-vm-guest.sh, "$DC_IP", "$guest_limit"]
+YAML
+# cidata: the label that cloud-init looks for.
+{ xorrisofs -quiet -V cidata -J -R -o "$vm/seed.iso" "$vm/seed" && xorrisofs -quiet -V TUNATEST -R -o "$vm/t.iso" "$vm/t"; } \
+  >"$vm/xorriso.log" 2>&1 || { cat "$vm/xorriso.log"; die "cannot make the VM's CDs"; }
+
+phase "boot; the guest has ${guest_limit}s"
+# Two serial ports: the first is the guest's console, the second is only for
+# sssd-ad-vm-guest.sh, so that no kernel message can split its result line.
+CONSOLE=$vm/console.log GUEST=$vm/guest.log
+touch "$CONSOLE" "$GUEST"
+qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 2 -m 3072 -display none -no-reboot \
+  -drive "file=$vm/disk.qcow2,if=virtio,format=qcow2,cache=unsafe" \
+  -drive "file=$vm/seed.iso,if=virtio,format=raw,readonly=on" \
+  -drive "file=$vm/t.iso,if=virtio,format=raw,readonly=on" \
+  -nic user,model=virtio-net-pci -device virtio-rng-pci \
+  -serial "file:$CONSOLE" -serial "file:$GUEST" </dev/null &
+QEMU=$!
+tail -n +1 -f "$GUEST" &
+TAIL=$!
+
+# The whole line: the file can end in the middle of one.
+RESULT='^=== RESULT exit=[0-9]+ passed=[0-9]+ failed=[0-9]+ known=[0-9]+ ===$'
+why="no result within $LIMIT s"
+while [ "$SECONDS" -lt $((LIMIT - 5)) ]; do
+  # Before the look at the file, which may get its last line meanwhile.
+  running=true; kill -0 "$QEMU" 2>/dev/null || running=false
+  if grep -qE "$RESULT" "$GUEST"; then why=''; break; fi
+  if grep -q 'Kernel panic' "$CONSOLE"; then why="kernel panic in the guest"; break; fi
+  if [ "$running" = false ]; then why="the VM ended without a result"; break; fi
+  sleep 1
+done
+sleep 1 # for tail
+rc=2
+if [ -z "$why" ]; then
+  case $(grep -E "$RESULT" "$GUEST") in
+    "=== RESULT exit=0 passed=0 "*) why="the guest ran no check" ;;
+    "=== RESULT exit=0 passed="*" failed=0 "*) rc=0 ;;
+    "=== RESULT exit=1 "*) rc=1 why="checks failed in the guest" ;;
+    *) why="the guest did not finish its checks" ;;
+  esac
+fi
+phase "end"
+if [ "$rc" -ne 0 ]; then echo "--- the guest's console"; tail -n 400 "$CONSOLE"; echo "--- $why"; fi
+exit "$rc"

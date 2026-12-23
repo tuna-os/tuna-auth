@@ -11,12 +11,19 @@
 # sssd-ad-client.sh; and, through the same protocol, what SSSD asks a user with a
 # passkey, and a smartcard login.
 #
+# With SSSDTEST_CLIENT=vm the client is a Fedora VM instead, joined to the same
+# kind of domain controller: C5's refused start under systemd, and C1's ssh
+# logins through Fedora's own sshd unit and PAM file. See sssd-ad-vm.sh and
+# sssd-ad-vm-guest.sh. That needs a /dev/kvm which this user can read and write
+# (SSSDTEST_KVM names another path); there is no fallback to emulation.
+#
 #   tests/container/sssd-ad.sh [TARGET_DIR]
 #
 # TARGET_DIR defaults to $CARGO_TARGET_DIR or ./target. Builds first.
 # Uses podman, or docker if podman is missing. Starts a domain controller
-# (sssd-ad-dc.sh) and a client (sssd-ad-client.sh) on their own network, and
-# removes both containers, the network and the temp directory at exit.
+# (sssd-ad-dc.sh) and a client (sssd-ad-client.sh, or the VM's container) on
+# their own network, and removes both containers, with the VM and its disk, the
+# network and the temp directory at exit.
 # SSSDTEST_IMAGE overrides the image of both.
 #
 # Everything that can block has a time limit, and together they stay below the
@@ -30,7 +37,16 @@ IMAGE=${SSSDTEST_IMAGE:-quay.io/fedora/fedora:45}
 ENGINE=$(command -v podman || command -v docker) || { echo "needs podman or docker" >&2; exit 2; }
 
 DC_LIMIT=${SSSDTEST_DC_LIMIT:-360}
-CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-540}
+CLIENT=${SSSDTEST_CLIENT:-container}
+KVM=${SSSDTEST_KVM:-/dev/kvm}
+case $CLIENT in
+  container) CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-540} ;;
+  vm)
+    CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-840}
+    { [ -c "$KVM" ] && [ -r "$KVM" ] && [ -w "$KVM" ]; } ||
+      { echo "SSSDTEST_CLIENT=vm needs KVM: $KVM is missing, or this user cannot read and write it" >&2; exit 2; } ;;
+  *) echo "SSSDTEST_CLIENT is 'container' or 'vm', not '$CLIENT'" >&2; exit 2 ;;
+esac
 
 phase() { echo "=== $1 (at ${SECONDS}s)"; }
 # --foreground: Ctrl-C reaches the engine too.
@@ -66,6 +82,7 @@ cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh \
   tests/container/sssd-ssh.sh tests/container/sssd-console.sh tests/container/console-login.py "$work/"
 cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_{password,passkey,smartcard}.json "$work/"
+[ "$CLIENT" != vm ] || cp -r dist "$work/dist"
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run. The prefix meets AD's complexity rule.
@@ -157,6 +174,15 @@ done
 dc_ip=$(engine 15 inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$dc")
 
 phase "client: at most ${CLIENT_LIMIT}s"
+if [ "$CLIENT" = vm ]; then
+  # QEMU's user-mode network sends the guest's traffic from this container, so
+  # the guest reaches the DC by its address. Limits: as for the container below.
+  rc=0
+  engine $((CLIENT_LIMIT + 30)) run --name "$client" --network "$net" --device "$KVM:/dev/kvm" -v "$work:/t:ro,z" \
+    "$IMAGE" bash /t/sssd-ad-vm.sh "$dc_ip" "$CLIENT_LIMIT" || rc=$?
+  case $rc in 124 | 137) echo "the client did not finish within its limit" >&2; rc=2 ;; esac
+  exit "$rc"
+fi
 # NET_RAW: tcpdump (podman does not grant it by default). DAC_READ_SEARCH:
 # SSSD's PAM responder and its Kerberos and LDAP helpers carry it as a file
 # capability, and it is in neither engine's default set.
