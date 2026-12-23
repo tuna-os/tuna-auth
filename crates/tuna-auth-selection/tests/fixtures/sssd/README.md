@@ -8,14 +8,15 @@ and the reply it accepts. tuna-greeter tests read them from here.
 | Samba AD, passkey | `sssd_ad_passkey.json` | `reply_sssd_ad_passkey.json` (made-up PIN) |
 | Samba AD, smartcard | `sssd_ad_smartcard.json` | `reply_sssd_ad_smartcard.json` (made-up PIN) |
 | FreeIPA, external IdP (web login) | `sssd_ipa_eidp.json` | `reply_sssd_ipa_eidp.json` |
+| FreeIPA, passkey | `sssd_ipa_passkey.json` (made-up challenge) | `reply_sssd_ipa_passkey.json` (made-up PIN, the same challenge) |
 | FreeIPA, smartcard | `sssd_ipa_smartcard.json` | `reply_sssd_ipa_smartcard.json` (made-up PIN) |
 
 A FreeIPA user with only a password should get the same request: SSSD's
 formatter is the same. So the FreeIPA check below uses this file too.
 
-Not here yet: passkey for FreeIPA. There will be no file for a web login with
-Samba AD, whose KDC has no such mechanism (see the test plan), nor for FreeIPA's
-password plus OTP: SSSD does not support 2FA with this protocol.
+There will be no file for a web login with Samba AD, whose KDC has no such
+mechanism (see the test plan), nor for FreeIPA's password plus OTP: SSSD does not
+support 2FA with this protocol.
 
 **Password: not captured, and not sent by SSSD yet.** The request was written from the
 source of SSSD 2.13.2, the version in Fedora 45
@@ -56,6 +57,16 @@ password too, so SSSD offers both. Fedora 45's SSSD 2.13.2 sent the same bytes i
 trial against its Samba 4.25.3. Only the request is checked against SSSD: no login
 with this reply has succeeded, because that needs the key.
 
+**Passkey, FreeIPA:** written from the same source. Here the KDC offers the passkey,
+so `kerberos` is `true` and `cryptoChallenge` is set: FreeIPA's `ipa-otpd` makes 32
+random bytes for each request, in base64. The files have 32 zero bytes instead. SSSD
+finds the pending request again by its challenge, so a greeter must send `kerberos`
+and `cryptoChallenge` back unchanged. `pinRequest` follows FreeIPA's setting for user
+verification, which is on by default. The user has no password, so SSSD offers only
+the passkey. Fedora 45's SSSD 2.13.2 sent the same bytes, but for the challenge, in a
+trial with a plain MIT KDC and a stand-in for `ipa-otpd`. Here too, no login with
+this reply has succeeded.
+
 **Check:** `tests/container/sssd-ad.sh` (workflow `sssd`) signs in to a real
 SSSD joined to a Samba AD domain. While `C7_BLOCKED_BY` is set in
 `sssd-ad-client.sh`, it expects the bug above, reports it as `KNOWN`, and fails
@@ -71,6 +82,9 @@ it compares the request with `sssd_ipa_smartcard.json`, and expects the right PI
 to sign in and a wrong one to be refused. The Samba AD script does the same with
 `sssd_ad_smartcard.json`. It also compares the passkey request with
 `sssd_ad_passkey.json`, and expects a refusal because there is no security key.
+The FreeIPA script does the same with `sssd_ipa_passkey.json`, with one difference:
+it first checks that the challenge is the base64 of 32 bytes, and then replaces that
+one value with the golden file's before it compares.
 The unit tests of this crate parse the requests and the replies for the web login
 and the passkey, build the password's, and check that the smartcard replies name
 the certificate offered; they do not need SSSD.
@@ -80,9 +94,17 @@ the certificate offered; they do not need SSSD.
 - `SSSD sends JSON now`: the bug is fixed. Empty `C7_BLOCKED_BY` in the
   script that failed, and name the first fixed version here and in the test plan.
 - `the request equals sssd_ad_password.json (it differs)`, or the same for
-  `sssd_ipa_eidp.json`, `sssd_ipa_smartcard.json`, `sssd_ad_smartcard.json` or
-  `sssd_ad_passkey.json`, and SSSD's text is in the log: commit that
-  text here, and update the version above and, if needed, the parser. Do not loosen the check.
+  `sssd_ipa_eidp.json`, `sssd_ipa_smartcard.json`, `sssd_ad_smartcard.json`,
+  `sssd_ad_passkey.json` or `sssd_ipa_passkey.json`, and SSSD's text is in the log:
+  commit that text here, and update the version above and, if needed, the parser. Do
+  not loosen the check. For `sssd_ipa_passkey.json`, take the text that the failed
+  check prints after `SSSD:`, which has the fixed challenge in it already, and not
+  the one under `C7: recorded for ipapk`, which has a random one.
+- A failed check for `ipapk` without such a difference: read
+  `kinit as ipapk: does the KDC offer the passkey?` in the log. If its list of
+  pre-authentication types has no 153, look at the server: `sssd-passkey` must be
+  installed there, and `ipa-otpd`'s journal, under `FreeIPA server: the web login`,
+  says whether it made a challenge. If 153 is there, look at SSSD on the client.
 - A failed check for `ipaidp` or `ipaidpwrong` without such a difference: read
   `FreeIPA server: the web login` in the log. It has the mock's requests and what
   FreeIPA's `ipa-otpd` and SSSD's `oidc_child` said.

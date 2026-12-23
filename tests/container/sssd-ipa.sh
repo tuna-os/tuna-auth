@@ -10,8 +10,9 @@
 # blocks (see C7_BLOCKED_BY in sssd-ipa-client.sh), by a user who needs a
 # password plus a one-time code, for whom the run only shows what they get, by
 # two users of an external identity provider, one of whom signs in there as
-# someone else, and by a user with a smartcard. The provider is mock-idp.py, in
-# the server's container; the smartcard is a SoftHSM token in the client's.
+# someone else, and by a user with a smartcard; and what SSSD asks a user with a
+# passkey. The provider is mock-idp.py, in the server's container; the smartcard
+# is a SoftHSM token in the client's; there is no security key.
 # sssd-ad.sh does the same for Samba AD.
 #
 #   tests/container/sssd-ipa.sh [TARGET_DIR]
@@ -93,12 +94,19 @@ cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" \
   tests/container/sssd-ipa-server.sh tests/container/sssd-ipa-client.sh \
   tests/container/mock-idp.py "$work/"
-cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_{ad_password,ipa_eidp,ipa_smartcard}.json "$work/"
+cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_{ad_password,ipa_eidp,ipa_passkey,ipa_smartcard}.json "$work/"
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run: letters, digits and "-" only, see redact.
 random_password() { echo "Aa1-$(od -An -N16 -tx1 /dev/urandom | tr -d ' \n')"; }
 (umask 077; for name in admin ipauser ipadenied ipaotp ipasc idp-secret; do random_password >"$work/$name.pw"; done)
+
+# ipapk's passkey, as `ipa user-add-passkey` takes it: a credential ID and the
+# public key's DER form, both in base64. No security key has the private half,
+# which is not kept.
+passkey_id=$(head -c 32 /dev/urandom | base64 -w0)
+passkey_pub=$(openssl genpkey -algorithm EC -pkeyopt ec_paramgen_curve:P-256 | openssl pkey -pubout -outform DER | base64 -w0)
+echo "passkey:$passkey_id,$passkey_pub" >"$work/ipapk.passkey"
 
 phase "images, network and volume"
 pull() { # SECONDS IMAGE
@@ -136,9 +144,10 @@ while [ "$SECONDS" -lt "$deadline" ]; do
 done
 [ "$ready" = true ] || { echo "the FreeIPA server did not come up" >&2; exit 2; }
 
-phase "FreeIPA server: create the users, the client's host entry, the access rule, the mock IdP and a certificate"
-engine 150 exec "$server" timeout 140 bash /t/sssd-ipa-server.sh provision ||
-  { echo "cannot provision the FreeIPA server (or not within 140 s)" >&2; exit 2; }
+phase "FreeIPA server: create the users, the client's host entry, the access rule, the mock IdP, a certificate and a passkey"
+# 90 s of it are for the package sssd-passkey.
+engine 210 exec "$server" timeout 200 bash /t/sssd-ipa-server.sh provision ||
+  { echo "cannot provision the FreeIPA server (or not within 200 s)" >&2; exit 2; }
 fetch() { # FILE_IN_SERVER NAME
   (umask 077; engine 15 exec "$server" cat "$1" >"$work/$2") && [ -s "$work/$2" ] ||
     { echo "cannot get $2 from the FreeIPA server" >&2; exit 2; }

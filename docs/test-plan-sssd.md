@@ -39,8 +39,9 @@ Throwaway realms and accounts only. Never join a real domain.
   not.
   - FreeIPA: realm `IPA.TUNATEST.LAN`, domain `ipa.tunatest.lan`, user `ipauser`,
     `ipadenied`, whom no HBAC rule lets in, `ipaotp`, who needs password plus
-    OTP, and `ipaidp` and `ipaidpwrong`, who sign in at an external identity
-    provider (a mock in CI).
+    OTP, `ipaidp` and `ipaidpwrong`, who sign in at an external identity
+    provider (a mock in CI), `ipapk`, who has a passkey and no password, and
+    `ipasc`, who has a smartcard too.
   - Samba AD DC: realm `AD.TUNATEST.LAN`, domain `ad.tunatest.lan`, user `aduser`,
     `adpk`, who has a passkey too, and `adsc`, who has a smartcard too.
   - Each DC gets a fixed IP on a private libvirt network; the client uses the
@@ -250,6 +251,18 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
   the server's container: HTTPS with a certificate that the server trusts,
   OAuth's device flow, and approval without a person or a browser. No real
   provider, GDM or greeter. `authenticate` only, so no HBAC rule is involved.
+- C7, `ipapk`, who has the auth type `passkey`, a passkey in `ipaPassKey` and no
+  password, with `pam_passkey_auth = True` and without `local_auth_policy`, so that
+  the offer comes from FreeIPA's KDC: SSSD's JSON request must offer the passkey with
+  `kerberos` true. Its `cryptoChallenge` is new for each request and must be the
+  base64 of 32 bytes. With that one value replaced by the golden file's, the request
+  must equal `sssd_ipa_passkey.json` byte for byte. The log shows the request
+  unchanged, under `C7: recorded for ipapk`. **Only the request is checked:** no
+  passkey sign-in, no security key, no touch, no GDM or greeter. The passkey is made
+  up for the run, and nobody has its private key. The run also answers with a PIN and
+  the request's challenge, and expects a refusal without a time-out, because no key
+  is there. That does not prove that SSSD accepted the challenge: it refuses a wrong
+  one as well.
 - C7, `ipasc`, who has a password and a certificate from FreeIPA's own CA, with
   `pam_cert_auth = True`: SSSD's JSON request must offer the smartcard and equal
   `sssd_ipa_smartcard.json` byte for byte. The right PIN signs the user in,
@@ -261,8 +274,9 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
 
 ## Not covered in CI
 
-- FreeIPA: C7, for a password because of the SSSD bug; passkey logins,
-  and logins with a one-time code, have no check. The external IdP is a mock: a
+- FreeIPA: C7, for a password because of the SSSD bug; a passkey sign-in, with a
+  real or virtual security key, has no check, only SSSD's request for it; logins
+  with a one-time code have no check. The external IdP is a mock: a
   real provider, and a person who approves the login in a browser, late or not at
   all, are not tested. The smartcard is a token in software: a real card and
   reader, several certificates, and a locked PIN are not tested.
@@ -491,13 +505,19 @@ refresh them.
   a real SSSD sends. The request offers the password as well. `keyConnected` is
   always `true` and `pinAttempts` always 8 in that version, so the greeter cannot
   tell from them whether a key is there.
+- FreeIPA, passkey: `sssd_ipa_passkey.json`. Written from SSSD's source, with the
+  base64 of 32 zero bytes as the challenge. The FreeIPA job compares it with what a
+  real SSSD sends, after it has checked the real challenge's form and replaced it.
+  Greeters must return `kerberos` and `cryptoChallenge` unchanged: SSSD looks the
+  pending request up by the challenge, and refuses the login without it. The request
+  offers no password, because the user has none.
 - Samba AD, web login: not applicable. For a Kerberos domain SSSD offers `eidp` only
   when the KDC sends the pre-authentication type 152 (`PA-REDHAT-IDP-OAUTH2`).
   SSSD's own KDC plugin does that for FreeIPA, for principals with an `idp` string
   in the KDC's database (`sss_radiuskdc_enabled()` in `radius_kdcpreauth.c`). Samba
   4.25.3 has no such mechanism, and its MIT database module gives the KDC no such
   strings (`source4/kdc/sdb_to_kdb.c`, `source4/kdc/mit-kdb/`).
-- Still open: passkey with FreeIPA, and a passkey sign-in with either.
+- Still open among the passkey items: a passkey sign-in, with either directory.
 
 For a smartcard login SSSD also needs `pam_cert_auth = True` in `[pam]`, the CA in
 `/etc/sssd/pki/sssd_auth_ca_db.pem`, `krb5-pkinit`, and `pkinit_anchors` for the
@@ -514,6 +534,11 @@ key as DER `SubjectPublicKeyInfo`. SSSD builds the request from that mapping
 alone. After the reply its `passkey_child` looks for a security key for about 14
 seconds, then refuses.
 
+For a passkey with FreeIPA, the user needs the auth type `passkey` and a mapping of
+the same form (`ipa user-add-passkey`). The package `sssd-passkey` must be on the
+client and on the server, whose KDC loads its plugin only at its start;
+`freeipa-server` does not require the package. No `local_auth_policy` is needed.
+
 With Samba AD, `ldap_user_certificate = userCertificate` must be in the domain's
 section too. The `ad` provider searches for `userCertificate;binary` by default;
 Samba (seen with 4.25.3) finds nobody for that, and SSSD offers no smartcard.
@@ -525,6 +550,7 @@ To capture another scenario, run `gdm-json-client` as in
 the request to a file, also when the login then fails. It can answer the password
 mechanism and, with `eidp`, `smartcard` or `passkey` as its last argument, the web
 login, the smartcard or the passkey mechanism, the last two with the PIN on stdin.
+For a passkey it returns the request's own `kerberos` and `cryptoChallenge`.
 
 Pass: files committed, and a `tuna-auth-selection` test parses each one
 (`parse_sssd_request`) and builds the matching reply
@@ -555,5 +581,5 @@ leaves directory lookups working, and vice versa.
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
 | C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD |
 | C6 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | sssd.yml, with the scripted broker, `curl`, and `sssd_kcm` started without its systemd units. No live run |
-| C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. FreeIPA, external IdP: sssd.yml compares the request with the golden file, and checks that the right identity signs in and a wrong one does not, against a mock provider. FreeIPA, smartcard: sssd.yml compares the request with the golden file, and checks that the right PIN signs in and a wrong one does not, with a SoftHSM token. Samba AD, smartcard: the same checks, with PKINIT at Samba's KDC and no revocation check. Samba AD, passkey: sssd.yml compares the request with the golden file; no sign-in, no security key. Samba AD, web login: not applicable, its KDC has no such mechanism. No GDM or greeter. Passkey (FreeIPA) and a passkey sign-in (both) are open |
+| C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. FreeIPA, external IdP: sssd.yml compares the request with the golden file, and checks that the right identity signs in and a wrong one does not, against a mock provider. FreeIPA, smartcard: sssd.yml compares the request with the golden file, and checks that the right PIN signs in and a wrong one does not, with a SoftHSM token. Samba AD, smartcard: the same checks, with PKINIT at Samba's KDC and no revocation check. Both, passkey: sssd.yml compares the request with the golden file (FreeIPA: except for the random challenge, whose form is checked); no sign-in, no security key. Samba AD, web login: not applicable, its KDC has no such mechanism. No GDM or greeter. A passkey sign-in (both) is open |
 | C8 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |

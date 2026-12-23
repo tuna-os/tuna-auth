@@ -1,0 +1,1 @@
+{"authSelection": {"mechanisms": {"passkey": {"name": "Passkey", "role": "passkey", "initInstruction": "Insert key", "keyConnected": true, "pinRequest": true, "pinAttempts": 8, "pinPrompt": "Security key PIN", "touchInstruction": "Touch security key", "kerberos": true, "cryptoChallenge": "AAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAAA="}}, "priority": ["passkey"]}}

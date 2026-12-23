@@ -10,7 +10,8 @@
  *
  * With "eidp" it reads no password, and says at once that the user is done at
  * the provider. With "smartcard" it picks the first certificate offered. With
- * "passkey" it answers a request without a Kerberos challenge.
+ * "passkey" it sends the request's "kerberos" and "cryptoChallenge" back: SSSD
+ * finds a Kerberos request again by its challenge.
  * Writes the JSON it is sent to REQUEST_FILE, unchanged. Calls
  * pam_authenticate only. Exit status: 0 signed in; 1 refused by PAM after a
  * correct JSON conversation; 2 anything else, for example a password prompt
@@ -34,9 +35,7 @@
 #define REPLY_HEAD "{\"authSelection\":{\"status\":\"Ok\",\"password\":{\"password\":\""
 #define REPLY_TAIL "\"}}}"
 #define REPLY_SMARTCARD "{\"authSelection\":{\"status\":\"Ok\",\"smartcard\":{\"pin\":\""
-/* tests/fixtures/sssd/reply_sssd_ad_passkey.json of tuna-auth-selection */
 #define REPLY_PASSKEY "{\"authSelection\":{\"status\":\"Ok\",\"passkey\":{\"pin\":\""
-#define TAIL_PASSKEY "\",\"kerberos\":false,\"cryptoChallenge\":\"\"}}}"
 /* tests/fixtures/sssd/reply_sssd_ipa_eidp.json of tuna-auth-selection */
 #define REPLY_EIDP "{\"authSelection\":{\"status\":\"Ok\",\"eidp\":{}}}"
 
@@ -101,6 +100,17 @@ static char *copy_field(char *p, const char *json, const char *key) {
   return p + sprintf(p, ",\"%s\":\"%.*s\"", key, (int)(end - value), value);
 }
 
+/* The same for `,"key":true` and `,"key":false`. */
+static char *copy_bool(char *p, const char *json, const char *key) {
+  char start[32];
+  snprintf(start, sizeof start, "\"%s\": ", key);
+  const char *value = strstr(json, start);
+  if (!value) return NULL;
+  value += strlen(start);
+  const char *word = strncmp(value, "true", 4) == 0 ? "true" : strncmp(value, "false", 5) == 0 ? "false" : NULL;
+  return word ? p + sprintf(p, ",\"%s\":%s", key, word) : NULL;
+}
+
 /* tests/fixtures/sssd/reply_sssd_ipa_smartcard.json of tuna-auth-selection, with
  * the PIN from stdin: SSSD wants the certificate's four names back
  * (json_unpack_smartcard() in its pamsrv_json.c). malloc'd, or NULL. */
@@ -128,15 +138,39 @@ static char *reply_smartcard(const char *request) {
   return out;
 }
 
+/* tests/fixtures/sssd/reply_sssd_ad_passkey.json and reply_sssd_ipa_passkey.json
+ * of tuna-auth-selection, with the PIN from stdin and the request's own values
+ * (json_unpack_passkey() in SSSD's pamsrv_json.c). malloc'd, or NULL. */
+static char *reply_passkey(const char *request) {
+  const char *offer = strstr(request, "\"passkey\": {");
+  if (!offer) {
+    fail("no passkey in the request");
+    return NULL;
+  }
+  /* Both fields come from the request, once each, and are shorter in the reply. */
+  char *out = malloc(sizeof REPLY_PASSKEY + 6 * strlen(password) + strlen(request) + sizeof REPLY_TAIL);
+  if (!out) return NULL;
+  char *p = escape(stpcpy(out, REPLY_PASSKEY), password);
+  *p++ = '"';
+  p = copy_bool(p, offer, "kerberos");
+  if (p) p = copy_field(p, offer, "cryptoChallenge");
+  if (!p) {
+    fail("a passkey without kerberos or cryptoChallenge");
+    free(out);
+    return NULL;
+  }
+  strcpy(p, "}}}");
+  return out;
+}
+
 /* The reply for the chosen mechanism, malloc'd, or NULL. */
 static char *reply_json(const char *request) {
   if (eidp) return strdup(REPLY_EIDP);
   if (smartcard) return reply_smartcard(request);
-  const char *head = passkey ? REPLY_PASSKEY : REPLY_HEAD;
-  const char *tail = passkey ? TAIL_PASSKEY : REPLY_TAIL;
-  char *out = malloc(strlen(head) + 6 * strlen(password) + strlen(tail) + 1);
+  if (passkey) return reply_passkey(request);
+  char *out = malloc(sizeof REPLY_HEAD + 6 * strlen(password) + sizeof REPLY_TAIL);
   if (!out) return NULL;
-  strcpy(escape(stpcpy(out, head), password), tail);
+  strcpy(escape(stpcpy(out, REPLY_HEAD), password), REPLY_TAIL);
   return out;
 }
 

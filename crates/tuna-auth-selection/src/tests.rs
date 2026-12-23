@@ -321,19 +321,53 @@ fn sssd_golden_ad_passkey_request_parses() {
 
 // The passkey values as SSSD sent them: `kerberos` and `cryptoChallenge` go back
 // to it unchanged.
-#[test]
-fn sssd_golden_ad_passkey_reply_parses() {
-    let r = parse_reply(&fx("sssd/reply_sssd_ad_passkey")).unwrap();
-    assert_eq!(r.status, "Ok");
-    let request: Value = serde_json::from_str(&fx("sssd/sssd_ad_passkey")).unwrap();
+fn check_passkey_reply(request: &str, reply: &str, kerberos: bool, crypto_challenge: &str) {
+    let request: Value = serde_json::from_str(&fx(request)).unwrap();
     let offered = &request["authSelection"]["mechanisms"]["passkey"];
+    assert_eq!(offered["kerberos"], kerberos);
+    assert_eq!(offered["cryptoChallenge"], crypto_challenge);
+    let r = parse_reply(&fx(reply)).unwrap();
+    assert_eq!(r.status, "Ok");
     assert_eq!(
         r.answer,
         Some(Answer::Passkey {
             pin: "placeholder-pin".into(),
-            kerberos: offered["kerberos"].as_bool().unwrap(),
-            crypto_challenge: offered["cryptoChallenge"].as_str().unwrap().into(),
+            kerberos,
+            crypto_challenge: crypto_challenge.into(),
         })
+    );
+}
+
+#[test]
+fn sssd_golden_ad_passkey_reply_parses() {
+    check_passkey_reply(
+        "sssd/sssd_ad_passkey",
+        "sssd/reply_sssd_ad_passkey",
+        false,
+        "",
+    );
+}
+
+#[test]
+fn sssd_golden_ipa_passkey_request_parses() {
+    assert_eq!(
+        parse_sssd_request(&fx("sssd/sssd_ipa_passkey")),
+        Ok(SssdRequest {
+            mechanisms: vec!["passkey".into()],
+            password_prompt: None,
+        })
+    );
+}
+
+#[test]
+fn sssd_golden_ipa_passkey_reply_returns_the_challenge() {
+    // The base64 of 32 zero bytes, in the place of FreeIPA's random ones.
+    let challenge = format!("{}=", "A".repeat(43));
+    check_passkey_reply(
+        "sssd/sssd_ipa_passkey",
+        "sssd/reply_sssd_ipa_passkey",
+        true,
+        &challenge,
     );
 }
 

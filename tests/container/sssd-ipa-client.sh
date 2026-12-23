@@ -18,6 +18,9 @@ IPAOTP_PW=$(cat /t/ipaotp.pw)
 # no password. The provider says that the second one is someone else.
 IPAIDP=ipaidp@ipa.tunatest.lan
 IPAIDPWRONG=ipaidpwrong@ipa.tunatest.lan
+# Has a passkey in the directory and no password. No security key is here.
+IPAPK=ipapk@ipa.tunatest.lan
+IPAPK_PIN=135792
 # Has a password too, and a certificate from FreeIPA's CA, here on a smartcard.
 IPASC=ipasc@ipa.tunatest.lan
 IPASC_PIN=246813
@@ -46,10 +49,11 @@ die() { echo "$1"; exit 2; }
 
 phase "install packages"
 # sssd-idp: the Kerberos plugin for logins at an external identity provider, and
-# the krb5.conf.d snippet that loads it. softhsm: a smartcard in software, which
+# the krb5.conf.d snippet that loads it. sssd-passkey: the same for passkeys, and
+# SSSD's helper that talks to security keys. softhsm: a smartcard in software, which
 # registers itself with p11-kit, where SSSD looks for cards. krb5-pkinit: the
 # Kerberos plugin for logins with one.
-timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-idp sssd-client \
+timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ipa sssd-idp sssd-passkey sssd-client \
   sssd-kcm krb5-workstation krb5-pkinit softhsm p11-kit curl pamtester tcpdump shadow-utils util-linux >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install the client packages (or not within 240 s)"; }
 
@@ -471,7 +475,7 @@ printf '\n[pam]\npam_json_services = gdm-switchable-auth\ndebug_level = 2\ndebug
 start_sssd
 start_broker
 
-json_login() { # USER PASSWORD_OR_PIN REQUEST_FILE [eidp|smartcard]: sets out and rc
+json_login() { # USER PASSWORD_OR_PIN REQUEST_FILE [eidp|smartcard|passkey]: sets out and rc
   out=$(printf '%s\n' "$2" | timeout -k 5 30 /t/gdm-json-client gdm-switchable-auth "$1" "$3" "${@:4}" 2>&1); rc=$?
 }
 # Byte for byte, except for one final newline. The x keeps $() from dropping
@@ -584,6 +588,49 @@ if [ "$idpwrong_rc" -eq 1 ]; then ok "C7: ipaidpwrong, someone else at the provi
 else bad "C7: ipaidpwrong, someone else at the provider: refused" "exit $idpwrong_rc, want 1" "$idpwrong_out"; fi
 stop_broker
 stop_sssd
+
+# What SSSD asks a user with a passkey. The KDC offers it, with a challenge, for
+# the mapping in the directory alone; only the login needs the security key, and
+# there is none. passkey_child looks for one for about 14 s, less than its own
+# limit (passkey_child_timeout, 15 s) and json_login's.
+phase "C7: passkey request"
+# For this phase only. No local_auth_policy: the offer must come from the KDC.
+sed -i 's/^\[pam\]$/&\npam_passkey_auth = True/' /etc/sssd/sssd.conf
+start_sssd
+start_broker
+
+resolves "C7: ipapk resolves" "$IPAPK"
+json_login "$IPAPK" "$IPAPK_PIN" /tmp/c7-pk.json passkey; pk_rc=$rc pk_out=$out
+echo "--- C7: recorded for ipapk (passkey, no security key), $(rpm -q sssd)"
+show_json_login "$pk_rc" "$pk_out" /tmp/c7-pk.json
+echo "--- end of the record for ipapk"
+pk_failed=false
+if [ -s /tmp/c7-pk.json ] && grep -q '"passkey": *{.*"kerberos": *true' /tmp/c7-pk.json
+then ok "C7: ipapk: the JSON request offers the passkey, with Kerberos"
+else bad "C7: ipapk: the JSON request offers the passkey, with Kerberos" "not in it"; pk_failed=true; fi
+# FreeIPA makes a new challenge for each request: 32 random bytes in base64. So
+# only its form is checked, and only a good one is replaced by the golden file's
+# before the comparison, which is byte for byte as for the others.
+challenge() { sed -nE 's/.*"cryptoChallenge": "([^"]*)".*/\1/p' "$1"; }
+pk_challenge=$(challenge /tmp/c7-pk.json 2>/dev/null)
+if [[ $pk_challenge =~ ^[A-Za-z0-9+/]{42}[AEIMQUYcgkosw048]=$ ]]; then
+  ok "C7: ipapk: the challenge is the base64 of 32 bytes"
+  sed "s|\"cryptoChallenge\": \"$pk_challenge\"|\"cryptoChallenge\": \"$(challenge /t/sssd_ipa_passkey.json)\"|" \
+    /tmp/c7-pk.json >/tmp/c7-pk-fixed.json
+  equals_golden /tmp/c7-pk-fixed.json sssd_ipa_passkey.json
+else bad "C7: ipapk: the challenge is the base64 of 32 bytes" "it is '$pk_challenge'"; pk_failed=true; fi
+# 1 is a refusal by PAM after a JSON conversation; a time-out has another status.
+if [ "$pk_rc" -eq 1 ]; then ok "C7: ipapk, no security key: refused"
+else bad "C7: ipapk, no security key: refused" "exit $pk_rc, want 1" "$pk_out"; pk_failed=true; fi
+# Which side failed? The KDC offered the passkey if pre-authentication type 153
+# is in this trace. It must be asked through FAST, as SSSD does.
+if [ "$pk_failed" = true ]; then
+  echo "--- kinit as ipapk: does the KDC offer the passkey?"
+  KRB5_TRACE=/dev/stdout timeout -k 5 20 kinit -T FILE:/tmp/host.ccache -c FILE:/tmp/pk.ccache ipapk </dev/null 2>&1
+fi
+stop_broker
+stop_sssd
+sed -i '/^pam_passkey_auth = /d' /etc/sssd/sssd.conf
 
 # The smartcard login. Last, and with SSSD started again for it: a card is there
 # for every user, so nothing above may see it.
