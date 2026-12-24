@@ -109,6 +109,9 @@ phase "install the broker"
 # Before the socket unit's first start, so that systemd labels what it creates.
 timeout -k 10 120 semodule -i /t/dist/selinux/tuna-auth.cil >"$RUN/semodule.log" 2>&1 ||
   { cat "$RUN/semodule.log"; die "cannot load the SELinux module (or not within 120 s)"; }
+# Installed before the module, so it still has bin_t. Without the label the broker
+# would run in unconfined_service_t, which login programs may not connect to.
+restorecon -F /usr/libexec/tuna-idbroker || die "cannot label the broker"
 provider_owns() { # DOMAIN
   cat >/etc/tuna/auth.d/home.toml <<TOML
 [[provider]]
@@ -289,6 +292,20 @@ for path in /run/tuna-auth /run/tuna-auth/pam.sock; do
   context=$(stat -c %C "$path" 2>&1)
   if [[ $context == *:tuna_auth_runtime_t:* ]]; then ok "SELinux: $path has the module's type"
   else bad "SELinux: $path has the module's type" "$context"; fi
+done
+context=$(ps -o label= -C tuna-idbroker 2>&1)
+if [[ $context == *:tuna_idbroker_t:* ]]; then ok "SELinux: the broker runs in its own domain"
+else bad "SELinux: the broker runs in its own domain" "$context"; fi
+# Asks the loaded policy. xdm_t is left out of the refusal: Fedora's own policy
+# lets it connect to unconfined services.
+connectto() { # SOURCE_DOMAIN TARGET_DOMAIN
+  selinux_check_access "system_u:system_r:$1:s0" "system_u:system_r:$2:s0" unix_stream_socket connectto >/dev/null 2>&1
+}
+for domain in sshd_session_t local_login_t; do
+  if connectto "$domain" tuna_idbroker_t; then ok "SELinux: $domain may connect to the broker"
+  else bad "SELinux: $domain may connect to the broker" "refused"; fi
+  if connectto "$domain" unconfined_service_t; then bad "SELinux: $domain may not connect to unconfined services" "allowed"
+  else ok "SELinux: $domain may not connect to unconfined services"; fi
 done
 resolves "C5: $NAME still resolves beside the broker"
 
