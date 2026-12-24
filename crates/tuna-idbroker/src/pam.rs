@@ -3,6 +3,7 @@
 
 use std::io::{self, Read, Write};
 
+use tuna_auth_idtoken::Claims;
 use tuna_auth_proto::{self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Verdict};
 
 use crate::config::{Config, Kind, Provider};
@@ -70,6 +71,59 @@ impl Conversation<'_> {
     }
 }
 
+/// Who a backend proved the person to be.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Identity {
+    /// The login name the backend tied to the token.
+    pub login: String,
+    /// Claims from a token that the backend validated, signature included.
+    pub claims: Claims,
+}
+
+/// Why a backend did not verify anybody.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Failure {
+    AuthErr,
+    CredInsufficient,
+    AuthInfoUnavail,
+    MaxTries,
+    PermDenied,
+}
+
+impl From<Failure> for Verdict {
+    fn from(f: Failure) -> Self {
+        match f {
+            Failure::AuthErr => Verdict::AuthErr,
+            Failure::CredInsufficient => Verdict::CredInsufficient,
+            Failure::AuthInfoUnavail => Verdict::AuthInfoUnavail,
+            Failure::MaxTries => Verdict::MaxTries,
+            Failure::PermDenied => Verdict::PermDenied,
+        }
+    }
+}
+
+/// What a backend can answer. There is deliberately no success: only the
+/// broker grants it, after applying the provider's rules.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    Verified(Identity),
+    Failed(Failure),
+}
+
+/// Told about everyone the broker admits, at every login. The userdb slice
+/// will record `wheel` membership here.
+pub trait Admissions: Send + Sync {
+    fn admitted(&self, login: &str, admin: bool);
+}
+
+/// Nothing keeps memberships yet.
+#[derive(Debug)]
+pub struct Unrecorded;
+
+impl Admissions for Unrecorded {
+    fn admitted(&self, _: &str, _: bool) {}
+}
+
 /// A sign-in method for one provider kind. Later slices implement OIDC
 /// and Matrix; until then, [`Unavailable`].
 pub trait Backend: Send + Sync {
@@ -78,7 +132,7 @@ pub trait Backend: Send + Sync {
         provider: &Provider,
         begin: &Begin,
         conv: &mut Conversation<'_>,
-    ) -> io::Result<Verdict>;
+    ) -> io::Result<Outcome>;
 }
 
 /// A provider kind with no backend yet: authentication is unavailable,
@@ -92,8 +146,8 @@ impl Backend for Unavailable {
         _: &Provider,
         _: &Begin,
         _: &mut Conversation<'_>,
-    ) -> io::Result<Verdict> {
-        Ok(Verdict::AuthInfoUnavail)
+    ) -> io::Result<Outcome> {
+        Ok(Outcome::Failed(Failure::AuthInfoUnavail))
     }
 }
 
@@ -110,6 +164,10 @@ pub struct Broker {
     pub config: Config,
     pub oidc: Box<dyn Backend>,
     pub matrix: Box<dyn Backend>,
+    /// The machine owner's login name, for `owner` rules. Nothing sets it
+    /// yet, so those rules match nobody.
+    pub owner: Option<String>,
+    pub admissions: Box<dyn Admissions>,
 }
 
 impl std::fmt::Debug for Broker {
@@ -126,6 +184,8 @@ impl Broker {
             config,
             oidc: Box::new(Unavailable),
             matrix: Box::new(Unavailable),
+            owner: None,
+            admissions: Box::new(Unrecorded),
         }
     }
 
@@ -141,7 +201,10 @@ impl Broker {
                     Kind::Oidc => &self.oidc,
                     Kind::Matrix => &self.matrix,
                 };
-                backend.authenticate(provider, begin, conv)
+                Ok(match backend.authenticate(provider, begin, conv)? {
+                    Outcome::Verified(who) => self.admit(provider, begin, &who),
+                    Outcome::Failed(f) => f.into(),
+                })
             }
             // Until the userdb slice provisions users, nobody is ours yet.
             PamOp::AcctMgmt | PamOp::OpenSession | PamOp::CloseSession | PamOp::SetCred => {
@@ -150,6 +213,20 @@ impl Broker {
             // Local password changes come with the offline cache.
             PamOp::ChAuthTok => Ok(Verdict::PermDenied),
         }
+    }
+
+    /// The provider's rules, applied to a verified identity at every login.
+    fn admit(&self, provider: &Provider, begin: &Begin, who: &Identity) -> Verdict {
+        let owner = self.owner.as_deref();
+        // A token for one person must not sign in another.
+        if who.login.to_lowercase() != begin.user.to_lowercase()
+            || !provider.allows(&who.login, &who.claims, owner)
+        {
+            return Verdict::PermDenied;
+        }
+        let admin = provider.is_admin(&who.login, &who.claims, owner);
+        self.admissions.admitted(&who.login, admin);
+        Verdict::Success
     }
 
     /// Serve one connection: `Begin`, the backend's prompts, one verdict.
