@@ -8,6 +8,8 @@
 # engine and a stub cargo, so it needs neither podman nor a build.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
+# CI sets it: only the runs below that are about annotations may have it.
+unset GITHUB_ACTIONS
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/target/debug/examples"
@@ -32,7 +34,7 @@ case $1 in
       echo "=== guest: C1: ssh login (at 300s)"
       case $STUB_GUEST_FAILS in
         checks)
-          echo "FAIL stub check (exit 1, password $pw)"
+          echo "FAIL stub check (exit 1, 100% password $pw)"
           rc=1 why="checks failed in the guest" ;;
         die) echo "cannot label the broker, password $pw"; rc=2 why="the guest did not finish its checks" ;;
         panic) echo "stub last words, password $pw"; rc=2 why="kernel panic in the guest" ;;
@@ -93,7 +95,7 @@ vm_blocked() {
 }
 vm_failed() {
   local name="a failed FreeIPA VM run ends with the guest's failures" out=$tmp/failed.out rc why='' summary
-  PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_GUEST_FAILS=checks STUB_CALLS=$tmp/failed.calls \
+  GITHUB_ACTIONS=true PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_GUEST_FAILS=checks STUB_CALLS=$tmp/failed.calls \
     SSSDTEST_CLIENT=vm SSSDTEST_KVM=/dev/null timeout -k 5 90 tests/container/sssd-ipa.sh "$tmp/target" >"$out" 2>&1; rc=$?
   [ "$rc" -eq 1 ] || why="exit $rc, want the client's 1"
   # The summary is all that follows its title, at the very end of the output.
@@ -109,6 +111,14 @@ vm_failed() {
   { grep -qF '[password]' <<<"$summary" && ! grep -q 'Aa1-' <<<"$summary"; } || why="$why; the summary shows a password"
   [ "$(grep -n '^--- FreeIPA server: the web login' "$out" | cut -d: -f1)" -lt "$(grep -n "^--- the VM guest" "$out" | cut -d: -f1)" ] 2>/dev/null ||
     why="$why; the summary is not after the server's logs"
+  # On GitHub the failures are annotations too, which can be read without a login.
+  grep -q '^::error title=VM guest failed checks::FAIL stub check (exit 1, 100%25 password \[password\])' "$out" ||
+    why="$why; no annotation with the FAIL line"
+  grep -q '^::error title=VM guest SELinux denials::avc: .*stub=34\.%0Aavc: .*stub=35\.%0A' "$out" ||
+    why="$why; no annotation with the denials"
+  grep -q '^::error title=VM guest broker journal::.*stub journal 25\.%0Atuna-idbroker.service: stub unit message' "$out" ||
+    why="$why; no annotation with the broker's journal"
+  ! grep '^::error' "$out" | grep -qE 'Aa1-|comm=other' || why="$why; an annotation shows too much"
   if [ -z "$why" ]; then echo "ok   $name"
   else echo "FAIL $name ($why)"; sed 's/^/     /' "$out"; return 1; fi
 }
