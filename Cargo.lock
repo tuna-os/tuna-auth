@@ -828,6 +828,7 @@ dependencies = [
 name = "tuna-idtasks"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tuna-userdb",
 ]
 
@@ -835,6 +836,7 @@ dependencies = [
 name = "tuna-userdb"
 version = "0.1.0"
 dependencies = [
+ "rustix",
  "tuna-auth-policy",
 ]
 

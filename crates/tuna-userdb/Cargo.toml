@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 tuna-auth-policy = { path = "../tuna-auth-policy", version = "0.1.0" }
+rustix.workspace = true
