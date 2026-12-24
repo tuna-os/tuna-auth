@@ -1,0 +1,38 @@
+; SELinux policy for the broker's PAM socket, /run/tuna-auth/pam.sock.
+;
+; Without it the socket has the general type var_run_t, and Fedora's targeted
+; policy does not let sshd look at it: pam_tuna answers "unavailable", and no
+; user of the broker can log in through ssh. How to install it: README.md here.
+;
+; It does not confine tuna-idbroker, which stays in unconfined_service_t.
+
+; The runtime directory and the socket in it. The attributes are the ones that
+; the base policy's files_pid_file() gives; through them systemd may create,
+; relabel and remove both.
+(type tuna_auth_runtime_t)
+(roletype object_r tuna_auth_runtime_t)
+(typeattributeset file_type (tuna_auth_runtime_t))
+(typeattributeset non_security_file_type (tuna_auth_runtime_t))
+(typeattributeset non_auth_file_type (tuna_auth_runtime_t))
+(typeattributeset pidfile (tuna_auth_runtime_t))
+
+; systemd labels what it creates for a socket unit from these. /run only:
+; file_contexts.subs_dist maps /var/run to it.
+(filecon "/run/tuna-auth(/.*)?" any (system_u object_r tuna_auth_runtime_t ((s0) (s0))))
+
+; login_pgm: the base policy's attribute for programs that log users in. In
+; Fedora 45 it has sshd_session_t and sshd_t, local_login_t and remote_login_t,
+; xdm_t (GDM), rlogind_t and rshd_t.
+;
+; What pam_tuna does: lstat() of the socket and of its directory, then connect(),
+; which needs write on the socket file.
+(allow login_pgm tuna_auth_runtime_t (dir (getattr search)))
+(allow login_pgm tuna_auth_runtime_t (sock_file (getattr write)))
+; connect() also needs connectto on the listening socket, whose type is not the
+; file's. systemd listens, and gives the socket the domain that the service will
+; run in: init_t runs /usr/libexec/tuna-idbroker (bin_t) in unconfined_service_t.
+; Seen on Fedora 45: without this rule sshd_session_t is denied connectto on that.
+; This allows connections to the sockets of other unconfined services too, where
+; the type of the socket file permits them. It ends when the broker has a domain
+; of its own; then this rule must name that one.
+(allow login_pgm unconfined_service_t (unix_stream_socket (connectto)))

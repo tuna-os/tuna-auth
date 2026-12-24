@@ -43,7 +43,6 @@ bad() { # NAME WHY [OUTPUT]
   echo "FAIL $1 ($2)" | tee -a "$RESULTS"
   [ -z "${3:-}" ] || printf '%s\n' "$3" | sed 's/^/     /'
 }
-known() { echo "KNOWN $1" | tee -a "$RESULTS"; } # a known failure, still as expected
 check() { # NAME EXPECT(0|1) INPUT ARGS...
   local name=$1 want=$2 input=$3; shift 3
   local out rc
@@ -74,6 +73,9 @@ phase "install the broker"
   install -m 0644 /t/dist/systemd/tuna-idbroker.service /t/dist/systemd/tuna-idbroker-pam.socket /etc/systemd/system/ &&
   install -D -m 0644 /t/dist/sysusers.d/tuna-idbroker.conf /usr/lib/sysusers.d/tuna-idbroker.conf &&
   mkdir -p /etc/tuna/auth.d && systemd-sysusers tuna-idbroker.conf; } || die "cannot install the broker"
+# Before the socket unit's first start, so that systemd labels what it creates.
+timeout -k 10 120 semodule -i /t/dist/selinux/tuna-auth.cil >"$RUN/semodule.log" 2>&1 ||
+  { cat "$RUN/semodule.log"; die "cannot load the SELinux module (or not within 120 s)"; }
 provider_owns() { # DOMAIN
   cat >/etc/tuna/auth.d/home.toml <<TOML
 [[provider]]
@@ -194,6 +196,11 @@ systemctl reset-failed tuna-idbroker.service tuna-idbroker-pam.socket
 out=$(timeout 60 systemctl start tuna-idbroker-pam.socket tuna-idbroker.service 2>&1); rc=$?
 if [ "$rc" -eq 0 ] && systemctl is-active -q tuna-idbroker.service; then ok "C5: systemd: with another domain the broker starts"
 else bad "C5: systemd: with another domain the broker starts" "exit $rc" "$out"$'\n'"$(broker_journal)"; fi
+for path in /run/tuna-auth /run/tuna-auth/pam.sock; do
+  context=$(stat -c %C "$path" 2>&1)
+  if [[ $context == *:tuna_auth_runtime_t:* ]]; then ok "SELinux: $path has the module's type"
+  else bad "SELinux: $path has the module's type" "$context"; fi
+done
 resolves "C5: aduser still resolves beside the broker"
 
 # ---- C1: ssh, through the packaged unit, sshd_config and PAM file.
@@ -244,21 +251,15 @@ else bad "C1: ssh, Fedora's PAM file: aduser, wrong password" "exit $SSH_RC" "st
 ssh_accepted "C1: ssh, Fedora's PAM file: aduser logs in" "$ADUSER" "$ADUSER_PW"
 ssh_accepted "C1: ssh, Fedora's PAM file: local user logs in" bob "local pw"
 name="C1: ssh: tuna-idbroker answered UserUnknown for aduser"
-# Fedora's SELinux policy does not let sshd look at the broker's socket, which
-# pam_tuna does before it connects. pam_tuna then answers "unavailable", and the
-# stack goes on to pam_sss. While this is set, exactly that is expected. Once
-# sshd reaches the broker the run fails: then make this empty, and the check
-# proper counts.
-SSH_BLOCKED_BY='avc: +denied +\{ getattr \} .* path="/run/tuna-auth/pam\.sock" .*:sshd_session_t:.*:var_run_t:.* tclass=sock_file'
-if in_journal "$aduser_unknown" "$cursor"; then
-  if [ -z "$SSH_BLOCKED_BY" ]; then ok "$name"
-  else bad "$name" "it did, so SELinux no longer blocks it: empty SSH_BLOCKED_BY in sssd-ad-vm-guest.sh"; fi
+# sshd is confined, unlike pamtester above: this needs dist/selinux. Without the
+# broker's answer the logins above work all the same, through pam_sss.
+if in_journal "$aduser_unknown" "$cursor"; then ok "$name"
 else
-  denial=''
-  [ -z "$SSH_BLOCKED_BY" ] || denial=$(timeout 20 ausearch --input-logs -m AVC -ts boot 2>/dev/null | grep -E "$SSH_BLOCKED_BY" | tail -n 1)
-  if [ -n "$denial" ]; then known "$name: SELinux keeps sshd from the broker's socket"; printf '     %s\n' "$denial"
-  else bad "$name" "not in its journal, and not the known SELinux denial" "$(broker_journal)"; fi
+  denials=$(timeout 20 ausearch --input-logs -m AVC -ts boot 2>/dev/null | grep -E 'tuna[-_]auth')
+  bad "$name" "not in its journal" "AVC denials: ${denials:-none for tuna-auth}"$'\n'"$(broker_journal)"
 fi
+mode=$(getenforce)
+if [ "$mode" = Enforcing ]; then ok "SELinux is still enforcing"; else bad "SELinux is still enforcing" "$mode"; fi
 
 phase "done"
 ! grep -q '^FAIL' "$RESULTS"

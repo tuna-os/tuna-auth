@@ -203,7 +203,8 @@ address of its container for its traffic to the DC.
 In the guest, `tests/container/sssd-ad-vm-guest.sh` joins the domain with `adcli`,
 selects authselect's `sssd` profile, upgrades `c-ares` (with the image's 1.34.8, SSSD
 rejects the DC's DNS answers), starts `sssd.service`, and installs the real
-`tuna-idbroker` with its shipped units. SELinux stays enforcing. It covers:
+`tuna-idbroker` with its shipped units and its SELinux module
+([dist/selinux](../dist/selinux/README.md)). SELinux stays enforcing. It covers:
 
 - C5: with a provider for `ad.tunatest.lan`, `systemctl start
   tuna-idbroker.service` is refused, the journal names the domain as also owned by
@@ -215,17 +216,19 @@ rejects the DC's DNS answers), starts `sssd.service`, and installs the real
   `pam_selinux`, `pam_loginuid`, `pam_nologin` and the session lines are Fedora's.
   `aduser` logs in with a password and `id -un` prints the full name, a wrong
   password gets `Permission denied`, and `bob` logs in.
-- C1, broker: the journal shows `UserUnknown` for `aduser` when pamtester asks. For
-  ssh it is **not** so: see below.
+- C1, broker: the journal shows `UserUnknown` for `aduser` when pamtester asks, and
+  when sshd does.
+- SELinux: `/run/tuna-auth` and `pam.sock` have the type `tuna_auth_runtime_t`.
 
-**Finding: SELinux keeps sshd from the broker.** Fedora 45's policy does not know the
-broker. Its socket `/run/tuna-auth/pam.sock` has the general label `var_run_t`, and
-`sshd_session_t` may not even `getattr` that, which `pam_tuna` does before it connects.
-`pam_tuna` then answers "unavailable", and the stack goes on to `pam_sss`: directory and
-local users log in, but a user of the broker could not log in through ssh. A fix needs
-SELinux policy for the broker, and must allow the connection too, not only `getattr`.
-The run reports the check as `KNOWN` with the denial, and fails once sshd reaches the
-broker; then `SSH_BLOCKED_BY` in `sssd-ad-vm-guest.sh` is to be emptied.
+**SELinux needs the module.** With Fedora 45's policy alone, the broker's socket has
+the general label `var_run_t`, and `sshd_session_t` may not even `getattr` that.
+`pam_tuna` then answers "unavailable", and the stack goes on to `pam_sss`: directory
+and local users log in, but a user of the broker could not log in through ssh.
+`dist/selinux/tuna-auth.cil` gives the directory and the socket their own type, and
+lets the policy's login programs (`login_pgm`: sshd, `login`, GDM) look at them and
+connect. If sshd does not reach the broker, the run fails and prints the denials.
+Still open: only ssh is tested with it, not `login` or GDM; `tuna-idbroker` itself is
+not confined; and no package or image installs the module yet.
 
 It does not cover a GDM, greeter or console login, a FreeIPA client, an image that
 ships the packages (Ohio), `realm join`, home directories, or a reboot. ssh is
@@ -651,7 +654,7 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh logins on a joined Fedora VM, with Fedora's own sshd unit and PAM file (`SSSD with Samba AD (VM)`); SELinux keeps sshd from the broker there, reported as `KNOWN`. No GDM or greeter login, no `agetty`, no other login on a VM, no live run |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh logins on a joined Fedora VM, with Fedora's own sshd unit and PAM file, SELinux enforcing and the module of `dist/selinux`; `tuna-idbroker` answers there too (`SSSD with Samba AD (VM)`). No GDM or greeter login, no `agetty`, no other login on a VM, no live run |
 | C2 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | Both: measured with `tuna-idbroker`, which has no sign-in backend yet; measure again when one lands. No live run |
 | C3 | covered in CI: `SSSD with FreeIPA (containers)` | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: `tuna-idbroker` stopped, killed, and unable to start. A broker that hangs or hangs up fails closed by design. No live run |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
