@@ -1,6 +1,7 @@
 //! Shared OAuth 2.0 client authentication and HTTP form/Basic encoding.
 
 use std::fmt;
+use zeroize::Zeroizing;
 
 /// How the client authenticates to an OAuth 2.0 endpoint.
 #[derive(Clone, PartialEq, Eq)]
@@ -10,7 +11,7 @@ pub enum ClientAuth {
     /// Confidential client: HTTP Basic.
     Basic {
         client_id: String,
-        client_secret: String,
+        client_secret: Zeroizing<String>,
     },
 }
 
@@ -33,15 +34,18 @@ impl fmt::Debug for ClientAuth {
 impl ClientAuth {
     /// The `Authorization` header value, for confidential clients (RFC 6749 2.3.1:
     /// id and secret are form-urlencoded before Basic encoding).
-    pub(crate) fn authorization_header(&self) -> Option<String> {
+    pub(crate) fn authorization_header(&self) -> Option<Zeroizing<String>> {
         match self {
             Self::Public { .. } => None,
             Self::Basic {
                 client_id,
                 client_secret,
             } => {
-                let cred = format!("{}:{}", form_encode(client_id), form_encode(client_secret));
-                Some(format!("Basic {}", base64(cred.as_bytes())))
+                let id = form_encode(client_id);
+                let secret = Zeroizing::new(form_encode(client_secret));
+                let cred = Zeroizing::new([id.as_str(), ":", secret.as_str()].concat());
+                let encoded = Zeroizing::new(base64(cred.as_bytes()));
+                Some(Zeroizing::new(["Basic ", encoded.as_str()].concat()))
             }
         }
     }
@@ -57,14 +61,20 @@ impl ClientAuth {
 
 /// application/x-www-form-urlencoded encoding (space becomes `+`).
 pub(crate) fn form_encode(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    // Sized for the worst case: growing would leave an unwiped copy behind.
+    let mut o = String::with_capacity(s.len() * 3);
     for b in s.bytes() {
         match b {
             b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'.' | b'_' | b'~' => {
                 o.push(b as char)
             }
             b' ' => o.push('+'),
-            _ => o.push_str(&format!("%{b:02X}")),
+            _ => {
+                o.push('%');
+                o.push(HEX[usize::from(b >> 4)] as char);
+                o.push(HEX[usize::from(b & 15)] as char);
+            }
         }
     }
     o
@@ -72,7 +82,7 @@ pub(crate) fn form_encode(s: &str) -> String {
 
 pub(crate) fn base64(data: &[u8]) -> String {
     const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut o = String::new();
+    let mut o = String::with_capacity(data.len().div_ceil(3) * 4);
     for c in data.chunks(3) {
         let n = (u32::from(c[0]) << 16)
             | (u32::from(*c.get(1).unwrap_or(&0)) << 8)

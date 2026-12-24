@@ -13,6 +13,7 @@ tuna-auth-proto.workspace = true
 tuna-auth-selection = { path = "../tuna-auth-selection", version = "0.1.0" }
 tuna-auth-deviceflow = { path = "../tuna-auth-deviceflow", version = "0.1.0" }
 tuna-auth-offline = { path = "../tuna-auth-offline", version = "0.1.0" }
+zeroize.workspace = true
 
 [lints]
 workspace = true

@@ -5,6 +5,7 @@ use crate::json::{self, Value};
 use crate::oauth::ClientAuth;
 use std::fmt;
 use std::time::{SystemTime, UNIX_EPOCH};
+use zeroize::Zeroizing;
 
 /// JSON body registering this machine as its own OAuth client.
 pub fn registration_request(hostname: &str) -> String {
@@ -23,16 +24,18 @@ pub fn registration_request(hostname: &str) -> String {
 #[derive(Clone, PartialEq, Eq)]
 pub struct ClientRegistration {
     pub client_id: String,
-    pub client_secret: Option<String>,
+    pub client_secret: Option<Zeroizing<String>>,
     /// Seconds since the Unix epoch; `0` or absent means the secret never expires.
     pub client_secret_expires_at: u64,
-    pub registration_access_token: Option<String>,
+    pub registration_access_token: Option<Zeroizing<String>>,
     pub registration_client_uri: Option<String>,
 }
 
 impl fmt::Debug for ClientRegistration {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        let red = |o: &Option<String>| o.as_ref().map(|_| "<redacted>");
+        fn red<T>(o: &Option<T>) -> Option<&'static str> {
+            o.as_ref().map(|_| "<redacted>")
+        }
         f.debug_struct("ClientRegistration")
             .field("client_id", &self.client_id)
             .field("client_secret", &red(&self.client_secret))
@@ -58,10 +61,10 @@ impl ClientRegistration {
     /// Client authentication credentials derived from this registration
     /// (confidential when a non-empty `client_secret` was issued, otherwise public).
     pub fn client_auth(&self) -> ClientAuth {
-        match self.client_secret.as_deref().filter(|s| !s.is_empty()) {
+        match self.client_secret.as_ref().filter(|s| !s.is_empty()) {
             Some(secret) => ClientAuth::Basic {
                 client_id: self.client_id.clone(),
-                client_secret: secret.to_owned(),
+                client_secret: secret.clone(),
             },
             None => ClientAuth::Public {
                 client_id: self.client_id.clone(),
@@ -109,14 +112,14 @@ fn stored_str(v: &Value, key: &'static str) -> Result<Option<String>, StoredRegi
     json::opt_str(v, key).map_err(|_| StoredRegistrationError::WrongType(key))
 }
 
-fn push_opt(out: &mut String, key: &str, val: &Option<String>) {
+fn push_opt(out: &mut String, key: &str, val: Option<&str>) {
     out.push_str(",\"");
     out.push_str(key);
     out.push_str("\":");
     match val {
         Some(s) => {
             out.push('"');
-            out.push_str(&json::escape(s));
+            out.push_str(&Zeroizing::new(json::escape(s)));
             out.push('"');
         }
         None => out.push_str("null"),
@@ -127,27 +130,27 @@ impl ClientRegistration {
     /// Serialises this registration, bound to `issuer`, as a versioned JSON
     /// record. The output contains secrets: the broker must write it
     /// atomically with mode 0600.
-    pub fn to_stored(&self, issuer: &str) -> String {
-        let mut out = format!(
+    pub fn to_stored(&self, issuer: &str) -> Zeroizing<String> {
+        let head = format!(
             "{{\"version\":{STORED_VERSION},\"issuer\":\"{}\",\"client_id\":\"{}\"",
             json::escape(issuer),
             json::escape(&self.client_id)
         );
-        push_opt(&mut out, "client_secret", &self.client_secret);
+        let secret = self.client_secret.as_ref().map(|s| s.as_str());
+        let token = self.registration_access_token.as_ref().map(|s| s.as_str());
+        let uri = self.registration_client_uri.as_deref();
+        // Sized for the worst case (every byte a `\u00XX` escape, plus the
+        // field names): growing would leave an unwiped copy behind.
+        let values: usize = [secret, token, uri].iter().flatten().map(|s| s.len()).sum();
+        let mut out = Zeroizing::new(String::with_capacity(head.len() + 6 * values + 192));
+        out.push_str(&head);
+        push_opt(&mut out, "client_secret", secret);
         out.push_str(&format!(
             ",\"client_secret_expires_at\":{}",
             self.client_secret_expires_at
         ));
-        push_opt(
-            &mut out,
-            "registration_access_token",
-            &self.registration_access_token,
-        );
-        push_opt(
-            &mut out,
-            "registration_client_uri",
-            &self.registration_client_uri,
-        );
+        push_opt(&mut out, "registration_access_token", token);
+        push_opt(&mut out, "registration_client_uri", uri);
         out.push('}');
         out
     }
@@ -179,9 +182,10 @@ impl ClientRegistration {
             .unwrap_or(0);
         Ok(Self {
             client_id,
-            client_secret: stored_str(&v, "client_secret")?,
+            client_secret: stored_str(&v, "client_secret")?.map(Zeroizing::new),
             client_secret_expires_at: expires,
-            registration_access_token: stored_str(&v, "registration_access_token")?,
+            registration_access_token: stored_str(&v, "registration_access_token")?
+                .map(Zeroizing::new),
             registration_client_uri: stored_str(&v, "registration_client_uri")?,
         })
     }
@@ -236,9 +240,9 @@ pub fn parse_registration_response(
         .unwrap_or(0);
     Ok(ClientRegistration {
         client_id,
-        client_secret: opt_str(&v, "client_secret")?,
+        client_secret: opt_str(&v, "client_secret")?.map(Zeroizing::new),
         client_secret_expires_at: expires,
-        registration_access_token: opt_str(&v, "registration_access_token")?,
+        registration_access_token: opt_str(&v, "registration_access_token")?.map(Zeroizing::new),
         registration_client_uri: opt_str(&v, "registration_client_uri")?,
     })
 }
@@ -301,9 +305,12 @@ mod tests {
             "registration_access_token":"t","registration_client_uri":"https://idp/c/abc"}"#;
         for status in [200, 201] {
             let r = parse_registration_response(status, body).unwrap();
-            assert_eq!(r.client_secret.as_deref(), Some("s"));
+            assert_eq!(r.client_secret.as_ref().map(|s| s.as_str()), Some("s"));
             assert_eq!(r.client_secret_expires_at, 1_700_000_000);
-            assert_eq!(r.registration_access_token.as_deref(), Some("t"));
+            assert_eq!(
+                r.registration_access_token.as_ref().map(|s| s.as_str()),
+                Some("t")
+            );
             assert_eq!(
                 r.registration_client_uri.as_deref(),
                 Some("https://idp/c/abc")
@@ -434,7 +441,7 @@ mod tests {
             basic.client_auth(),
             ClientAuth::Basic {
                 client_id: "a".into(),
-                client_secret: "s".into(),
+                client_secret: Zeroizing::new("s".into()),
             }
         );
     }
@@ -454,9 +461,9 @@ mod tests {
     fn full() -> ClientRegistration {
         ClientRegistration {
             client_id: "id".into(),
-            client_secret: Some("hunter2".into()),
+            client_secret: Some(Zeroizing::new("hunter2".into())),
             client_secret_expires_at: 1_700_000_000,
-            registration_access_token: Some("tok123".into()),
+            registration_access_token: Some(Zeroizing::new("tok123".into())),
             registration_client_uri: Some("https://idp/c/id".into()),
         }
     }
@@ -485,9 +492,9 @@ mod tests {
         let nasty = "a\"b\\c\u{1}\n\t\u{7f} é😀\"}{";
         let r = ClientRegistration {
             client_id: nasty.into(),
-            client_secret: Some(nasty.into()),
+            client_secret: Some(Zeroizing::new(nasty.into())),
             client_secret_expires_at: 5,
-            registration_access_token: Some(nasty.into()),
+            registration_access_token: Some(Zeroizing::new(nasty.into())),
             registration_client_uri: Some(nasty.into()),
         };
         let s = r.to_stored(nasty);
@@ -555,7 +562,7 @@ mod tests {
             ok.replace("\"client_id\":\"id\"", "\"client_id\":\"\""),
             ok.replace("1700000000", "\"x\""),
             ok.replace("\"tok123\"", "5"),
-            ok.clone() + " trailing",
+            ok.to_string() + " trailing",
         ];
         for b in bad {
             let err = ClientRegistration::from_stored(&b, ISS).unwrap_err();
