@@ -109,6 +109,9 @@ phase "install the broker"
 # Before the socket unit's first start, so that systemd labels what it creates.
 timeout -k 10 120 semodule -i /t/dist/selinux/tuna-auth.cil >"$RUN/semodule.log" 2>&1 ||
   { cat "$RUN/semodule.log"; die "cannot load the SELinux module (or not within 120 s)"; }
+# Installed before the module, so it still has bin_t. Without the label the broker
+# would run in unconfined_service_t, which login programs may not connect to.
+restorecon -F /usr/libexec/tuna-idbroker || die "cannot label the broker"
 provider_owns() { # DOMAIN
   cat >/etc/tuna/auth.d/home.toml <<TOML
 [[provider]]
@@ -290,6 +293,37 @@ for path in /run/tuna-auth /run/tuna-auth/pam.sock; do
   if [[ $context == *:tuna_auth_runtime_t:* ]]; then ok "SELinux: $path has the module's type"
   else bad "SELinux: $path has the module's type" "$context"; fi
 done
+context=$(ps -o label= -C tuna-idbroker 2>&1)
+if [[ $context == *:tuna_idbroker_t:* ]]; then ok "SELinux: the broker runs in its own domain"
+else bad "SELinux: the broker runs in its own domain" "$context"; fi
+# Asks the loaded policy. xdm_t is left out of the refusal: Fedora's own policy
+# lets it connect to unconfined services.
+may() { # SOURCE_DOMAIN TARGET_CONTEXT CLASS PERMISSION
+  selinux_check_access "system_u:system_r:$1:s0" "$2" "$3" "$4" >/dev/null 2>&1
+}
+connectto() { # SOURCE_DOMAIN TARGET_DOMAIN
+  may "$1" "system_u:system_r:$2:s0" unix_stream_socket connectto
+}
+for domain in sshd_session_t local_login_t; do
+  if connectto "$domain" tuna_idbroker_t; then ok "SELinux: $domain may connect to the broker"
+  else bad "SELinux: $domain may connect to the broker" "refused"; fi
+  if connectto "$domain" unconfined_service_t; then bad "SELinux: $domain may not connect to unconfined services" "allowed"
+  else ok "SELinux: $domain may not connect to unconfined services"; fi
+done
+# sd_notify connects its datagram socket before it sends, and main.rs ignores the
+# error. --check-config follows a symlinked sssd.conf or conf.d snippet.
+if may tuna_idbroker_t system_u:system_r:tuna_idbroker_t:s0 unix_dgram_socket connect; then ok "SELinux: the broker may connect its notify socket"
+else bad "SELinux: the broker may connect its notify socket" "refused"; fi
+# On Fedora 45 the socket of systemd that receives READY=1 is labelled kernel_t.
+if may tuna_idbroker_t system_u:system_r:kernel_t:s0 unix_dgram_socket sendto; then ok "SELinux: the broker may send to systemd's notify socket"
+else bad "SELinux: the broker may send to systemd's notify socket" "refused"; fi
+# The broker's work on the socket that systemd passes in, and on what it accepts.
+for permission in accept getattr getopt setopt read write shutdown; do
+  if may tuna_idbroker_t system_u:system_r:tuna_idbroker_t:s0 unix_stream_socket "$permission"; then ok "SELinux: the broker may $permission on its PAM socket"
+  else bad "SELinux: the broker may $permission on its PAM socket" "refused"; fi
+done
+if may tuna_idbroker_t system_u:object_r:sssd_conf_t:s0 lnk_file read; then ok "SELinux: the broker may follow links in /etc/sssd"
+else bad "SELinux: the broker may follow links in /etc/sssd" "refused"; fi
 resolves "C5: $NAME still resolves beside the broker"
 
 # ---- C1: ssh, through the packaged unit, sshd_config and PAM file.

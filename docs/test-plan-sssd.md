@@ -236,7 +236,9 @@ rejects the DC's DNS answers), starts `sssd.service`, and installs the real
   desktop session does after that, or whether it stays up.
 - C1, broker: the journal shows `UserUnknown` for `aduser` when pamtester asks, when
   sshd does, when `login` does, and when GDM does.
-- SELinux: `/run/tuna-auth` and `pam.sock` have the type `tuna_auth_runtime_t`.
+- SELinux: `/run/tuna-auth` and `pam.sock` have the type `tuna_auth_runtime_t`, the
+  broker runs in `tuna_idbroker_t`, and sshd and `login` may connect to that domain
+  and not to `unconfined_service_t`.
 
 **SELinux needs the module.** With Fedora 45's policy alone, the broker's socket has
 the general label `var_run_t`, and neither `sshd_session_t` nor `local_login_t`
@@ -245,9 +247,9 @@ stack goes on to `pam_sss`: directory and local users log in, but a user of the 
 could not log in through ssh or at a console.
 `dist/selinux/tuna-auth.cil` gives the directory and the socket their own type, and
 lets the policy's login programs (`login_pgm`: sshd, `login`, GDM) look at them and
-connect. If sshd, `login` or GDM does not reach the broker, the run fails and prints the
-denials. Still open: `tuna-idbroker` itself is not confined, and no package or image
-installs the module yet.
+connect. It also runs `tuna-idbroker` in a domain of its own. If sshd, `login` or GDM
+does not reach the broker, the run fails and prints the denials. Still open: no package
+or image installs the module yet.
 
 It does not cover tuna-greeter, GDM's `gdm-switchable-auth` or JSON prompts, a
 desktop session in use, a FreeIPA client, an image that ships the packages (Ohio),

@@ -32,6 +32,8 @@
 # seconds.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# shellcheck source=tests/container/sssd-vm-summary.sh
+. tests/container/sssd-vm-summary.sh
 TARGET=${1:-${CARGO_TARGET_DIR:-target}}
 IMAGE=${SSSDTEST_IMAGE:-quay.io/fedora/fedora:45}
 ENGINE=$(command -v podman || command -v docker) || { echo "needs podman or docker" >&2; exit 2; }
@@ -68,6 +70,7 @@ cleanup() {
   if [ "$rc" -ne 0 ]; then
     echo "--- domain controller log"
     engine 20 logs --tail 200 "$dc" 2>&1 || true
+    vm_summary "$work/client.log" "$work" || true
   fi
   engine 40 rm -f "$client" "$dc" >/dev/null || true
   engine 20 network rm "$net" >/dev/null || true
@@ -181,7 +184,7 @@ if [ "$CLIENT" = vm ]; then
   # Limits: as for the container below.
   rc=0
   engine $((CLIENT_LIMIT + 30)) run --name "$client" --network "$net" --device "$KVM:/dev/kvm" -v "$work:/t:ro,z" \
-    "$IMAGE" bash /t/sssd-vm.sh ad "$dc_ip" "$CLIENT_LIMIT" || rc=$?
+    "$IMAGE" bash /t/sssd-vm.sh ad "$dc_ip" "$CLIENT_LIMIT" 2>&1 | tee "$work/client.log" || rc=$?
   case $rc in 124 | 137) echo "the client did not finish within its limit" >&2; rc=2 ;; esac
   exit "$rc"
 fi
