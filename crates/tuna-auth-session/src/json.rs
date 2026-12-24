@@ -1,5 +1,7 @@
 //! Minimal JSON parser (no dependencies), enough for OAuth endpoint replies.
 
+use zeroize::Zeroize;
+
 const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -10,6 +12,15 @@ pub(crate) enum Value {
     Str(String),
     Arr(Vec<Value>),
     Obj(Vec<(String, Value)>),
+}
+
+/// Replies hold tokens and client secrets; strings are wiped on drop.
+impl Drop for Value {
+    fn drop(&mut self) {
+        if let Value::Str(s) = self {
+            s.zeroize();
+        }
+    }
 }
 
 impl Value {
@@ -189,9 +200,24 @@ impl Parser<'_> {
         u32::from_str_radix(s, 16).map_err(|e| e.to_string())
     }
 
+    /// Bytes up to the closing quote, at least the decoded length.
+    fn string_len(&self) -> usize {
+        let rest = &self.b[self.i..];
+        let mut n = 0;
+        while let Some(&c) = rest.get(n) {
+            match c {
+                b'"' => break,
+                b'\\' => n += 2,
+                _ => n += 1,
+            }
+        }
+        n.min(rest.len())
+    }
+
     fn string(&mut self) -> Result<String, String> {
         self.eat(b'"')?;
-        let mut out: Vec<u8> = Vec::new();
+        // Sized up front: growing would leave unwiped copies of a secret.
+        let mut out: Vec<u8> = Vec::with_capacity(self.string_len());
         loop {
             let c = *self.b.get(self.i).ok_or("unterminated string")?;
             self.i += 1;

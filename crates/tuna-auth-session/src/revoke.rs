@@ -4,6 +4,7 @@
 use crate::json;
 use crate::oauth::form_encode;
 use std::fmt;
+use zeroize::Zeroizing;
 
 pub use crate::oauth::ClientAuth;
 
@@ -26,7 +27,7 @@ impl TokenTypeHint {
 /// An RFC 7009 revocation request.
 #[derive(Clone, PartialEq, Eq)]
 pub struct RevocationRequest {
-    pub token: String,
+    pub token: Zeroizing<String>,
     pub token_type_hint: TokenTypeHint,
     pub client: ClientAuth,
 }
@@ -43,19 +44,16 @@ impl fmt::Debug for RevocationRequest {
 
 impl RevocationRequest {
     /// The form body. `client_id` appears only for a public client.
-    pub fn form_body(&self) -> String {
-        let mut b = format!(
-            "token={}&token_type_hint={}",
-            form_encode(&self.token),
-            self.token_type_hint.as_str()
-        );
-        self.client.append_public_client_id(&mut b);
-        b
+    pub fn form_body(&self) -> Zeroizing<String> {
+        let token = Zeroizing::new(form_encode(&self.token));
+        let mut rest = format!("&token_type_hint={}", self.token_type_hint.as_str());
+        self.client.append_public_client_id(&mut rest);
+        Zeroizing::new(["token=", token.as_str(), &rest].concat())
     }
 
     /// The `Authorization` header value, for confidential clients (RFC 6749 2.3.1:
     /// id and secret are form-urlencoded before Basic encoding).
-    pub fn authorization_header(&self) -> Option<String> {
+    pub fn authorization_header(&self) -> Option<Zeroizing<String>> {
         self.client.authorization_header()
     }
 }
@@ -98,7 +96,7 @@ mod tests {
 
     fn req(client: ClientAuth) -> RevocationRequest {
         RevocationRequest {
-            token: "a b&c=d/é+%".into(),
+            token: Zeroizing::new("a b&c=d/é+%".into()),
             token_type_hint: TokenTypeHint::RefreshToken,
             client,
         }
@@ -113,7 +111,7 @@ mod tests {
     #[test]
     fn form_encodes_reserved_characters() {
         assert_eq!(
-            req(public()).form_body(),
+            req(public()).form_body().as_str(),
             "token=a+b%26c%3Dd%2F%C3%A9%2B%25&token_type_hint=refresh_token&client_id=tuna+one"
         );
     }
@@ -122,7 +120,7 @@ mod tests {
     fn client_id_only_in_body_for_public() {
         let basic = ClientAuth::Basic {
             client_id: "id".into(),
-            client_secret: "s".into(),
+            client_secret: Zeroizing::new("s".into()),
         };
         let r = req(basic);
         assert!(!r.form_body().contains("client_id"));
@@ -140,10 +138,13 @@ mod tests {
     fn basic_header_encodes_colon_in_secret() {
         let r = req(ClientAuth::Basic {
             client_id: "id".into(),
-            client_secret: "se:cret".into(),
+            client_secret: Zeroizing::new("se:cret".into()),
         });
         // base64("id:se%3Acret")
-        assert_eq!(r.authorization_header().unwrap(), "Basic aWQ6c2UlM0FjcmV0");
+        assert_eq!(
+            r.authorization_header().unwrap().as_str(),
+            "Basic aWQ6c2UlM0FjcmV0"
+        );
     }
 
     #[test]
@@ -173,7 +174,7 @@ mod tests {
     fn debug_redacts_secrets() {
         let r = req(ClientAuth::Basic {
             client_id: "id".into(),
-            client_secret: "hunter2".into(),
+            client_secret: Zeroizing::new("hunter2".into()),
         });
         let d = format!("{r:?}");
         assert!(!d.contains("hunter2"));

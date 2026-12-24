@@ -105,8 +105,11 @@ systemd themselves.
    per transaction, a read timeout per frame (default 900 s for device-code
    polling), strict decoding (no trailing bytes, no unknown kinds, flags or
    enum values, no NUL bytes, UTF-8 where text).
-5. **Secrets are wiped.** Replies are held in zeroizing buffers in Rust;
-   C strings the application allocated are zeroed before `free`.
+5. **Secrets are wiped.** Replies, device codes, OAuth tokens and client
+   secrets are held in zeroizing buffers in Rust, Argon2 working memory is
+   wiped after each hash, and C strings the application allocated are zeroed
+   before `free`. This is best effort: copies made inside a JSON parser or
+   by the compiler are not all reachable.
 6. **`unsafe` is confined.** `#![forbid(unsafe_code)]` in every crate
    except `pam_tuna`, where only `src/ffi.rs` may use it, with a `SAFETY`
    comment on every block (enforced by clippy).

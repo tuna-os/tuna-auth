@@ -8,6 +8,7 @@ use std::time::{Duration, SystemTime};
 
 use serde_json::Value;
 use tuna_auth_selection::Mechanism;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Largest accepted JSON body.
 pub const MAX_BODY_LEN: usize = 16 * 1024;
@@ -47,7 +48,7 @@ impl std::error::Error for Error {}
 /// A parsed RFC 8628 §3.2 device authorization response.
 #[derive(Clone, PartialEq, Eq)]
 pub struct DeviceAuthorization {
-    device_code: String,
+    device_code: Zeroizing<String>,
     user_code: String,
     verification_uri: String,
     verification_uri_complete: Option<String>,
@@ -101,12 +102,30 @@ impl DeviceAuthorization {
     }
 }
 
-fn parse_object(body: &[u8]) -> Result<serde_json::Map<String, Value>, Error> {
+/// A parsed reply whose strings are wiped on drop: it holds the device code
+/// or the tokens.
+struct Wiped(serde_json::Map<String, Value>);
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        fn wipe(v: &mut Value) {
+            match v {
+                Value::String(s) => s.zeroize(),
+                Value::Array(a) => a.iter_mut().for_each(wipe),
+                Value::Object(o) => o.values_mut().for_each(wipe),
+                _ => {}
+            }
+        }
+        self.0.values_mut().for_each(wipe);
+    }
+}
+
+fn parse_object(body: &[u8]) -> Result<Wiped, Error> {
     if body.len() > MAX_BODY_LEN {
         return Err(Error::TooLarge);
     }
     match serde_json::from_slice(body) {
-        Ok(Value::Object(m)) => Ok(m),
+        Ok(Value::Object(m)) => Ok(Wiped(m)),
         _ => Err(Error::Malformed),
     }
 }
@@ -126,10 +145,15 @@ fn is_https(u: &str) -> bool {
 
 /// Parse an RFC 8628 §3.2 response. Never panics.
 pub fn parse_device_authorization(body: &[u8]) -> Result<DeviceAuthorization, Error> {
-    let m = parse_object(body)?;
-    let device_code = req_str(&m, "device_code")?;
-    let user_code = req_str(&m, "user_code")?;
-    let verification_uri = req_str(&m, "verification_uri")?;
+    let mut reply = parse_object(body)?;
+    // Moved out of the tree, not cloned, so that there is one copy to wipe.
+    let device_code = match reply.0.get_mut("device_code") {
+        Some(Value::String(s)) if !s.is_empty() => Zeroizing::new(std::mem::take(s)),
+        _ => return Err(Error::BadField("device_code")),
+    };
+    let m = &reply.0;
+    let user_code = req_str(m, "user_code")?;
+    let verification_uri = req_str(m, "verification_uri")?;
     let expires_in = match m.get("expires_in").and_then(Value::as_u64) {
         Some(n) if n > 0 => u32::try_from(n).map_err(|_| Error::BadField("expires_in"))?,
         _ => return Err(Error::BadField("expires_in")),
@@ -168,9 +192,9 @@ pub enum PollOutcome {
     /// The user approved. Tokens are unvalidated.
     Token {
         /// Raw access token.
-        access_token: String,
+        access_token: Zeroizing<String>,
         /// Raw ID token, if sent.
-        id_token: Option<String>,
+        id_token: Option<Zeroizing<String>>,
     },
     /// The user denied the request.
     Denied,
@@ -255,10 +279,11 @@ impl Poller {
     }
 
     fn classify(&mut self, body: &[u8]) -> PollOutcome {
-        let m = match parse_object(body) {
-            Ok(m) => m,
+        let mut reply = match parse_object(body) {
+            Ok(reply) => reply,
             Err(e) => return PollOutcome::Failed(e.to_string()),
         };
+        let m = &mut reply.0;
         if let Some(err) = m.get("error") {
             return match err.as_str() {
                 Some("authorization_pending") => PollOutcome::Pending,
@@ -275,15 +300,16 @@ impl Poller {
                 None => PollOutcome::Failed("invalid error field".into()),
             };
         }
-        match m.get("access_token") {
-            Some(Value::String(t)) if !t.is_empty() => PollOutcome::Token {
-                access_token: t.clone(),
-                id_token: match m.get("id_token") {
-                    Some(Value::String(s)) if !s.is_empty() => Some(s.clone()),
-                    _ => None,
-                },
+        let mut take = |k| match m.get_mut(k) {
+            Some(Value::String(s)) if !s.is_empty() => Some(Zeroizing::new(std::mem::take(s))),
+            _ => None,
+        };
+        match take("access_token") {
+            Some(access_token) => PollOutcome::Token {
+                access_token,
+                id_token: take("id_token"),
             },
-            _ => PollOutcome::Failed("missing access_token".into()),
+            None => PollOutcome::Failed("missing access_token".into()),
         }
     }
 }
@@ -441,6 +467,24 @@ mod tests {
     }
 
     #[test]
+    fn device_code_and_tokens_are_wiped_on_drop() {
+        fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let a = parse_device_authorization(GOOD.as_bytes()).unwrap();
+        wiped(&a.device_code);
+        let ok = br#"{"access_token":"at","id_token":"idt"}"#;
+        match poller("").on_token_response(t(5), ok) {
+            PollOutcome::Token {
+                access_token,
+                id_token,
+            } => {
+                wiped(&access_token);
+                wiped(&id_token.unwrap());
+            }
+            other => panic!("not a token: {other:?}"),
+        }
+    }
+
+    #[test]
     fn success_and_malformed() {
         let mut p = poller("");
         let ok = br#"{"access_token":"at","id_token":"idt","token_type":"Bearer"}"#;
@@ -448,8 +492,8 @@ mod tests {
         assert_eq!(
             out,
             PollOutcome::Token {
-                access_token: "at".into(),
-                id_token: Some("idt".into())
+                access_token: Zeroizing::new("at".into()),
+                id_token: Some(Zeroizing::new("idt".into()))
             }
         );
         assert!(!format!("{out:?}").contains("at"));

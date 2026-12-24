@@ -15,15 +15,14 @@
 //! Argon2id v19 with parameters at or above the [`Floor`] is accepted.
 //!
 //! Secrets are only ever borrowed; this crate makes no copy of them that
-//! would need wiping. The Argon2 working memory is NOT guaranteed to be
-//! wiped: `argon2`'s one-shot hashing API frees its block buffer without
-//! zeroizing it. Wiping it is left to a later slice.
+//! would need wiping. The Argon2 working memory is allocated here and wiped
+//! after each hash.
 
 use std::fmt;
 use std::time::{Duration, SystemTime};
 
-use argon2::password_hash::{PasswordHash, PasswordHasher, PasswordVerifier, SaltString};
-use argon2::{Algorithm, Argon2, Version};
+use argon2::password_hash::{Output, ParamsString, PasswordHash, SaltString};
+use argon2::{Algorithm, Argon2, Block, Version};
 use chacha20poly1305::aead::{Aead, Payload};
 use chacha20poly1305::{ChaCha20Poly1305, Key, KeyInit, Nonce};
 use tuna_auth_lockout::{Gate, Limiter, Policy};
@@ -471,11 +470,19 @@ impl Verifier {
         fill(&mut salt);
         let ap = argon2::Params::new(params.m_kib, params.t, params.p, None)
             .map_err(|_| Error::WeakParams)?;
-        let salt = SaltString::encode_b64(&salt).map_err(|_| Error::Hash)?;
-        let phc = Argon2::new(Algorithm::Argon2id, Version::V0x13, ap)
-            .hash_password(secret, &salt)
-            .map_err(|_| Error::Hash)?
-            .to_string();
+        let encoded = SaltString::encode_b64(&salt).map_err(|_| Error::Hash)?;
+        let params = ParamsString::try_from(&ap).map_err(|_| Error::Hash)?;
+        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, ap);
+        let hash = tag(&argon, secret, &salt, argon2::Params::DEFAULT_OUTPUT_LEN)
+            .map_err(|_| Error::Hash)?;
+        let phc = PasswordHash {
+            algorithm: Algorithm::Argon2id.ident(),
+            version: Some(Version::V0x13.into()),
+            params,
+            salt: Some(encoded.as_salt()),
+            hash: Some(hash),
+        }
+        .to_string();
         Ok(Self { factor, phc })
     }
 
@@ -580,8 +587,59 @@ impl Verifier {
         let Ok(parsed) = PasswordHash::new(&self.phc) else {
             return false;
         };
-        Argon2::default().verify_password(secret, &parsed).is_ok()
+        matches!(verify_phc(secret, &parsed), Ok(true))
     }
+}
+
+/// Run Argon2 in caller-owned working memory and wipe it afterwards.
+fn hash_in(
+    argon: &Argon2<'_>,
+    secret: &[u8],
+    salt: &[u8],
+    out: &mut [u8],
+    blocks: &mut [Block],
+) -> Result<(), argon2::Error> {
+    let result = argon.hash_password_into_with_memory(secret, salt, out, &mut *blocks);
+    blocks.iter_mut().for_each(Zeroize::zeroize);
+    result
+}
+
+/// The Argon2 tag of `secret`, leaving no working memory behind. `argon2`'s
+/// one-shot API frees its blocks without wiping them, so this owns them.
+fn tag(
+    argon: &Argon2<'_>,
+    secret: &[u8],
+    salt: &[u8],
+    len: usize,
+) -> Result<Output, argon2::password_hash::Error> {
+    let mut blocks = vec![Block::new(); argon.params().block_count()];
+    Output::init_with(len, |out| {
+        Ok(hash_in(argon, secret, salt, out, &mut blocks)?)
+    })
+}
+
+/// Recompute the tag with the parameters stored in `parsed` and compare it
+/// in constant time.
+fn verify_phc(
+    secret: &[u8],
+    parsed: &PasswordHash<'_>,
+) -> Result<bool, argon2::password_hash::Error> {
+    let (Some(salt), Some(expected)) = (parsed.salt, parsed.hash) else {
+        return Ok(false);
+    };
+    let version = match parsed.version {
+        Some(v) => Version::try_from(v)?,
+        None => Version::default(),
+    };
+    let argon = Argon2::new(
+        Algorithm::try_from(parsed.algorithm)?,
+        version,
+        argon2::Params::try_from(parsed)?,
+    );
+    let mut buf = [0u8; 64];
+    let salt = salt.decode_b64(&mut buf)?;
+    // `Output`'s equality is constant-time.
+    Ok(tag(&argon, secret, salt, expected.len())? == expected)
 }
 
 /// Result of [`attempt`].
@@ -640,6 +698,46 @@ mod tests {
         t: 1,
         p: 1,
     };
+
+    /// Enrolment builds the PHC string itself; stored verifiers from
+    /// `argon2`'s one-shot API must stay identical and keep verifying.
+    #[test]
+    fn enrol_matches_argon2_one_shot_hashing() {
+        use argon2::password_hash::PasswordHasher;
+        let params = Params::new_with_floor(32, 2, 1, &TINY).unwrap();
+        let v = Verifier::enroll(b"secret", Factor::Password, params, |b| b.fill(7)).unwrap();
+        let salt = SaltString::encode_b64(&[7; SALT_LEN]).unwrap();
+        let ap = argon2::Params::new(32, 2, 1, None).unwrap();
+        let want = Argon2::new(Algorithm::Argon2id, Version::V0x13, ap)
+            .hash_password(b"secret", &salt)
+            .unwrap()
+            .to_string();
+        assert_eq!(v.phc(), want);
+        assert!(v.verify(b"secret"));
+        assert!(!v.verify(b"wrong"));
+    }
+
+    #[test]
+    fn argon2_working_memory_is_wiped() {
+        let ap = argon2::Params::new(32, 1, 1, None).unwrap();
+        let mut blocks = vec![Block::new(); ap.block_count()];
+        let argon = Argon2::new(Algorithm::Argon2id, Version::V0x13, ap);
+        let mut out = [0u8; 32];
+        hash_in(
+            &argon,
+            b"secret",
+            b"sixteen byte sal",
+            &mut out,
+            &mut blocks,
+        )
+        .unwrap();
+        assert_ne!(out, [0u8; 32]);
+        assert!(
+            blocks
+                .iter()
+                .all(|b| b.as_ref().iter().all(|word| *word == 0))
+        );
+    }
 
     fn tiny() -> Params {
         Params::new_with_floor(8, 1, 1, &TINY).unwrap()

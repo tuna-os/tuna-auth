@@ -34,6 +34,7 @@ use tuna_auth_proto::{Secret, Verdict};
 use tuna_auth_selection::{
     Answer, Context, Mechanism, Role, UserKind, build_request, offer_for_service, parse_reply,
 };
+use zeroize::Zeroizing;
 
 /// Everything a conversation is built from.
 #[derive(Debug)]
@@ -70,9 +71,9 @@ pub enum Outcome {
     /// the ID token before it answers `Success`.
     NeedsIdTokenValidation {
         /// Raw access token.
-        access_token: String,
+        access_token: Zeroizing<String>,
         /// Raw ID token, if sent.
-        id_token: Option<String>,
+        id_token: Option<Zeroizing<String>>,
     },
     /// Final answer for PAM.
     Done(Verdict),
