@@ -1,14 +1,15 @@
 #!/usr/bin/bash
-# Runs inside the container that sssd-ad.sh starts with SSSDTEST_CLIENT=vm, as
-# root:
-#   sssd-ad-vm.sh DC_IP LIMIT
+# Runs inside the container that sssd-ad.sh or sssd-ipa.sh starts with
+# SSSDTEST_CLIENT=vm, as root:
+#   sssd-vm.sh ad|ipa SERVER_IP LIMIT
 # Boots Fedora's own cloud image with QEMU/KVM, and has it run
-# sssd-ad-vm-guest.sh, which does the checks. Takes at most LIMIT seconds.
+# sssd-vm-guest.sh, which does the checks. Takes at most LIMIT seconds.
 # Exits with 0 only if the guest reported that its checks passed: a missing
 # result line, a kernel panic and a time-out are failures.
 set -uo pipefail
-DC_IP=$1
-LIMIT=$2
+DIRECTORY=$1
+SERVER_IP=$2
+LIMIT=$3
 SRC=$(dirname "$0")
 
 # The hash is from Fedora-Cloud-45-1.4-x86_64-CHECKSUM beside the image, whose
@@ -21,13 +22,21 @@ VM_IMAGE_DIR=pub/fedora/linux/releases/45/Cloud/x86_64/images
 
 phase() { echo "=== VM: $1 (at ${SECONDS}s)"; }
 die() { echo "$1"; exit 2; }
+# What the guest needs for its directory, besides the build and the scripts.
+case $DIRECTORY in
+  ad) DOMAIN=ad.tunatest.lan SECRETS=(admin.pw aduser.pw) FILES=() ;;
+  # sssd-ipa.sh has enrolled the host on the server already.
+  ipa) DOMAIN=ipa.tunatest.lan SECRETS=(ipauser.pw ipadenied.pw client.keytab) FILES=(ca.crt) ;;
+  *) die "the directory is 'ad' or 'ipa', not '$DIRECTORY'" ;;
+esac
 
 phase "install QEMU"
 timeout -k 10 180 dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-img xorriso iproute >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install QEMU (or not within 180 s)"; }
-# This container's address, which the DC sees as the guest's: see the guest's script.
-CLIENT_IP=$(ip -4 -o route get "$DC_IP" | sed -nE 's/.* src ([0-9.]+).*/\1/p')
-[ -n "$CLIENT_IP" ] || die "this container has no route to the DC at $DC_IP"
+# This container's address, which the server sees as the guest's: see the guest's
+# script.
+CLIENT_IP=$(ip -4 -o route get "$SERVER_IP" | sed -nE 's/.* src ([0-9.]+).*/\1/p')
+[ -n "$CLIENT_IP" ] || die "this container has no route to the server at $SERVER_IP"
 
 vm=$(mktemp -d)
 QEMU='' TAIL=''
@@ -53,14 +62,14 @@ echo "$VM_IMAGE_SHA256  $vm/base.qcow2" | sha256sum -c --quiet - || die "the VM'
 phase "prepare the VM"
 # An overlay, larger than the image; cloud-init grows the file system.
 qemu-img create -q -f qcow2 -F qcow2 -b "$vm/base.qcow2" "$vm/disk.qcow2" 12G || die "cannot make the VM's disk"
-# What the guest needs, on a CD that only its root can read the passwords on (-R
-# keeps the modes). They are in no argument and not in the cloud-init data,
+# What the guest needs, on a CD that only its root can read the passwords and the
+# keytab on (-R keeps the modes). They are in no argument and not in the cloud-init data,
 # which cloud-init logs.
 (umask 077 && mkdir "$vm/t" "$vm/seed") || die "cannot make the VM's files"
-cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-ad-vm-guest.sh" "$SRC/console-login.py" \
-  "$SRC/admin.pw" "$SRC/aduser.pw" "$vm/t/" ||
+cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-vm-guest.sh" "$SRC/console-login.py" \
+  "${SECRETS[@]/#/$SRC/}" "${FILES[@]/#/$SRC/}" "$vm/t/" ||
   die "cannot copy the VM's files"
-chmod 0400 "$vm/t/"*.pw
+(cd "$vm/t" && chmod 0400 "${SECRETS[@]}") || die "cannot protect the VM's secrets"
 # The rest of the time, less 60 s for the boot and 20 s for the logs here.
 guest_limit=$((LIMIT - SECONDS - 80))
 echo "instance-id: tunatest" >"$vm/seed/meta-data"
@@ -69,12 +78,12 @@ echo "instance-id: tunatest" >"$vm/seed/meta-data"
 cat >"$vm/seed/user-data" <<YAML
 #cloud-config
 hostname: client
-fqdn: client.ad.tunatest.lan
+fqdn: client.$DOMAIN
 prefer_fqdn_over_hostname: true
 runcmd:
   - [mkdir, -m, "0700", /t]
   - [mount, -o, ro, /dev/disk/by-label/TUNATEST, /t]
-  - [systemd-run, --no-block, --unit=tunatest, bash, /t/sssd-ad-vm-guest.sh, "$DC_IP", "$guest_limit", "$CLIENT_IP"]
+  - [systemd-run, --no-block, --unit=tunatest, bash, /t/sssd-vm-guest.sh, "$DIRECTORY", "$SERVER_IP", "$guest_limit", "$CLIENT_IP"]
 YAML
 # cidata: the label that cloud-init looks for.
 { xorrisofs -quiet -V cidata -J -R -o "$vm/seed.iso" "$vm/seed" && xorrisofs -quiet -V TUNATEST -R -o "$vm/t.iso" "$vm/t"; } \
@@ -82,7 +91,7 @@ YAML
 
 phase "boot; the guest has ${guest_limit}s"
 # Two serial ports: the first is the guest's console, the second is only for
-# sssd-ad-vm-guest.sh, so that no kernel message can split its result line.
+# sssd-vm-guest.sh, so that no kernel message can split its result line.
 # Two more for the console logins, each the other's far end (a null modem): agetty
 # runs on "getty", console-login.py types at "person". On PCI, as ISA ports 3 and 4
 # share the interrupts of the first two. The guest finds them by their slots.

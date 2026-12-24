@@ -38,6 +38,6 @@ restorecon -RF /run/tuna-auth
 Check with `ls -Zd /run/tuna-auth /run/tuna-auth/pam.sock`. Remove with
 `semodule -r tuna-auth`, then the same `restorecon`.
 
-The job `SSSD with Samba AD (VM)` loads the module and logs in through Fedora's own
+The jobs `SSSD with Samba AD (VM)` and `SSSD with FreeIPA (VM)` load the module and log in through Fedora's own
 sshd, and through its serial getty and `login`; GDM is not tested. See
 [the test plan](../../docs/test-plan-sssd.md#in-ci-samba-ad-with-a-vm-client).

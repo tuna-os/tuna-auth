@@ -7,12 +7,13 @@ as root. Standard library only.
 On a pseudo-terminal, where it starts login itself. For sssd-console.sh, in the
 client containers.
 
-  CONSOLE_PW=PASSWORD console-login.py --line PORT GETTY_PORT USER shell|incorrect
+  CONSOLE_PW=PASSWORD console-login.py --line PORT GETTY_PORT USER shell|incorrect|refused
 
 At PORT (such as ttyS5), a serial port whose other end is GETTY_PORT (ttyS4). It
 starts the packaged serial-getty@GETTY_PORT.service afresh and types USER at
-agetty's prompt. For sssd-ad-vm-guest.sh, in the VM. login's exit status is not
-known here: a shell's session has ended when agetty asks for a user name again.
+agetty's prompt. For sssd-vm-guest.sh, in the VM. login's exit status is not
+known here: a shell's session, or a refused login, has ended when agetty asks for
+a user name again.
 
 shell:      the user gets a shell, on this terminal and as USER, and leaves it.
 incorrect:  "Login incorrect", and login asks for a user name again.
@@ -46,6 +47,8 @@ class Failed(Exception):
 
 class Login:
     limit = LIMIT
+    # What login ends with when the account step refuses the user.
+    refused_status = 1
     # What login asks for another user name with.
     prompt = "login: "
 
@@ -129,6 +132,7 @@ class LineLogin(Login):
     """status stays None: nothing here says when login ends."""
 
     limit = LINE_LIMIT
+    refused_status = None
     # agetty's and login's. The whole line: "Last login: " is no prompt.
     prompt = rf"^{re.escape(os.uname().nodename.split('.')[0])} login: "
     # Terminal control sequences, which systemd, agetty and bash send here: CSI,
@@ -217,7 +221,7 @@ def attempt(login, user, password, want):
     # the account step's: pam_sss's session module is optional, and pam_unix's
     # has another one.
     elif (
-        login.status == 1
+        login.status == login.refused_status
         and re.search(r"^Permission denied$", login.text, re.MULTILINE)
         and "Login incorrect" not in login.text
     ):

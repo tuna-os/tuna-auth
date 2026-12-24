@@ -42,6 +42,7 @@ tests/container/pamtester.sh          # real Linux-PAM as root, in a container
 tests/container/sssd-ad.sh            # the same beside SSSD and a Samba AD DC, in two containers
 SSSDTEST_CLIENT=vm tests/container/sssd-ad.sh # the same DC with a Fedora VM as the client (needs KVM)
 tests/container/sssd-ipa.sh           # the same with a FreeIPA server (podman only)
+SSSDTEST_CLIENT=vm tests/container/sssd-ipa.sh # the same server with the VM as the client (needs KVM)
 tests/container/sssd-ad-limits-test.sh # sssd-ad.sh ends by itself when a container blocks (stub engine)
 tests/container/sssd-ipa-limits-test.sh # the same for sssd-ipa.sh
 scripts/check-shim-exports.sh         # the .so exports only pam_sm_*

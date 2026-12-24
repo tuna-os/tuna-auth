@@ -27,8 +27,8 @@ esac
 STUB
 chmod +x "$tmp/bin/"*
 
-blocked() { # ENGINE_COMMAND MESSAGE INSTALL_LOG(yes|no)
-  local out=$tmp/$1.out calls=$tmp/$1.calls rc why=
+blocked() { # ENGINE_COMMAND MESSAGE INSTALL_LOG(yes|no) [PREFIX]
+  local out=$tmp/${4:-}$1.out calls=$tmp/${4:-}$1.calls rc why=
   # To a file: a pipe would stay open for as long as a leftover process.
   PATH="$tmp/bin:$PATH" STUB_BLOCKS=$1 STUB_CALLS=$calls \
     SSSDTEST_SERVER_LIMIT=3 SSSDTEST_CLIENT_LIMIT=1 \
@@ -46,12 +46,33 @@ blocked() { # ENGINE_COMMAND MESSAGE INSTALL_LOG(yes|no)
   done
   if ! [ -s "$calls.pw" ]; then why="$why; the server got no password"
   elif grep -qFf "$calls.pw" "$out" "$calls"; then why="$why; shows the password"; fi
-  if [ -z "$why" ]; then echo "ok   a blocked '$1' ends the run"
-  else echo "FAIL a blocked '$1' ends the run ($why)"; sed 's/^/     /' "$out"; return 1; fi
+  if [ -z "$why" ]; then echo "ok   ${4:+VM client: }a blocked '$1' ends the run"
+  else echo "FAIL ${4:+VM client: }a blocked '$1' ends the run ($why)"; sed 's/^/     /' "$out"; return 1; fi
 }
+# The VM client, SSSDTEST_CLIENT=vm. /dev/null stands in for /dev/kvm: a device
+# that can be read and written.
+vm_blocked() {
+  SSSDTEST_CLIENT=vm SSSDTEST_KVM=/dev/null blocked run "client did not finish" no vm- || return
+  if grep -q '^run --name .*--device /dev/null:/dev/kvm .*sssd-vm\.sh ipa 192\.0\.2\.1 1$' "$tmp/vm-run.calls"
+  then echo "ok   the FreeIPA VM client gets the KVM device"
+  else echo "FAIL the FreeIPA VM client gets the KVM device"; cat "$tmp/vm-run.calls"; return 1; fi
+}
+# Before anything is built or started.
+no_kvm() {
+  local out rc
+  out=$(PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_CALLS=$tmp/refused.calls SSSDTEST_CLIENT=vm \
+    SSSDTEST_KVM=$tmp/no-kvm timeout -k 5 20 tests/container/sssd-ipa.sh "$tmp/target" 2>&1); rc=$?
+  if [ "$rc" -eq 2 ] && grep -q "needs KVM" <<<"$out" && [ ! -e "$tmp/refused.calls" ]
+  then echo "ok   the FreeIPA VM client without KVM is refused"
+  else echo "FAIL the FreeIPA VM client without KVM is refused (exit $rc)"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
+}
+vm_blocked & vm_case=$!
+no_kvm & kvm_case=$!
 blocked exec "FreeIPA server did not come up" yes & exec_case=$!
 blocked run "client did not finish" no & run_case=$!
 fail=0
+wait "$vm_case" || fail=1
+wait "$kvm_case" || fail=1
 wait "$exec_case" || fail=1
 wait "$run_case" || fail=1
 exit "$fail"

@@ -13,8 +13,8 @@
 #
 # With SSSDTEST_CLIENT=vm the client is a Fedora VM instead, joined to the same
 # kind of domain controller: C5's refused start under systemd, and C1's ssh
-# and console logins through Fedora's own units and PAM files. See sssd-ad-vm.sh and
-# sssd-ad-vm-guest.sh. That needs a /dev/kvm which this user can read and write
+# and console logins through Fedora's own units and PAM files. See sssd-vm.sh and
+# sssd-vm-guest.sh. That needs a /dev/kvm which this user can read and write
 # (SSSDTEST_KVM names another path); there is no fallback to emulation.
 #
 #   tests/container/sssd-ad.sh [TARGET_DIR]
@@ -82,7 +82,7 @@ cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh \
   tests/container/sssd-ssh.sh tests/container/sssd-console.sh tests/container/console-login.py "$work/"
 cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_{password,passkey,smartcard}.json "$work/"
-[ "$CLIENT" != vm ] || cp -r dist "$work/dist"
+[ "$CLIENT" != vm ] || { cp -r dist "$work/dist" && cp tests/container/sssd-vm.sh tests/container/sssd-vm-guest.sh "$work/"; }
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run. The prefix meets AD's complexity rule.
@@ -180,7 +180,7 @@ if [ "$CLIENT" = vm ]; then
   # Limits: as for the container below.
   rc=0
   engine $((CLIENT_LIMIT + 30)) run --name "$client" --network "$net" --device "$KVM:/dev/kvm" -v "$work:/t:ro,z" \
-    "$IMAGE" bash /t/sssd-ad-vm.sh "$dc_ip" "$CLIENT_LIMIT" || rc=$?
+    "$IMAGE" bash /t/sssd-vm.sh ad "$dc_ip" "$CLIENT_LIMIT" || rc=$?
   case $rc in 124 | 137) echo "the client did not finish within its limit" >&2; rc=2 ;; esac
   exit "$rc"
 fi

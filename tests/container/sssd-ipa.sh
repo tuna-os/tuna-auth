@@ -17,6 +17,12 @@
 # is a SoftHSM token in the client's; there is no security key.
 # sssd-ad.sh does the same for Samba AD.
 #
+# With SSSDTEST_CLIENT=vm the client is a Fedora VM instead, enrolled in the same
+# kind of server: C5's refused start under systemd, and C1's ssh and console logins
+# through Fedora's own units and PAM files. See sssd-vm.sh and sssd-vm-guest.sh.
+# That needs a /dev/kvm which this user can read and write (SSSDTEST_KVM names
+# another path); there is no fallback to emulation.
+#
 #   tests/container/sssd-ipa.sh [TARGET_DIR]
 #
 # TARGET_DIR defaults to $CARGO_TARGET_DIR or ./target. Builds first.
@@ -42,7 +48,16 @@ IPA_IMAGE=${SSSDTEST_IPA_IMAGE:-quay.io/freeipa/freeipa-server:fedora-45-4.13.7}
 ENGINE=$(command -v podman) || { echo "needs podman" >&2; exit 2; }
 
 SERVER_LIMIT=${SSSDTEST_SERVER_LIMIT:-660}
-CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-420}
+CLIENT=${SSSDTEST_CLIENT:-container}
+KVM=${SSSDTEST_KVM:-/dev/kvm}
+case $CLIENT in
+  container) CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-420} ;;
+  vm)
+    CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-840}
+    { [ -c "$KVM" ] && [ -r "$KVM" ] && [ -w "$KVM" ]; } ||
+      { echo "SSSDTEST_CLIENT=vm needs KVM: $KVM is missing, or this user cannot read and write it" >&2; exit 2; } ;;
+  *) echo "SSSDTEST_CLIENT is 'container' or 'vm', not '$CLIENT'" >&2; exit 2 ;;
+esac
 SERVER_NAME=ipa.ipa.tunatest.lan
 
 phase() { echo "=== $1 (at ${SECONDS}s)"; }
@@ -98,6 +113,7 @@ cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" \
   tests/container/sssd-ssh.sh tests/container/sssd-console.sh tests/container/console-login.py \
   tests/container/mock-idp.py "$work/"
 cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_{ad_password,ipa_eidp,ipa_passkey,ipa_smartcard}.json "$work/"
+[ "$CLIENT" != vm ] || { cp -r dist "$work/dist" && cp tests/container/sssd-vm.sh tests/container/sssd-vm-guest.sh "$work/"; }
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run: letters, digits and "-" only, see redact.
@@ -162,6 +178,15 @@ fetch /root/ipasc.crt ipasc.crt
 server_ip=$(engine 15 inspect -f '{{range .NetworkSettings.Networks}}{{.IPAddress}}{{end}}' "$server")
 
 phase "client: at most ${CLIENT_LIMIT}s"
+if [ "$CLIENT" = vm ]; then
+  # QEMU's user-mode network sends the guest's traffic from this container, so
+  # the guest reaches the server by its address. Limits: as for the container below.
+  rc=0
+  engine $((CLIENT_LIMIT + 30)) run --name "$client" --network "$net" --device "$KVM:/dev/kvm" -v "$work:/t:ro,z" \
+    "$IMAGE" bash /t/sssd-vm.sh ipa "$server_ip" "$CLIENT_LIMIT" || rc=$?
+  case $rc in 124 | 137) echo "the client did not finish within its limit" >&2; rc=2 ;; esac
+  exit "$rc"
+fi
 # NET_RAW: tcpdump (podman does not grant it by default). DAC_READ_SEARCH:
 # SSSD's PAM responder and its Kerberos and LDAP helpers carry it as a file
 # capability, and it is not in the engine's default set.
