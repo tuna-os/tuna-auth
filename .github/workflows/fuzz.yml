@@ -1,7 +1,8 @@
 name: fuzz
 
-# The long fuzz run: every target for 10 minutes, weekly. A crash uploads
-# the input so it can be committed as a regression seed.
+# The long fuzz run: every target for an hour, weekly, one job per target. A
+# crash uploads the input so it can be committed as a regression seed.
+# scripts/check-fuzz-workflow.sh (in ci.yml) keeps the matrix complete.
 
 on:
   schedule:
@@ -20,8 +21,19 @@ env:
 
 jobs:
   fuzz:
+    name: fuzz ${{ matrix.target }}
     runs-on: ubuntu-24.04
-    timeout-minutes: 45
+    timeout-minutes: 90
+    strategy:
+      # A crash in one target must not cut the others' hour short.
+      fail-fast: false
+      matrix:
+        target:
+          - decode_broker
+          - decode_client
+          - frame_stream
+          - idtoken_split
+          - userdb_serve
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -31,14 +43,13 @@ jobs:
         with:
           tool: cargo-fuzz
       - working-directory: fuzz
-        run: |
-          # --target: the prebuilt cargo-fuzz is a musl binary and would
-          # otherwise default to the musl target (no sanitizers, no std).
-          for t in $(cargo "+$FUZZ_TOOLCHAIN" fuzz list); do
-            cargo "+$FUZZ_TOOLCHAIN" fuzz run --target x86_64-unknown-linux-gnu "$t" -- -max_total_time=600
-          done
+        env:
+          TARGET: ${{ matrix.target }}
+        # --target: the prebuilt cargo-fuzz is a musl binary and would
+        # otherwise default to the musl target (no sanitizers, no std).
+        run: cargo "+$FUZZ_TOOLCHAIN" fuzz run --target x86_64-unknown-linux-gnu "$TARGET" -- -max_total_time=3600
       - if: failure()
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: fuzz-artifacts
+          name: fuzz-artifacts-${{ matrix.target }}
           path: fuzz/artifacts

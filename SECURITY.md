@@ -131,7 +131,12 @@ systemd themselves.
 10. **Identity is `(issuer, subject)`, never an email address.** UIDs are
     allocated once per `(issuer, sub)` and stored; an email can change
     owner.
-11. **Enterprise users are not ours.** Users served by SSSD (FreeIPA, AD)
+11. **The other two servers check who connects.** `tuna-idtasks` serves,
+    by `SO_PEERCRED`, only root and the UID given with `--peer-uid` (the
+    broker's), whatever the socket's mode allows. The userdb server, which
+    every process may ask, lets one non-root UID hold at most 16 of its 64
+    connections.
+12. **Enterprise users are not ours.** Users served by SSSD (FreeIPA, AD)
     are outside the broker's UID range; the broker answers `UserUnknown`
     for them so a stack falls through to `pam_sss`. Before each start, a
     short root process (`ExecStartPre=+` in the unit) reads `/etc/sssd` and

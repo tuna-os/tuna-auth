@@ -5,10 +5,10 @@
 //! [`Directory::handle`]; [`serve`] runs it for every client of a listener.
 
 use crate::varlink::Directory;
+use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Read, Write};
-use std::os::unix::net::UnixListener;
-use std::sync::Arc;
-use std::sync::atomic::{AtomicUsize, Ordering};
+use std::os::unix::net::{UnixListener, UnixStream};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::{Duration, Instant};
 
 /// Largest request accepted, terminator excluded.
@@ -54,6 +54,8 @@ pub fn serve_connection<S: Read + Write>(dir: &Directory, mut stream: S) -> io::
 
 /// Most clients served at once; further connections are closed at once.
 pub const MAX_CONNECTIONS: usize = 64;
+/// Most of those slots one non-root UID may hold.
+pub const MAX_PER_PEER: usize = 16;
 /// Longest a single connection may live, however it trickles bytes.
 pub const MAX_LIFETIME: Duration = Duration::from_secs(120);
 
@@ -90,30 +92,65 @@ impl<S: Write> Write for Deadline<S> {
     }
 }
 
-/// Frees a connection slot when dropped.
-struct Slot(Arc<AtomicUsize>);
+/// Connection slots in use, counted by peer UID.
+#[derive(Clone, Default)]
+struct Slots(Arc<Mutex<HashMap<u32, usize>>>);
 
-impl Drop for Slot {
-    fn drop(&mut self) {
-        self.0.fetch_sub(1, Ordering::SeqCst);
+impl Slots {
+    fn counts(&self) -> MutexGuard<'_, HashMap<u32, usize>> {
+        self.0.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+
+    /// A slot for `uid`, unless `max` are in use in all, or `uid` is not root
+    /// and already holds `per_peer`.
+    fn acquire(&self, uid: u32, max: usize, per_peer: usize) -> Option<Slot> {
+        let mut counts = self.counts();
+        let held = counts.get(&uid).copied().unwrap_or(0);
+        if counts.values().sum::<usize>() >= max || (uid != 0 && held >= per_peer) {
+            return None;
+        }
+        counts.insert(uid, held + 1);
+        Some(Slot(self.clone(), uid))
     }
 }
 
+/// Frees a connection slot when dropped.
+struct Slot(Slots, u32);
+
+impl Drop for Slot {
+    fn drop(&mut self) {
+        let mut counts = self.0.counts();
+        if let Some(n) = counts.get_mut(&self.1) {
+            *n -= 1;
+            if *n == 0 {
+                counts.remove(&self.1);
+            }
+        }
+    }
+}
+
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    rustix::net::sockopt::socket_peercred(s)
+        .ok()
+        .map(|c| c.uid.as_raw())
+}
+
 /// Accept clients on `listener` forever, one thread each, at most
-/// [`MAX_CONNECTIONS`] at a time. Returns only on an accept error.
+/// [`MAX_CONNECTIONS`] at a time and [`MAX_PER_PEER`] for one non-root UID.
+/// Returns only on an accept error.
 pub fn serve(listener: &UnixListener, dir: Arc<Directory>) -> io::Result<()> {
     serve_limited(listener, dir, MAX_CONNECTIONS)
 }
 
 fn serve_limited(listener: &UnixListener, dir: Arc<Directory>, max: usize) -> io::Result<()> {
-    let active = Arc::new(AtomicUsize::new(0));
+    let slots = Slots::default();
     loop {
         let (stream, _) = listener.accept()?;
-        if active.fetch_add(1, Ordering::SeqCst) >= max {
-            active.fetch_sub(1, Ordering::SeqCst);
-            continue; // over the cap: drop (close) the connection
-        }
-        let slot = Slot(Arc::clone(&active));
+        // No credentials, or over a cap: drop (close) the connection.
+        let Some(slot) = peer_uid(&stream).and_then(|uid| slots.acquire(uid, max, MAX_PER_PEER))
+        else {
+            continue;
+        };
         let dir = Arc::clone(&dir);
         // A failed spawn drops the closure, the stream and the slot.
         let _ = std::thread::Builder::new().spawn(move || {
@@ -241,5 +278,50 @@ mod tests {
         }
         let _ = std::fs::remove_file(&path);
         assert!(ok);
+    }
+
+    #[test]
+    fn slots_are_limited_per_peer_and_in_all() {
+        let slots = Slots::default();
+        let a = slots.acquire(1000, 3, 2);
+        let b = slots.acquire(1000, 3, 2);
+        assert!(a.is_some() && b.is_some());
+        assert!(slots.acquire(1000, 3, 2).is_none());
+        let c = slots.acquire(1001, 3, 2);
+        assert!(c.is_some());
+        assert!(slots.acquire(1002, 3, 2).is_none(), "total cap");
+        drop(a);
+        assert!(slots.acquire(1000, 3, 2).is_some());
+        // Root is bounded by the total only.
+        let root = Slots::default();
+        let held: Vec<_> = (0..4).filter_map(|_| root.acquire(0, 3, 1)).collect();
+        assert_eq!(held.len(), 3);
+    }
+
+    #[test]
+    fn one_peer_cannot_take_every_slot() {
+        let path =
+            std::env::temp_dir().join(format!("tuna-userdb-peer-{}.sock", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).unwrap();
+        let d = Arc::new(dir());
+        std::thread::spawn(move || serve(&listener, d));
+        let served = |c: &mut UnixStream| {
+            c.write_all(REQ).is_ok()
+                && BufReader::new(c)
+                    .read_until(0, &mut Vec::new())
+                    .is_ok_and(|n| n > 0)
+        };
+        let mut held = Vec::new();
+        for _ in 0..16 {
+            let mut c = UnixStream::connect(&path).unwrap();
+            assert!(served(&mut c));
+            held.push(c);
+        }
+        let mut over = UnixStream::connect(&path).unwrap();
+        let answered = served(&mut over);
+        let _ = std::fs::remove_file(&path);
+        // Root is not limited per peer.
+        assert_eq!(answered, rustix::process::geteuid().is_root());
     }
 }
