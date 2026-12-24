@@ -1,5 +1,7 @@
 //! Minimal JSON parser (no dependencies), enough for OAuth endpoint replies.
 
+use zeroize::{Zeroize, Zeroizing};
+
 const MAX_DEPTH: usize = 32;
 
 #[derive(Debug, Clone, PartialEq)]
@@ -12,7 +14,24 @@ pub(crate) enum Value {
     Obj(Vec<(String, Value)>),
 }
 
+/// Replies hold tokens and client secrets; strings are wiped on drop.
+impl Drop for Value {
+    fn drop(&mut self) {
+        self.wipe();
+    }
+}
+
 impl Value {
+    /// Zeroes every string in this tree.
+    fn wipe(&mut self) {
+        match self {
+            Value::Str(s) => s.zeroize(),
+            Value::Arr(a) => a.iter_mut().for_each(Value::wipe),
+            Value::Obj(m) => m.iter_mut().for_each(|(_, v)| v.wipe()),
+            _ => {}
+        }
+    }
+
     pub(crate) fn get(&self, key: &str) -> Option<&Value> {
         match self {
             Value::Obj(m) => m.iter().find(|(k, _)| k == key).map(|(_, v)| v),
@@ -189,9 +208,29 @@ impl Parser<'_> {
         u32::from_str_radix(s, 16).map_err(|e| e.to_string())
     }
 
+    /// Bytes up to the closing quote, at least the decoded length.
+    fn string_len(&self) -> usize {
+        let rest = &self.b[self.i..];
+        let mut n = 0;
+        while let Some(&c) = rest.get(n) {
+            match c {
+                b'"' => break,
+                b'\\' => n += 2,
+                _ => n += 1,
+            }
+        }
+        n.min(rest.len())
+    }
+
+    /// The buffer a string is decoded into. Sized up front, as growing would
+    /// leave unwiped copies of a secret, and wiped if parsing fails part way.
+    fn string_buffer(&self) -> Zeroizing<Vec<u8>> {
+        Zeroizing::new(Vec::with_capacity(self.string_len()))
+    }
+
     fn string(&mut self) -> Result<String, String> {
         self.eat(b'"')?;
-        let mut out: Vec<u8> = Vec::new();
+        let mut out = self.string_buffer();
         loop {
             let c = *self.b.get(self.i).ok_or("unterminated string")?;
             self.i += 1;
@@ -235,13 +274,16 @@ impl Parser<'_> {
                 _ => out.push(c),
             }
         }
-        String::from_utf8(out).map_err(|e| e.to_string())
+        String::from_utf8(std::mem::take(&mut *out)).map_err(|e| e.to_string())
     }
 }
 
 /// Escapes `s` as the contents of a JSON string (without the quotes).
 pub(crate) fn escape(s: &str) -> String {
-    let mut o = String::with_capacity(s.len());
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    // Sized for the worst case (`\u00XX`): growing would leave an unwiped
+    // copy of a secret behind.
+    let mut o = String::with_capacity(s.len() * 6);
     for c in s.chars() {
         match c {
             '"' => o.push_str("\\\""),
@@ -249,9 +291,52 @@ pub(crate) fn escape(s: &str) -> String {
             '\n' => o.push_str("\\n"),
             '\r' => o.push_str("\\r"),
             '\t' => o.push_str("\\t"),
-            c if (c as u32) < 0x20 => o.push_str(&format!("\\u{:04x}", c as u32)),
+            c if (c as u32) < 0x20 => {
+                o.push_str("\\u00");
+                o.push(HEX[c as usize >> 4] as char);
+                o.push(HEX[c as usize & 15] as char);
+            }
             c => o.push(c),
         }
     }
     o
+}
+
+#[cfg(test)]
+mod tests {
+    #![allow(clippy::unwrap_used)]
+    use super::*;
+
+    fn strings_left(v: &Value) -> usize {
+        match v {
+            Value::Str(s) => s.len(),
+            Value::Arr(a) => a.iter().map(strings_left).sum(),
+            Value::Obj(m) => m.iter().map(|(_, v)| strings_left(v)).sum(),
+            _ => 0,
+        }
+    }
+
+    #[test]
+    fn parsed_tree_strings_are_wiped() {
+        let mut v = parse(r#"{"a":"secret","b":["secret",{"c":"secret"}]}"#).unwrap();
+        assert_eq!(strings_left(&v), 18);
+        v.wipe();
+        assert_eq!(strings_left(&v), 0);
+    }
+
+    #[test]
+    fn partly_read_string_is_wiped_on_drop() {
+        fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
+        let p = Parser { b: b"secret", i: 0 };
+        wiped(&p.string_buffer());
+    }
+
+    #[test]
+    fn escape_never_reallocates() {
+        for s in ["sec\"ret", "a\\b\n", "\u{1}\u{1f}", "plain"] {
+            // Growth would free a partial copy of the secret unwiped.
+            assert_eq!(escape(s).capacity(), s.len() * 6, "{s:?}");
+        }
+        assert_eq!(escape("\u{1}\u{1f}"), "\\u0001\\u001f");
+    }
 }

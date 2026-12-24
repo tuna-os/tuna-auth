@@ -31,6 +31,7 @@ dependencies = [
  "blake2",
  "cpufeatures",
  "password-hash",
+ "zeroize",
 ]
 
 [[package]]
@@ -753,6 +754,7 @@ dependencies = [
  "tuna-auth-offline",
  "tuna-auth-proto",
  "tuna-auth-selection",
+ "zeroize",
 ]
 
 [[package]]
@@ -761,6 +763,7 @@ version = "0.1.0"
 dependencies = [
  "serde_json",
  "tuna-auth-selection",
+ "zeroize",
 ]
 
 [[package]]
@@ -809,6 +812,9 @@ dependencies = [
 [[package]]
 name = "tuna-auth-session"
 version = "0.1.0"
+dependencies = [
+ "zeroize",
+]
 
 [[package]]
 name = "tuna-idbroker"

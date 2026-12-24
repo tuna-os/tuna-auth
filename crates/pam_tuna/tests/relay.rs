@@ -289,7 +289,7 @@ fn oversized_item_fails_the_transaction() {
             long: Some((item, proto::MAX_STR + 1)),
             ..alice()
         };
-        let (code, err) = relay::run::<UnixStream>(PamOp::Authenticate, 0, &mut pam, || {
+        let (code, err) = relay::run(PamOp::Authenticate, 0, &mut pam, || {
             panic!("must not connect")
         });
         assert_eq!(code, PamCode::SystemErr, "{item:?}");
