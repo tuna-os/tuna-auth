@@ -53,7 +53,7 @@ KVM=${SSSDTEST_KVM:-/dev/kvm}
 case $CLIENT in
   container) CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-420} ;;
   vm)
-    CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-840}
+    CLIENT_LIMIT=${SSSDTEST_CLIENT_LIMIT:-1200}
     { [ -c "$KVM" ] && [ -r "$KVM" ] && [ -w "$KVM" ]; } ||
       { echo "SSSDTEST_CLIENT=vm needs KVM: $KVM is missing, or this user cannot read and write it" >&2; exit 2; } ;;
   *) echo "SSSDTEST_CLIENT is 'container' or 'vm', not '$CLIENT'" >&2; exit 2 ;;
@@ -113,7 +113,8 @@ cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" \
   tests/container/sssd-ssh.sh tests/container/sssd-console.sh tests/container/console-login.py \
   tests/container/mock-idp.py "$work/"
 cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_{ad_password,ipa_eidp,ipa_passkey,ipa_smartcard}.json "$work/"
-[ "$CLIENT" != vm ] || { cp -r dist "$work/dist" && cp tests/container/sssd-vm.sh tests/container/sssd-vm-guest.sh "$work/"; }
+[ "$CLIENT" != vm ] || { cp -r dist "$work/dist" && cp tests/container/sssd-vm.sh tests/container/sssd-vm-guest.sh \
+    tests/container/gdm-keyboard.py "$work/"; }
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 
 # Fresh passwords for each run: letters, digits and "-" only, see redact.

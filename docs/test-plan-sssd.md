@@ -224,8 +224,18 @@ rejects the DC's DNS answers), starts `sssd.service`, and installs the real
   and the password at the other. `aduser` gets a shell, where `id -un` prints the full
   name and `tty` the getty's port, and after `exit` the login prompt is back. A wrong
   password gets `Login incorrect` and no shell. `bob` gets a shell too.
+- C1, GDM: the packaged `gdm.service` and greeter, with a password only. The VM has a
+  virtio GPU that nothing shows, and `gdm-keyboard.py` types into the greeter as a
+  uinput keyboard. In Fedora's `gdm-password` the `account` line, and in the
+  `gdm-password-auth-substack` that it names for `auth` the `auth` line, point from
+  `password-auth` to the stack above (copies in `/etc/pam.d` of the files in
+  `/usr/lib/pam.d`). dconf turns off the user list, so that the greeter asks for a user
+  name, and switchable authentication, so that it uses `gdm-password` and not
+  `gdm-switchable-auth`. A wrong password gets no session; the right one gets a logind
+  session of `aduser` with `Service=gdm-password`. The run does not look at what the
+  desktop session does after that, or whether it stays up.
 - C1, broker: the journal shows `UserUnknown` for `aduser` when pamtester asks, when
-  sshd does, and when `login` does.
+  sshd does, when `login` does, and when GDM does.
 - SELinux: `/run/tuna-auth` and `pam.sock` have the type `tuna_auth_runtime_t`.
 
 **SELinux needs the module.** With Fedora 45's policy alone, the broker's socket has
@@ -235,13 +245,14 @@ stack goes on to `pam_sss`: directory and local users log in, but a user of the 
 could not log in through ssh or at a console.
 `dist/selinux/tuna-auth.cil` gives the directory and the socket their own type, and
 lets the policy's login programs (`login_pgm`: sshd, `login`, GDM) look at them and
-connect. If sshd or `login` does not reach the broker, the run fails and prints the
-denials. Still open: ssh and `login` are tested with it, GDM is not; `tuna-idbroker`
-itself is not confined; and no package or image installs the module yet.
+connect. If sshd, `login` or GDM does not reach the broker, the run fails and prints the
+denials. Still open: `tuna-idbroker` itself is not confined, and no package or image
+installs the module yet.
 
-It does not cover a GDM or greeter login, a FreeIPA client, an image that
-ships the packages (Ohio), `realm join`, home directories, or a reboot. ssh is
-tested with the method `password` only.
+It does not cover tuna-greeter, GDM's `gdm-switchable-auth` or JSON prompts, a
+desktop session in use, a FreeIPA client, an image that ships the packages (Ohio),
+`realm join`, the creation of home directories at login (the run makes `aduser`'s
+before the GDM login), or a reboot. ssh is tested with the method `password` only.
 
 The guest's last line, `=== RESULT ... ===`, decides: without it, or after a kernel
 panic or a time-out, the run fails and prints the guest's console and the DC's log.
@@ -369,14 +380,16 @@ SSSD's default, `ipa`. The server's name is in the guest's `/etc/hosts`. UIDs ar
 the range that the rootless server needs, 60001 to 65000.
 
 It makes the checks that the Samba AD VM job makes, with `ipauser` for `aduser`:
-C5's refused start under systemd on an enrolled client, C1's ssh and console logins
-through Fedora's own units and PAM files, the broker's `UserUnknown`, and the SELinux
+C5's refused start under systemd on an enrolled client, C1's ssh, console and GDM
+logins through Fedora's own units and PAM files, the broker's `UserUnknown`, and the SELinux
 types. In addition `ipadenied`, with the right password, is refused over ssh, where
-sshd's journal shows that the account step (HBAC) did it, and at the console, where
-`login` says `Permission denied`.
+sshd's journal shows that the account step (HBAC) did it, at the console, where
+`login` says `Permission denied`, and at GDM, where `pam_sss` logs the account step's
+refusal and there is no session.
 
-It does not cover a GDM or greeter login, C7, `ipa-client-install`, a one-time code,
-an external IdP, a passkey or a smartcard on the VM, home directories, or a reboot.
+It does not cover tuna-greeter, GDM's `gdm-switchable-auth` or JSON prompts, C7,
+`ipa-client-install`, a one-time code, an external IdP, a passkey or a smartcard on the
+VM, the creation of home directories at login, or a reboot.
 
 ## Not covered in CI
 
@@ -391,7 +404,8 @@ an external IdP, a passkey or a smartcard on the VM, home directories, or a rebo
   The web login does not apply (see [C7](#c7-sssd-gdm-json-prompts-as-golden-files)).
   The smartcard has the same limits as for FreeIPA, and its certificate
   is not checked for revocation.
-- Both: a GDM or greeter login, any login on an image that ships the packages, the
+- Both: a tuna-greeter login, GDM with `gdm-switchable-auth` or JSON prompts, a
+  desktop session after a GDM login, any login on an image that ships the packages, the
   real broker's sign-in backends, and its user database (its half of C4 and C8). The last
   two do not exist yet.
 - FreeIPA: `ipa-client-install` itself, also on the VM.
@@ -684,7 +698,7 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh and console logins on a joined Fedora VM, with Fedora's own sshd and serial getty units and PAM files, SELinux enforcing and the module of `dist/selinux`; `tuna-idbroker` answers there too (`SSSD with Samba AD (VM)`). FreeIPA: the same on an enrolled Fedora VM, where a user refused by HBAC is refused too (`SSSD with FreeIPA (VM)`). No GDM or greeter login, no live run |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh and console logins on a joined Fedora VM, with Fedora's own sshd and serial getty units and PAM files, SELinux enforcing and the module of `dist/selinux`; `tuna-idbroker` answers there too (`SSSD with Samba AD (VM)`). FreeIPA: the same on an enrolled Fedora VM, where a user refused by HBAC is refused too (`SSSD with FreeIPA (VM)`). Both VM jobs: also a password login at GDM's greeter through `gdm-password` (switchable authentication off): a wrong password gets no session, the right one a logind session; the desktop session itself is not checked. No tuna-greeter login, no live run |
 | C2 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | Both: measured with `tuna-idbroker`, which has no sign-in backend yet; measure again when one lands. No live run |
 | C3 | covered in CI: `SSSD with FreeIPA (containers)` | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: `tuna-idbroker` stopped, killed, and unable to start. A broker that hangs or hangs up fails closed by design. No live run |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |

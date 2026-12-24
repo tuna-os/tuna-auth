@@ -56,7 +56,7 @@ refused() { # NAME MESSAGE CLIENT KVM: before anything is built or started
 # would: the files are the ones named by its -serial options.
 mkdir -p "$tmp/vm-bin" "$tmp/t/dist"
 cp tests/container/sssd-vm.sh "$tmp/t/" || exit 1
-touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-vm-guest.sh,console-login.py,admin.pw,aduser.pw,ipauser.pw,ipadenied.pw,client.keytab,ca.crt}
+touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-vm-guest.sh,console-login.py,gdm-keyboard.py,admin.pw,aduser.pw,ipauser.pw,ipadenied.pw,client.keytab,ca.crt}
 for tool in dnf qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho image >"${@: -2:1}"\n' >"$tmp/vm-bin/curl"
@@ -112,6 +112,78 @@ vm_ports() {
   else echo "FAIL $name"; printf '%s\n' "$args" | sed 's/^/     /'; return 1; fi
   if [ -e "$bin/has-driver" ]; then echo "ok   VM: the guest gets console-login.py"
   else echo "FAIL VM: the guest gets console-login.py"; return 1; fi
+}
+
+# GDM needs a display device that the guest's DRM driver can use, which Fedora
+# packages apart from QEMU's core, and the script that types into the greeter.
+vm_gdm() {
+  local name="VM: QEMU gets a virtio display and the guest gdm-keyboard.py" bin=$tmp/gdm-bin args
+  mkdir "$bin" && cp "$tmp/vm-bin/"* "$bin/" || return
+  printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
+  # shellcheck disable=SC2016 # for the stub to expand
+  printf '#!/usr/bin/bash\nprintf "%%s\\n" "$@" >"$(dirname "$0")/dnf.args"\n' >"$bin/dnf"
+  PATH="$bin:$PATH" STUB_GUEST='' STUB_CONSOLE='' STUB_QEMU=exits \
+    timeout -k 5 40 bash "$tmp/t/sssd-vm.sh" ad 192.0.2.1 60 >/dev/null 2>&1
+  args=$(cat "$bin/qemu.args")
+  if grep -qxF qemu-device-display-virtio-gpu-pci "$bin/dnf.args" && grep -qxF virtio-gpu-pci <<<"$args" && grep -A1 -xF -- -vga <<<"$args" | grep -qxF none &&
+    grep -qx gdm-keyboard.py "$bin/cd-files"
+  then echo "ok   $name"
+  else echo "FAIL $name"; { echo "$args"; cat "$bin/dnf.args"; } | sed 's/^/     /'; return 1; fi
+}
+
+# A password that GDM's greeter took as a user name must not reach the job's log
+# through any of the guest's journals and log files. SSSD writes names in lower
+# case for AD. Runs the guest's script up to the end of what it prints for a
+# failed run, with a broker_answered that fails in place of the checks.
+guest_redacts() {
+  local name="the guest keeps a password typed as a user name out of its output" dir=$tmp/redact
+  local guest=tests/container/sssd-vm-guest.sh pw=Aa1-0f9e8d out
+  mkdir -p "$dir/bin" "$dir/t" "$dir/sssd" || return
+  echo "$pw" >"$dir/t/aduser.pw"
+  echo "Authenticate user=\"${pw,,}\"" >"$dir/sssd/sssd_pam.log"
+  printf '#!/usr/bin/bash\necho "Authenticate user=\\"%s\\" or \\"%s\\""\n' "$pw" "${pw,,}" >"$dir/bin/journalctl"
+  for tool in stty getenforce rpm ausearch; do printf '#!/usr/bin/bash\n' >"$dir/bin/$tool"; done
+  chmod +x "$dir/bin/"*
+  {
+    sed -n '1,/^fi$/p' "$guest" |
+      sed -e '/^  exec <\/dev\/null/d' -e "s|/t/|$dir/t/|g" -e "s|/var/log/sssd/|$dir/sssd/|g" \
+        -e "s|^RUN=.*|RUN=$dir/run|"
+    sed -n -e '/^broker_journal()/p' -e '/^broker_answered()/,/^}/p' "$guest"
+    printf '%s\n' 'diruser_unknown=none cursor=none' 'in_journal() { return 1; }' 'bad() { printf "FAIL %s\n" "$@"; }' 'broker_answered GDM' 'exit 1'
+  } >"$dir/guest.sh"
+  out=$(PATH="$dir/bin:$PATH" timeout -k 5 30 bash "$dir/guest.sh" ad 192.0.2.1 20 192.0.2.7 2>&1)
+  # All four places are there: the check's output, the two journals at the end
+  # and the log file.
+  if ! grep -qi "$pw" <<<"$out" && grep -q '^FAIL GDM' <<<"$out" && grep -q -- '--- GDM journal' <<<"$out" &&
+    grep -q -- '--- sshd and sssd journal' <<<"$out" && grep -q -- 'sssd_pam.log' <<<"$out" &&
+    grep -qF '[password]' <<<"$out"
+  then echo "ok   $name"
+  else echo "FAIL $name"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
+}
+
+# The keys that gdm-keyboard.py presses, on the US layout, and the order of
+# press and release.
+keyboard_keys() {
+  if python3 -B - tests/container/gdm-keyboard.py <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("keyboard", sys.argv[1])
+keyboard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(keyboard)
+shift, enter, a, two, dot, minus = 42, 28, 30, 3, 52, 12
+for text, want in (
+    ("a", [(a, 1), (a, 0)]),
+    ("A@", [(shift, 1), (a, 1), (a, 0), (shift, 0), (shift, 1), (two, 1), (two, 0), (shift, 0)]),
+    (".-\n", [(dot, 1), (dot, 0), (minus, 1), (minus, 0), (enter, 1), (enter, 0)]),
+):
+    got = list(keyboard.strokes(text))
+    if got != want:
+        sys.exit(f"     {text!r}: {got}, want {want}")
+printable = "".join(map(chr, range(32, 127)))
+if len([1 for code, down in keyboard.strokes(printable) if down and code != shift]) != len(printable):
+    sys.exit("     not every printable ASCII character has a key")
+PY
+  then echo "ok   gdm-keyboard.py presses the right keys"
+  else echo "FAIL gdm-keyboard.py presses the right keys"; return 1; fi
 }
 
 # A FreeIPA guest needs its host's keytab and the CA, and no AD password.
@@ -217,6 +289,9 @@ start vm_ports
 start driver_reads
 start driver_refused
 start vm_ipa_files
+start vm_gdm
+start keyboard_keys
+start guest_redacts
 start vm "a failed check" 1 "stub console" 60 "=== RESULT exit=1 passed=8 failed=1 known=0 ===" ""
 start vm "no check ran" 2 "stub console" 60 "=== RESULT exit=0 passed=0 failed=0 known=0 ===" ""
 start vm "the guest could not run its checks" 2 "stub console" 60 "=== RESULT exit=2 passed=3 failed=0 known=0 ===" ""

@@ -7,8 +7,9 @@
 # checks, for docs/test-plan-sssd.md: C5, that systemd refuses to start
 # tuna-idbroker while SSSD serves its provider's domain; and C1, ssh logins through
 # Fedora's own sshd.service and /etc/pam.d/sshd, and console logins through its
-# serial-getty@.service, agetty, login and /etc/pam.d/login, with SELinux enforcing.
-# With FreeIPA, also that both refuse a user whom its access rules do not let in.
+# serial-getty@.service, agetty, login and /etc/pam.d/login, and password logins at
+# GDM's greeter through /etc/pam.d/gdm-password, with SELinux enforcing.
+# With FreeIPA, also that all three refuse a user whom its access rules do not let in.
 # Writes to the second serial port. Runs itself again with "checks" as LIMIT for
 # the work proper, for at most LIMIT seconds, and ends with one line
 # "=== RESULT exit=E passed=N failed=N known=N ===", which sssd-vm.sh needs.
@@ -29,6 +30,15 @@ DENIED=ipadenied@$DOMAIN
 RUN=/run/tunatest
 RESULTS=$RUN/results
 
+# A keystroke that went astray can put a password where a user name belongs, and
+# SSSD writes a name in lower case for AD: so whatever can show a name that was
+# typed goes through this, and it ignores case.
+redact() {
+  local file args=(-e 's/local pw/[password]/gI')
+  for file in /t/*.pw; do [ ! -r "$file" ] || args+=(-e "s/$(cat "$file")/[password]/gI"); done
+  sed "${args[@]}"
+}
+
 if [ "$LIMIT" != checks ]; then
   exec </dev/null >/dev/ttyS1 2>&1
   stty -F /dev/ttyS1 -opost
@@ -37,10 +47,11 @@ if [ "$LIMIT" != checks ]; then
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   [ "$rc" -le 1 ] || rc=2
   pass=$(grep -c '^ok' "$RESULTS") fail=$(grep -c '^FAIL' "$RESULTS") known=$(grep -c '^KNOWN' "$RESULTS")
-  echo "--- tuna-idbroker journal"; timeout 10 journalctl -b -u tuna-idbroker.service -u tuna-idbroker-pam.socket --no-pager -o cat | tail -n 60
+  echo "--- tuna-idbroker journal"; timeout 10 journalctl -b -u tuna-idbroker.service -u tuna-idbroker-pam.socket --no-pager -o cat | tail -n 60 | redact
   if [ "$rc" -ne 0 ]; then
-    echo "--- sshd and sssd journal"; timeout 10 journalctl -b -u sshd.service -u sssd.service --no-pager -o short-monotonic | tail -n 80
-    for f in /var/log/sssd/*.log; do [ ! -e "$f" ] || { echo "--- $f"; tail -n 80 "$f"; }; done
+    echo "--- GDM journal"; timeout 10 journalctl -b _SYSTEMD_UNIT=gdm.service + UNIT=gdm.service --no-pager -o short-monotonic | tail -n 150 | redact
+    echo "--- sshd and sssd journal"; timeout 10 journalctl -b -u sshd.service -u sssd.service --no-pager -o short-monotonic | tail -n 80 | redact
+    for f in /var/log/sssd/*.log; do [ ! -e "$f" ] || { echo "--- $f"; tail -n 80 "$f" | redact; }; done
   fi
   echo "--- SELinux: $(getenforce), $(rpm -q selinux-policy); all AVC denials since boot"
   timeout 20 ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot -i 2>&1
@@ -80,6 +91,11 @@ timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd "${packag
   openssh-server openssh-clients pamtester audit authselect >"$RUN/dnf.log" 2>&1 ||
   { cat "$RUN/dnf.log"; die "cannot install the guest's packages (or not within 240 s)"; }
 rpm -q c-ares "sssd-$DIRECTORY" selinux-policy openssh-server
+# For the GDM phase, but here: after the join, the DC is the only DNS server.
+timeout -k 10 420 dnf -y --setopt=install_weak_deps=False install gdm gnome-shell gnome-session-wayland-session \
+  mesa-dri-drivers >"$RUN/dnf.log" 2>&1 ||
+  { tail -n 60 "$RUN/dnf.log"; die "cannot install GDM (or not within 420 s)"; }
+rpm -q gdm gnome-shell
 mode=$(getenforce)
 if [ "$mode" = Enforcing ]; then ok "SELinux is enforcing"; else bad "SELinux is enforcing" "$mode"; fi
 
@@ -246,7 +262,7 @@ in_journal() { # PATTERN [CURSOR]: within 5 s, as journald may lag behind
   done
   return 1
 }
-broker_journal() { journalctl -b -u tuna-idbroker.service --no-pager -o cat | tail -n 20; }
+broker_journal() { journalctl -b -u tuna-idbroker.service --no-pager -o cat | tail -n 20 | redact; }
 out=$(timeout 60 systemctl start tuna-idbroker.service 2>&1); rc=$?
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok "C5: systemd: the start is refused"
 else bad "C5: systemd: the start is refused" "exit $rc" "$out"; fi
@@ -377,9 +393,9 @@ console() { # NAME USER PASSWORD shell|incorrect|refused
   out=$(CONSOLE_PW=$3 timeout -k 2 45 python3 /t/console-login.py --line "$PERSON_PORT" "$GETTY_PORT" "$2" "$4" 2>&1); rc=$?
   if [ "$rc" -eq 0 ]; then ok "$1"; return; fi
   # login's own messages belong to the session's unit once there is one.
-  bad "$1" "exit $rc, want 0" "$out"$'\n'"journal of the getty and login:"$'\n'"$(
+  bad "$1" "exit $rc, want 0" "$(redact <<<"$out")"$'\n'"journal of the getty and login:"$'\n'"$(
     timeout 10 journalctl -b --after-cursor="$cursor" --no-pager -o short-monotonic \
-      "_SYSTEMD_UNIT=$unit" + "UNIT=$unit" + SYSLOG_IDENTIFIER=login | tail -n 40)"
+      "_SYSTEMD_UNIT=$unit" + "UNIT=$unit" + SYSLOG_IDENTIFIER=login | tail -n 40 | redact)"
 }
 console "C1: console, Fedora's PAM file: $NAME, wrong password"       "$DIRUSER" wrong        incorrect
 console "C1: console, Fedora's PAM file: $NAME logs in, gets a shell" "$DIRUSER" "$DIRUSER_PW" shell
@@ -387,6 +403,138 @@ console "C1: console, Fedora's PAM file: local user logs in"           bob      
 [ "$DIRECTORY" != ipa ] ||
   console "C1: console, Fedora's PAM file: ipadenied, refused by HBAC" "$DENIED" "$DENIED_PW" refused
 broker_answered "C1: console: tuna-idbroker answered UserUnknown for $NAME"
+
+# ---- C1: GDM, through the packaged unit, greeter and PAM file, password only.
+phase "C1: GDM login"
+for module in virtio-gpu uinput; do
+  modprobe "$module" || die "the VM's kernel has no module $module: GDM cannot be tested"
+done
+# No user list, so that the greeter asks for a user name. Without switchable
+# authentication the greeter uses gdm-password, not gdm-switchable-auth.
+mkdir -p /etc/dconf/db/gdm.d
+cat >/etc/dconf/db/gdm.d/90-tunatest <<'CONF'
+[org/gnome/login-screen]
+disable-user-list=true
+enable-switchable-authentication=false
+enable-fingerprint-authentication=false
+enable-smartcard-authentication=false
+CONF
+timeout 60 dconf update || die "dconf update failed"
+# Debug: the session worker then logs each prompt of PAM, which says when the
+# greeter is about to ask for the password.
+printf '[daemon]\nInitialSetupEnable=false\n\n[debug]\nEnable=true\n' >/etc/gdm/custom.conf
+# Fedora's files are vendor files in /usr/lib/pam.d: a copy in /etc/pam.d takes
+# their place. The only changes: the auth and account lines that use
+# password-auth, for auth in the substack that gdm-password names.
+gdm_pam() { # FILE SED_EXPRESSION LINE_PATTERN
+  [ -e "/etc/pam.d/$1" ] || cp "/usr/lib/pam.d/$1" /etc/pam.d/ || die "there is no PAM file $1"
+  cp "/etc/pam.d/$1" "$RUN/$1.pam"
+  sed -i -E "$2" "/etc/pam.d/$1"
+  [ "$(grep -cE "$3" "/etc/pam.d/$1")" = 1 ] && [ "$(diff "$RUN/$1.pam" "/etc/pam.d/$1" | grep -c '^>')" = 1 ] ||
+    { cat "/etc/pam.d/$1"; die "Fedora's $1 PAM file is not as expected"; }
+}
+gdm_pam gdm-password 's/^(account[[:space:]]+include[[:space:]]+)password-auth[[:space:]]*$/\1tuna-sssd/' \
+  '^account[[:space:]].*[[:space:]]tuna-sssd$'
+gdm_pam gdm-password-auth-substack 's/^(auth[[:space:]]+(substack|include)[[:space:]]+)password-auth[[:space:]]*$/\1tuna-sssd/' \
+  '^auth[[:space:]].*[[:space:]]tuna-sssd$'
+grep -qE '^auth[[:space:]]+(substack|include)[[:space:]]+gdm-password-auth-substack[[:space:]]*$' /etc/pam.d/gdm-password ||
+  { cat /etc/pam.d/gdm-password; die "gdm-password does not use gdm-password-auth-substack"; }
+# A desktop session without a home directory would end at once.
+timeout 30 mkhomedir_helper "$DIRUSER" || die "cannot make $DIRUSER's home directory"
+restorecon -RF /etc/pam.d /etc/gdm /etc/dconf /home || die "cannot label GDM's files"
+
+coproc KEYBOARD { exec python3 /t/gdm-keyboard.py; }
+read -r -t 60 reply <&"${KEYBOARD[0]}" && [ "$reply" = ready ] || die "cannot make the virtual keyboard"
+keyboard() { # COMMAND: in no argument, as it may hold a password
+  local reply
+  printf '%s\n' "$1" >&"${KEYBOARD[1]}" && read -r -t 30 reply <&"${KEYBOARD[0]}" && [ "$reply" = "done" ] ||
+    die "the virtual keyboard stopped"
+}
+since() { journalctl -b --after-cursor="$cursor" --no-pager -o cat; }
+seen() { since | grep -E -- "$1" >/dev/null; }
+wait_seen() { # SECONDS PATTERN: in the journal after $cursor
+  local end=$((SECONDS + $1))
+  until seen "$2"; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.5
+  done
+}
+gdm_sessions() { # UID: that user's logind sessions from gdm-password
+  local id
+  for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$(loginctl show-session "$id" -p User -p Service 2>/dev/null | sort | tr '\n' ' ')" != "Service=gdm-password User=$1 " ] ||
+      echo "$id"
+  done
+}
+password_prompt="received pam message of type 1 with payload 'Password"
+# Restarts GDM, types USER at its greeter until PAM is at work for that user, and
+# types PASSWORD at the password prompt. Sets $cursor before the user name.
+gdm_type() { # USER PASSWORD
+  local attempt end asked="Authenticate .*user=\"${1//./\\.}\" ->"
+  timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
+  systemctl reset-failed gdm.service 2>/dev/null
+  cursor=$(journal_cursor); [ -n "$cursor" ] || die "the journal has no cursor"
+  timeout 90 systemctl start gdm.service || die "gdm.service did not start"
+  # The greeter is up some time after its session is. Until then keys are lost,
+  # so: Escape, the name again, and look for what PAM and the broker say.
+  wait_seen 90 'GNOME Shell started' || echo "no start message from the greeter's GNOME Shell"
+  for attempt in 1 2 3 4 5 6; do
+    cursor=$(journal_cursor); [ -n "$cursor" ] || die "the journal has no cursor"
+    keyboard "type $1"
+    end=$((SECONDS + 15))
+    while [ "$SECONDS" -lt "$end" ]; do
+      # The broker's line names the user that was typed. Without any such line,
+      # the prompt alone has to do: broker_answered then fails, and says why.
+      if seen "$asked" || { seen "$password_prompt" && ! seen 'Authenticate .*user='; }; then
+        wait_seen 10 "$password_prompt" || echo "GDM logged no password prompt for $1"
+        # The greeter enables its entry only once it has the question.
+        sleep 2
+        keyboard "type $2"
+        return 0
+      fi
+      sleep 0.5
+    done
+    echo "attempt $attempt: the greeter has not asked PAM about $1"
+    keyboard esc
+    sleep 2
+  done
+  return 1
+}
+gdm_fail() { # NAME WHY
+  bad "$1" "$2" "$(loginctl list-sessions --no-legend 2>&1)"$'\n'"GDM's journal:"$'\n'"$(
+    timeout 10 journalctl -b --after-cursor="$cursor" --no-pager -o short-monotonic | grep -iE 'gdm|pam|gnome-shell' | tail -n 60 | redact)"$'\n'"AVC denials:"$'\n'"$(
+    timeout 20 ausearch --input-logs -m AVC -ts boot 2>/dev/null | tail -n 20)"
+}
+gdm_refused() { # NAME USER PASSWORD PAM_MESSAGE: PAM says so, and there is no session
+  local uid
+  uid=$(lookup id -u "$2") || die "SSSD does not resolve $2"
+  if ! gdm_type "$2" "$3"; then gdm_fail "$1" "the greeter did not take the user name"
+  elif ! wait_seen 30 "$4"; then gdm_fail "$1" "no '$4' in the journal"
+  elif [ -n "$(gdm_sessions "$uid")" ]; then gdm_fail "$1" "there is a session"
+  else ok "$1"; fi
+}
+gdm_accepted() { # NAME USER PASSWORD
+  local uid end
+  uid=$(lookup id -u "$2") || die "SSSD does not resolve $2"
+  if ! gdm_type "$2" "$3"; then gdm_fail "$1" "the greeter did not take the user name"; return; fi
+  end=$((SECONDS + 60))
+  until [ -n "$(gdm_sessions "$uid")" ]; do
+    [ "$SECONDS" -lt "$end" ] || { gdm_fail "$1" "no logind session with Service=gdm-password within 60 s"; return; }
+    sleep 0.5
+  done
+  ok "$1"
+}
+user_re=${DIRUSER//./\\.}
+gdm_refused "C1: GDM, gdm-password: $NAME, wrong password, no session" "$DIRUSER" wrong \
+  "pam_sss\(gdm-password:auth\): authentication failure.*user=$user_re"
+broker_answered "C1: GDM: tuna-idbroker answered UserUnknown for $NAME, wrong password"
+if [ "$DIRECTORY" = ipa ]; then
+  gdm_refused "C1: GDM, gdm-password: ipadenied, refused by HBAC, no session" "$DENIED" "$DENIED_PW" \
+    "pam_sss\(gdm-password:account\): Access denied for user ${DENIED//./\\.}"
+fi
+gdm_accepted "C1: GDM, gdm-password: $NAME logs in, gets a logind session" "$DIRUSER" "$DIRUSER_PW"
+broker_answered "C1: GDM: tuna-idbroker answered UserUnknown for $NAME"
+timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
 mode=$(getenforce)
 if [ "$mode" = Enforcing ]; then ok "SELinux is still enforcing"; else bad "SELinux is still enforcing" "$mode"; fi
 
