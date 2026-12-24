@@ -6,6 +6,7 @@ use std::io::Write;
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::thread;
+use std::time::Duration;
 
 use pam_tuna::relay::{
     self, ConvFailed, Item, Options, Pam, PamCode, RelayError, check_socket, custom_json_type,
@@ -269,7 +270,7 @@ fn answer_with_nul_is_sent_as_no_answer() {
 #[test]
 fn no_user_never_contacts_broker() {
     let mut pam = FakePam::default();
-    let (code, err) = relay::run::<UnixStream>(PamOp::Authenticate, 0, &mut pam, || {
+    let (code, err) = relay::run(PamOp::Authenticate, 0, &mut pam, || {
         panic!("must not connect")
     });
     assert_eq!(code, PamCode::UserUnknown);
@@ -437,7 +438,7 @@ fn user_name_length_bounds() {
             ..Default::default()
         };
         let mut connected = false;
-        let (code, _) = relay::run::<UnixStream>(PamOp::Authenticate, 0, &mut pam, || {
+        let (code, _) = relay::run(PamOp::Authenticate, 0, &mut pam, || {
             connected = true;
             Err(RelayError::Unavailable(std::io::Error::other("stop")))
         });
@@ -551,4 +552,53 @@ fn success_for_an_account_outside_the_tuna_range_fails_closed() {
         let (code, _) = yes_for(Some(account), PamOp::Authenticate);
         assert_eq!(code, PamCode::Success, "{account}");
     }
+}
+
+/// The read timeout covers a whole frame: a broker that sends a byte at a
+/// time, each within the timeout, must not hold the PAM process.
+#[test]
+fn a_frame_trickled_past_the_timeout_fails_closed() {
+    let (s, h) = broker(|b| {
+        recv(b);
+        let mut frame = Vec::new();
+        proto::write_frame(
+            &mut frame,
+            &BrokerMsg::Verdict(Verdict::Success).encode().unwrap(),
+        )
+        .unwrap();
+        for byte in frame {
+            thread::sleep(Duration::from_millis(100));
+            // The relay hangs up once its deadline passes.
+            if b.write_all(&[byte]).is_err() {
+                break;
+            }
+        }
+    });
+    s.set_read_timeout(Some(Duration::from_millis(300)))
+        .unwrap();
+    let (code, err) = run(&mut alice(), s);
+    h.join().unwrap();
+    assert_eq!(code, PamCode::SystemErr, "{err:?}");
+    assert!(matches!(err, Some(RelayError::Io(_))), "{err:?}");
+}
+
+/// Each frame gets the whole timeout: it is not a limit on the transaction.
+#[test]
+fn every_frame_gets_its_own_deadline() {
+    let (s, h) = broker(|b| {
+        recv(b);
+        for _ in 0..3 {
+            thread::sleep(Duration::from_millis(200));
+            send(b, BrokerMsg::Prompt(Prompt::Info("waiting".into())));
+            recv(b);
+        }
+        send(b, BrokerMsg::Verdict(Verdict::Success));
+    });
+    s.set_read_timeout(Some(Duration::from_millis(500)))
+        .unwrap();
+    let mut pam = alice();
+    pam.answers = vec![Ok(None), Ok(None), Ok(None)];
+    let (code, err) = run(&mut pam, s);
+    h.join().unwrap();
+    assert_eq!(code, PamCode::Success, "{err:?}");
 }
