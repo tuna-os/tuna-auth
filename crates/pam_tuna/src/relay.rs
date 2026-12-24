@@ -1,6 +1,7 @@
 //! The module's logic, in safe Rust. `ffi` supplies a [`Pam`]
 //! implementation backed by the real PAM handle; tests supply fakes.
 
+use std::ffi::CStr;
 use std::fmt;
 use std::io::{self, Read};
 use std::ops::RangeInclusive;
@@ -65,13 +66,24 @@ pub enum Item {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ConvFailed;
 
+/// A PAM item that is set but is not UTF-8.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct NotUtf8;
+
+/// A string item as PAM holds it: `None` if unset.
+pub fn item_string(value: Option<&CStr>) -> Result<Option<String>, NotUtf8> {
+    value
+        .map(|v| v.to_str().map(str::to_owned).map_err(|_| NotUtf8))
+        .transpose()
+}
+
 /// What the module needs from PAM. Implemented over the real handle in
 /// `ffi`, and by fakes in tests.
 pub trait Pam {
     /// `pam_get_user`, which may prompt.
     fn user(&mut self) -> Option<String>;
-    /// `pam_get_item` for a string item. `None` if unset or not UTF-8.
-    fn item(&self, item: Item) -> Option<String>;
+    /// `pam_get_item` for a string item. `Ok(None)` if unset.
+    fn item(&self, item: Item) -> Result<Option<String>, NotUtf8>;
     /// One text conversation message. `Ok(None)` for an informational
     /// message or an empty answer.
     fn converse(&mut self, prompt: &Prompt) -> Result<Option<Secret>, ConvFailed>;
@@ -161,6 +173,9 @@ pub enum RelayError {
     /// A PAM item is longer than the protocol carries. Sending it empty
     /// would make, say, a remote login look local.
     Oversized(Item),
+    /// A PAM item is not UTF-8, which the protocol cannot carry. Sending it
+    /// empty would make it look unset.
+    NotUtf8(Item),
 }
 
 impl fmt::Display for RelayError {
@@ -175,6 +190,7 @@ impl fmt::Display for RelayError {
             RelayError::Protocol(e) => write!(f, "broker protocol: {e}"),
             RelayError::Violation(why) => write!(f, "broker protocol violation: {why}"),
             RelayError::Oversized(item) => write!(f, "PAM item {item:?} is too long"),
+            RelayError::NotUtf8(item) => write!(f, "PAM item {item:?} is not UTF-8"),
         }
     }
 }
@@ -298,7 +314,7 @@ pub fn custom_json_type(supported: Option<&str>) -> Option<u8> {
 
 /// Collect the items for `Begin`, without contacting the broker. A user
 /// name that is missing, not UTF-8 or too long is `PAM_USER_UNKNOWN`. Any
-/// other item that is too long fails the transaction.
+/// other item that is not UTF-8 or is too long fails the transaction.
 pub fn begin(
     op: PamOp,
     flags: u32,
@@ -310,10 +326,13 @@ pub fn begin(
     };
     // An unset item is sent empty.
     let get = |item| {
-        let s = pam.item(item).unwrap_or_default();
+        let fail = |e: RelayError| (e.code(), Some(e));
+        let s = pam
+            .item(item)
+            .map_err(|NotUtf8| fail(RelayError::NotUtf8(item)))?
+            .unwrap_or_default();
         if s.len() > proto::MAX_STR {
-            let e = RelayError::Oversized(item);
-            return Err((e.code(), Some(e)));
+            return Err(fail(RelayError::Oversized(item)));
         }
         Ok(s)
     };

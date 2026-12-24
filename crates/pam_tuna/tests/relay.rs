@@ -9,7 +9,8 @@ use std::thread;
 use std::time::Duration;
 
 use pam_tuna::relay::{
-    self, ConvFailed, Item, Options, Pam, PamCode, RelayError, check_socket, custom_json_type,
+    self, ConvFailed, Item, NotUtf8, Options, Pam, PamCode, RelayError, check_socket,
+    custom_json_type, item_string,
 };
 use tuna_auth_proto::{self as proto, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Secret, Verdict};
 
@@ -23,21 +24,31 @@ struct FakePam {
     account: Option<Option<u32>>,
     /// One item to answer with a string of this length.
     long: Option<(Item, usize)>,
+    /// One item that is set but is not UTF-8.
+    not_utf8: Option<Item>,
+    /// One item that is unset.
+    unset: Option<Item>,
 }
 
 impl Pam for FakePam {
     fn user(&mut self) -> Option<String> {
         self.user.clone()
     }
-    fn item(&self, item: Item) -> Option<String> {
-        if let Some((_, n)) = self.long.filter(|(i, _)| *i == item) {
-            return Some("x".repeat(n));
+    fn item(&self, item: Item) -> Result<Option<String>, NotUtf8> {
+        if self.not_utf8 == Some(item) {
+            return Err(NotUtf8);
         }
-        match item {
+        if self.unset == Some(item) {
+            return Ok(None);
+        }
+        if let Some((_, n)) = self.long.filter(|(i, _)| *i == item) {
+            return Ok(Some("x".repeat(n)));
+        }
+        Ok(match item {
             Item::Service => Some("tuna-test".into()),
             Item::Tty => Some("/dev/tty1".into()),
             _ => None,
-        }
+        })
     }
     fn converse(&mut self, prompt: &Prompt) -> Result<Option<Secret>, ConvFailed> {
         self.seen.push(prompt.clone());
@@ -298,6 +309,47 @@ fn oversized_item_fails_the_transaction() {
         pam.long = Some((item, proto::MAX_STR));
         assert!(relay::begin(PamOp::Authenticate, 0, &mut pam).is_ok());
     }
+}
+
+#[test]
+fn item_that_is_not_utf8_fails_the_transaction() {
+    for item in [Item::Service, Item::Tty, Item::Rhost, Item::Ruser] {
+        let mut pam = FakePam {
+            not_utf8: Some(item),
+            ..alice()
+        };
+        let (code, err) = relay::run(PamOp::Authenticate, 0, &mut pam, || {
+            panic!("must not connect")
+        });
+        assert_eq!(code, PamCode::SystemErr, "{item:?}");
+        assert!(matches!(err, Some(RelayError::NotUtf8(i)) if i == item));
+    }
+}
+
+#[test]
+fn unset_item_is_sent_empty() {
+    for item in [Item::Service, Item::Tty, Item::Rhost, Item::Ruser] {
+        let mut pam = FakePam {
+            unset: Some(item),
+            ..alice()
+        };
+        let b = relay::begin(PamOp::Authenticate, 0, &mut pam).unwrap();
+        let sent = match item {
+            Item::Service => b.service,
+            Item::Tty => b.tty,
+            Item::Rhost => b.rhost,
+            Item::Ruser => b.ruser,
+        };
+        assert_eq!(sent, "", "{item:?}");
+    }
+}
+
+#[test]
+fn c_string_that_is_not_utf8_is_not_unset() {
+    assert_eq!(item_string(None), Ok(None));
+    assert_eq!(item_string(Some(c"")), Ok(Some(String::new())));
+    assert_eq!(item_string(Some(c"host")), Ok(Some("host".into())));
+    assert_eq!(item_string(Some(c"ho\xffst")), Err(NotUtf8));
 }
 
 #[test]

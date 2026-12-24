@@ -15,7 +15,7 @@
 use std::os::unix::net::UnixStream;
 use std::thread;
 
-use pam_tuna::relay::{self, ConvFailed, Item, Pam, PamCode};
+use pam_tuna::relay::{self, ConvFailed, Item, NotUtf8, Pam, PamCode};
 use tuna_auth_proto::{self as proto, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Secret, Verdict};
 
 const CASES: [(&str, &str, &str); 3] = [
@@ -45,8 +45,8 @@ impl Pam for Gdm {
     fn user(&mut self) -> Option<String> {
         Some("alice".into())
     }
-    fn item(&self, item: Item) -> Option<String> {
-        matches!(item, Item::Service).then(|| "gdm-switchable-auth".into())
+    fn item(&self, item: Item) -> Result<Option<String>, NotUtf8> {
+        Ok(matches!(item, Item::Service).then(|| "gdm-switchable-auth".into()))
     }
     fn converse(&mut self, prompt: &Prompt) -> Result<Option<Secret>, ConvFailed> {
         self.seen.push(prompt.clone());
