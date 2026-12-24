@@ -1,8 +1,8 @@
 //! The PAM FFI: the only `unsafe` code in pam_tuna.
 //!
 //! Kept to: the `pam_sm_*` exports, `pam_get_user`, `pam_get_item`,
-//! `pam_modutil_getpwnam`, one conversation call, GDM's CustomJSON struct, `free`, `geteuid` and
-//! `syslog`. Everything else is in [`crate::relay`].
+//! `pam_modutil_getpwnam`, one conversation call, GDM's CustomJSON struct, `free`, `geteuid`,
+//! `secure_getenv` and `syslog`. Everything else is in [`crate::relay`].
 
 #![allow(unsafe_code)]
 
@@ -108,6 +108,7 @@ unsafe extern "C" {
 unsafe extern "C" {
     fn free(p: *mut c_void);
     fn geteuid() -> u32;
+    fn secure_getenv(name: *const c_char) -> *const c_char;
     fn syslog(priority: c_int, format: *const c_char, ...);
 }
 
@@ -327,6 +328,21 @@ unsafe fn args<'a>(argc: c_int, argv: *const *const c_char) -> Option<Vec<&'a st
         .collect()
 }
 
+/// GDM's list of PAM extensions, from the environment. Ignored in
+/// secure-execution (setuid, setgid, file capability) processes, where
+/// whoever ran the program chose the environment. GDM's session worker is
+/// not one.
+fn gdm_extensions() -> Option<String> {
+    // SAFETY: a valid NUL-terminated name.
+    let p = unsafe { secure_getenv(c"GDM_SUPPORTED_PAM_EXTENSIONS".as_ptr()) };
+    if p.is_null() {
+        return None;
+    }
+    // SAFETY: a NUL-terminated string in the environment, copied at once.
+    let s = unsafe { CStr::from_ptr(p) };
+    s.to_str().ok().map(str::to_owned)
+}
+
 fn op_name(op: PamOp) -> &'static str {
     match op {
         PamOp::Authenticate => "auth",
@@ -361,11 +377,7 @@ fn entry(
                 return PamCode::ServiceErr;
             }
         };
-        let json_type = relay::custom_json_type(
-            std::env::var("GDM_SUPPORTED_PAM_EXTENSIONS")
-                .ok()
-                .as_deref(),
-        );
+        let json_type = relay::custom_json_type(gdm_extensions().as_deref());
         let mut h = Handle { pamh, json_type };
         // SAFETY: geteuid cannot fail.
         let euid = unsafe { geteuid() };
@@ -463,4 +475,84 @@ pub unsafe extern "C" fn pam_sm_setcred(
     _argv: *const *const c_char,
 ) -> c_int {
     PAM_SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::os::unix::fs::{PermissionsExt, chown};
+    use std::process::Command;
+    use std::{env, fs};
+
+    use super::gdm_extensions;
+
+    const CHILD: &str = "PAM_TUNA_TEST_CHILD";
+    const AT_SECURE: u64 = 23;
+
+    unsafe extern "C" {
+        fn getauxval(kind: u64) -> u64;
+    }
+
+    /// The IDs on one line of `/proc/self/status`.
+    fn ids(status: &str, key: &str) -> Vec<u32> {
+        let line = status.lines().find_map(|l| l.strip_prefix(key));
+        let words = line.unwrap_or_default().split_whitespace();
+        words.filter_map(|w| w.parse().ok()).collect()
+    }
+
+    /// Runs a copy of this test binary as a setgid program, which the kernel
+    /// starts in secure-execution mode. That needs a second group (or root)
+    /// and no `no_new_privs`; GitHub's runners have both.
+    #[test]
+    fn gdm_extensions_are_ignored_in_secure_execution() {
+        if env::var_os(CHILD).is_some() {
+            // SAFETY: getauxval only reads the auxiliary vector.
+            let secure = unsafe { getauxval(AT_SECURE) };
+            println!("secure={secure} extensions={:?}", gdm_extensions());
+            return;
+        }
+        let exe = env::current_exe().expect("test binary");
+        let copy = exe.with_extension("setgid");
+        fs::copy(&exe, &copy).expect("copy");
+        let run = || {
+            let out = Command::new(&copy)
+                .args(["--exact", "--nocapture"])
+                .arg("ffi::tests::gdm_extensions_are_ignored_in_secure_execution")
+                .env(CHILD, "1")
+                .env("GDM_SUPPORTED_PAM_EXTENSIONS", "x")
+                .output()
+                .expect("run the copy");
+            String::from_utf8_lossy(&out.stdout).into_owned()
+        };
+        let plain = run();
+
+        let status = fs::read_to_string("/proc/self/status").expect("status");
+        let egid = ids(&status, "Gid:")[1];
+        let other = if ids(&status, "Uid:")[1] == 0 {
+            Some(65534)
+        } else {
+            ids(&status, "Groups:").into_iter().find(|&g| g != egid)
+        };
+        let setgid = other.map(|g| {
+            chown(&copy, None, Some(g)).expect("chgrp");
+            fs::set_permissions(&copy, fs::Permissions::from_mode(0o2755)).expect("chmod");
+            run()
+        });
+        fs::remove_file(&copy).expect("remove the copy");
+
+        // GDM's session worker is not secure-execution: the list is read.
+        assert!(
+            plain.contains(r#"secure=0 extensions=Some("x")"#),
+            "{plain}"
+        );
+        match setgid {
+            Some(out) if out.contains("secure=1") => {
+                assert!(out.contains("secure=1 extensions=None"), "{out}");
+            }
+            // Do not let CI pass without having checked anything.
+            out => assert!(
+                env::var_os("GITHUB_ACTIONS").is_none(),
+                "no secure-execution process: {out:?}"
+            ),
+        }
+    }
 }
