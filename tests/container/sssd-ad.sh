@@ -13,7 +13,7 @@
 #
 # With SSSDTEST_CLIENT=vm the client is a Fedora VM instead, joined to the same
 # kind of domain controller: C5's refused start under systemd, and C1's ssh
-# logins through Fedora's own sshd unit and PAM file. See sssd-ad-vm.sh and
+# and console logins through Fedora's own units and PAM files. See sssd-ad-vm.sh and
 # sssd-ad-vm-guest.sh. That needs a /dev/kvm which this user can read and write
 # (SSSDTEST_KVM names another path); there is no fallback to emulation.
 #

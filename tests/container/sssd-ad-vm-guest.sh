@@ -5,7 +5,8 @@
 # Joins the VM to the throwaway Samba AD domain and checks, for
 # docs/test-plan-sssd.md: C5, that systemd refuses to start tuna-idbroker while
 # SSSD serves its provider's domain; and C1, ssh logins through Fedora's own
-# sshd.service and /etc/pam.d/sshd, with SELinux enforcing.
+# sshd.service and /etc/pam.d/sshd, and console logins through its
+# serial-getty@.service, agetty, login and /etc/pam.d/login, with SELinux enforcing.
 # Writes to the second serial port. Runs itself again with "checks" as LIMIT for
 # the work proper, for at most LIMIT seconds, and ends with one line
 # "=== RESULT exit=E passed=N failed=N known=N ===", which sssd-ad-vm.sh needs.
@@ -250,14 +251,51 @@ then ok "C1: ssh, Fedora's PAM file: aduser, wrong password"
 else bad "C1: ssh, Fedora's PAM file: aduser, wrong password" "exit $SSH_RC" "stdout: $SSH_OUT"$'\n'"stderr: $SSH_ERR"; fi
 ssh_accepted "C1: ssh, Fedora's PAM file: aduser logs in" "$ADUSER" "$ADUSER_PW"
 ssh_accepted "C1: ssh, Fedora's PAM file: local user logs in" bob "local pw"
-name="C1: ssh: tuna-idbroker answered UserUnknown for aduser"
-# sshd is confined, unlike pamtester above: this needs dist/selinux. Without the
-# broker's answer the logins above work all the same, through pam_sss.
-if in_journal "$aduser_unknown" "$cursor"; then ok "$name"
-else
+# sshd and login are confined, unlike pamtester above: this needs dist/selinux.
+# Without the broker's answer the logins work all the same, through pam_sss.
+broker_answered() { # NAME: since $cursor
+  local denials
+  if in_journal "$aduser_unknown" "$cursor"; then ok "$1"; return; fi
   denials=$(timeout 20 ausearch --input-logs -m AVC -ts boot 2>/dev/null | grep -E 'tuna[-_]auth')
-  bad "$name" "not in its journal" "AVC denials: ${denials:-none for tuna-auth}"$'\n'"$(broker_journal)"
-fi
+  bad "$1" "not in its journal" "AVC denials: ${denials:-none for tuna-auth}"$'\n'"$(broker_journal)"
+}
+broker_answered "C1: ssh: tuna-idbroker answered UserUnknown for aduser"
+
+# ---- C1: console, through the packaged getty unit and PAM file. SELinux domains
+# as on a real console: getty_t, then local_login_t.
+phase "C1: console login"
+serial_port() { # PCI_SLOT: the name of the port that sssd-ad-vm.sh put there
+  local port
+  for port in /sys/class/tty/ttyS*; do
+    case $(readlink -f "$port") in */0000:00:"$1".0/*) echo "${port##*/}"; return ;; esac
+  done
+  return 1
+}
+GETTY_PORT=$(serial_port 10) || die "the VM has no serial port for agetty (PCI slot 10)"
+PERSON_PORT=$(serial_port 11) || die "the VM has no serial port for console-login.py (PCI slot 11)"
+echo "agetty on $GETTY_PORT, console-login.py on $PERSON_PORT"
+# As for sshd: only the auth and account lines that use system-auth change.
+cp /etc/pam.d/login "$RUN/login.pam"
+sed -i -E 's/^((auth|account)[[:space:]]+(substack|include)[[:space:]]+)system-auth[[:space:]]*$/\1tuna-sssd/' /etc/pam.d/login
+restorecon /etc/pam.d/login
+[ "$(grep -cE '^(auth|account)[[:space:]].*[[:space:]]tuna-sssd$' /etc/pam.d/login)" = 2 ] &&
+  [ "$(diff "$RUN/login.pam" /etc/pam.d/login | grep -c '^>')" = 2 ] || { cat /etc/pam.d/login; die "Fedora's login PAM file is not as expected"; }
+cursor=$(journal_cursor); [ -n "$cursor" ] || die "the journal has no cursor"
+# console-login.py has a limit of 40 s itself, so that it can say what was on the
+# terminal; the one here is for a driver that hangs.
+console() { # NAME USER PASSWORD shell|incorrect
+  local out rc unit=serial-getty@$GETTY_PORT.service
+  out=$(CONSOLE_PW=$3 timeout -k 2 45 python3 /t/console-login.py --line "$PERSON_PORT" "$GETTY_PORT" "$2" "$4" 2>&1); rc=$?
+  if [ "$rc" -eq 0 ]; then ok "$1"; return; fi
+  # login's own messages belong to the session's unit once there is one.
+  bad "$1" "exit $rc, want 0" "$out"$'\n'"journal of the getty and login:"$'\n'"$(
+    timeout 10 journalctl -b --after-cursor="$cursor" --no-pager -o short-monotonic \
+      "_SYSTEMD_UNIT=$unit" + "UNIT=$unit" + SYSLOG_IDENTIFIER=login | tail -n 40)"
+}
+console "C1: console, Fedora's PAM file: aduser, wrong password"       "$ADUSER" wrong        incorrect
+console "C1: console, Fedora's PAM file: aduser logs in, gets a shell" "$ADUSER" "$ADUSER_PW" shell
+console "C1: console, Fedora's PAM file: local user logs in"           bob       "local pw"   shell
+broker_answered "C1: console: tuna-idbroker answered UserUnknown for aduser"
 mode=$(getenforce)
 if [ "$mode" = Enforcing ]; then ok "SELinux is still enforcing"; else bad "SELinux is still enforcing" "$mode"; fi
 

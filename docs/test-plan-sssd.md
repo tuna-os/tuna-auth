@@ -216,21 +216,29 @@ rejects the DC's DNS answers), starts `sssd.service`, and installs the real
   `pam_selinux`, `pam_loginuid`, `pam_nologin` and the session lines are Fedora's.
   `aduser` logs in with a password and `id -un` prints the full name, a wrong
   password gets `Permission denied`, and `bob` logs in.
-- C1, broker: the journal shows `UserUnknown` for `aduser` when pamtester asks, and
-  when sshd does.
+- C1, console: the packaged `serial-getty@.service`, with `agetty`, `login` and
+  Fedora's `/etc/pam.d/login`, in which only the `auth` and `account` lines for
+  `system-auth` point to the stack above. The VM has two more serial ports, each the
+  other's far end: the getty runs on one, and `console-login.py` types the user name
+  and the password at the other. `aduser` gets a shell, where `id -un` prints the full
+  name and `tty` the getty's port, and after `exit` the login prompt is back. A wrong
+  password gets `Login incorrect` and no shell. `bob` gets a shell too.
+- C1, broker: the journal shows `UserUnknown` for `aduser` when pamtester asks, when
+  sshd does, and when `login` does.
 - SELinux: `/run/tuna-auth` and `pam.sock` have the type `tuna_auth_runtime_t`.
 
 **SELinux needs the module.** With Fedora 45's policy alone, the broker's socket has
-the general label `var_run_t`, and `sshd_session_t` may not even `getattr` that.
-`pam_tuna` then answers "unavailable", and the stack goes on to `pam_sss`: directory
-and local users log in, but a user of the broker could not log in through ssh.
+the general label `var_run_t`, and neither `sshd_session_t` nor `local_login_t`
+(`login`) may even `getattr` that. `pam_tuna` then answers "unavailable", and the
+stack goes on to `pam_sss`: directory and local users log in, but a user of the broker
+could not log in through ssh or at a console.
 `dist/selinux/tuna-auth.cil` gives the directory and the socket their own type, and
 lets the policy's login programs (`login_pgm`: sshd, `login`, GDM) look at them and
-connect. If sshd does not reach the broker, the run fails and prints the denials.
-Still open: only ssh is tested with it, not `login` or GDM; `tuna-idbroker` itself is
-not confined; and no package or image installs the module yet.
+connect. If sshd or `login` does not reach the broker, the run fails and prints the
+denials. Still open: ssh and `login` are tested with it, GDM is not; `tuna-idbroker`
+itself is not confined; and no package or image installs the module yet.
 
-It does not cover a GDM, greeter or console login, a FreeIPA client, an image that
+It does not cover a GDM or greeter login, a FreeIPA client, an image that
 ships the packages (Ohio), `realm join`, home directories, or a reboot. ssh is
 tested with the method `password` only.
 
@@ -359,12 +367,12 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
   The web login does not apply (see [C7](#c7-sssd-gdm-json-prompts-as-golden-files)).
   The smartcard has the same limits as for FreeIPA, and its certificate
   is not checked for revocation.
-- Both: a GDM or greeter login, a console login through `agetty` and Fedora's own
-  `login` PAM file, any login on an image that ships the packages, the real
-  broker's sign-in backends, and its user database (its half of C4 and C8). The last
+- Both: a GDM or greeter login, any login on an image that ships the packages, the
+  real broker's sign-in backends, and its user database (its half of C4 and C8). The last
   two do not exist yet.
-- FreeIPA: any login on a VM, and the refused start under systemd on an enrolled
-  client. Samba AD has both in the VM job, for ssh logins only.
+- FreeIPA: any login on a VM, with it a console login through `agetty` and Fedora's
+  own `login` PAM file, and the refused start under systemd on an enrolled client.
+  Samba AD has these in the VM job, for ssh and console logins.
 
 ## Teardown (remove everything)
 
@@ -654,7 +662,7 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh logins on a joined Fedora VM, with Fedora's own sshd unit and PAM file, SELinux enforcing and the module of `dist/selinux`; `tuna-idbroker` answers there too (`SSSD with Samba AD (VM)`). No GDM or greeter login, no `agetty`, no other login on a VM, no live run |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh and console logins on a joined Fedora VM, with Fedora's own sshd and serial getty units and PAM files, SELinux enforcing and the module of `dist/selinux`; `tuna-idbroker` answers there too (`SSSD with Samba AD (VM)`). No GDM or greeter login, no FreeIPA login on a VM, no live run |
 | C2 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | Both: measured with `tuna-idbroker`, which has no sign-in backend yet; measure again when one lands. No live run |
 | C3 | covered in CI: `SSSD with FreeIPA (containers)` | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: `tuna-idbroker` stopped, killed, and unable to start. A broker that hangs or hangs up fails closed by design. No live run |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
