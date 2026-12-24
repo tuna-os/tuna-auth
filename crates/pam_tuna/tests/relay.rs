@@ -308,7 +308,7 @@ fn missing_socket_is_authinfo_unavail() {
         ..Options::default()
     };
     let (code, err) = relay::run(PamOp::Authenticate, 0, &mut alice(), || {
-        relay::connect(&opts, uid())
+        relay::connect(&opts, 0)
     });
     assert_eq!(code, PamCode::AuthInfoUnavail);
     assert!(matches!(err, Some(RelayError::Unavailable(_))));
@@ -411,6 +411,44 @@ fn rand_suffix() -> u64 {
     use std::sync::atomic::{AtomicU64, Ordering};
     static N: AtomicU64 = AtomicU64::new(0);
     N.fetch_add(1, Ordering::Relaxed)
+}
+
+/// An application that is not root (some screen lockers) must get
+/// `AUTHINFO_UNAVAIL`, so its stack falls through, and never a success: not
+/// even from a socket of its own that passes every check for its UID.
+#[test]
+fn non_root_caller_is_authinfo_unavail_and_never_connects() {
+    let dir = tempdir();
+    let path = dir.join("pam.sock");
+    let l = UnixListener::bind(&path).unwrap();
+    std::fs::set_permissions(&dir, std::fs::Permissions::from_mode(0o755)).unwrap();
+    std::fs::set_permissions(&path, std::fs::Permissions::from_mode(0o600)).unwrap();
+    // If the shim connects, this broker says yes.
+    let yes = l.try_clone().unwrap();
+    thread::spawn(move || {
+        for mut s in yes.incoming().map(Result::unwrap) {
+            recv(&mut s);
+            send(&mut s, BrokerMsg::Verdict(Verdict::Success));
+        }
+    });
+    let opts = Options {
+        socket: path,
+        ..Options::default()
+    };
+    // The socket's owner, or any other non-root UID when the tests run as root.
+    let euid = if uid() == 0 { 65534 } else { uid() };
+    for op in [
+        PamOp::Authenticate,
+        PamOp::AcctMgmt,
+        PamOp::OpenSession,
+        PamOp::CloseSession,
+        PamOp::ChAuthTok,
+    ] {
+        let (code, err) = relay::run(op, 0, &mut alice(), || relay::connect(&opts, euid));
+        assert_eq!(code, PamCode::AuthInfoUnavail, "{op:?}: {err:?}");
+        assert!(err.is_some(), "{op:?}");
+    }
+    std::fs::remove_dir_all(&dir).unwrap();
 }
 
 // ------------------------------------------------ mutation-testing coverage
