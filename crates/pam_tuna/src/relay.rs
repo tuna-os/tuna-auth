@@ -3,6 +3,7 @@
 
 use std::fmt;
 use std::io::{self, Read, Write};
+use std::ops::RangeInclusive;
 use std::os::unix::fs::{FileTypeExt, MetadataExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
@@ -75,6 +76,8 @@ pub trait Pam {
     fn converse(&mut self, prompt: &Prompt) -> Result<Option<Secret>, ConvFailed>;
     /// The CustomJSON extension type index GDM advertised, if any.
     fn custom_json_type(&self) -> Option<u8>;
+    /// The UID NSS gives `user`. `None` if there is no such account.
+    fn uid(&self, user: &str) -> Option<u32>;
 }
 
 /// Module arguments from the PAM stack line.
@@ -86,6 +89,10 @@ pub struct Options {
     pub timeout: Duration,
     pub debug: bool,
 }
+
+/// The accounts the broker may approve: its UID range, the same as
+/// `tuna_userdb::UID_MIN..=UID_MAX` (a test compares them).
+pub const TUNA_UIDS: RangeInclusive<u32> = 2_000_300_000..=2_000_499_999;
 
 pub const DEFAULT_SOCKET: &str = "/run/tuna-auth/pam.sock";
 pub const DEFAULT_TIMEOUT: Duration = Duration::from_secs(900);
@@ -286,6 +293,17 @@ pub fn transact<S: Read + Write>(
         let payload = proto::read_frame(stream)?;
         let msg = BrokerMsg::decode(&payload).map_err(RelayError::Protocol)?;
         let prompt = match msg {
+            // The broker is not trusted with anyone else's account: it
+            // parses network input, and a success for `root` would be
+            // root. Looked up after the verdict, so that the broker can
+            // provision the user during the transaction.
+            BrokerMsg::Verdict(Verdict::Success)
+                if !pam.uid(&begin.user).is_some_and(|u| TUNA_UIDS.contains(&u)) =>
+            {
+                return Err(RelayError::Violation(
+                    "success for an account outside the Tuna UID range",
+                ));
+            }
             BrokerMsg::Verdict(v) => return Ok(v),
             BrokerMsg::Prompt(p) => p,
         };

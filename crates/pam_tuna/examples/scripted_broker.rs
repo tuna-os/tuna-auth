@@ -3,6 +3,8 @@
 //!
 //! - `alice`, password `correct horse`: success for auth and account.
 //! - `alice`, any other password: `AuthErr`.
+//! - `root`: treated like `alice`, as a compromised broker might; the shim
+//!   must refuse the success.
 //! - `locked`: auth succeeds, account says `AcctExpired`.
 //! - anyone else: `UserUnknown`.
 //!
@@ -27,7 +29,7 @@ fn handle(mut s: UnixStream) -> std::io::Result<()> {
     };
     eprintln!("broker: {:?} user={} service={}", b.op, b.user, b.service);
     let verdict = match (b.op, b.user.as_str()) {
-        (PamOp::Authenticate, "alice" | "locked") => {
+        (PamOp::Authenticate, "alice" | "locked" | "root") => {
             send(
                 &mut s,
                 BrokerMsg::Prompt(Prompt::Info("Tuna test broker".into())),

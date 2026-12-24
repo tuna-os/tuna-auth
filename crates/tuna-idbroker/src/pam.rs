@@ -97,6 +97,14 @@ impl Backend for Unavailable {
     }
 }
 
+/// The first frame of a connection, which must be `Begin`.
+pub fn read_begin<S: Read>(stream: &mut S) -> io::Result<Begin> {
+    match ClientMsg::decode(&proto::read_frame(stream)?)? {
+        ClientMsg::Begin(b) => Ok(b),
+        ClientMsg::Reply(_) => Err(io::Error::other("transaction without Begin")),
+    }
+}
+
 /// Everything one transaction needs.
 pub struct Broker {
     pub config: Config,
@@ -148,10 +156,12 @@ impl Broker {
     /// Errors end the connection without a verdict; the shim then fails
     /// closed.
     pub fn serve<S: Read + Write>(&self, stream: &mut S) -> io::Result<Verdict> {
-        let begin = match ClientMsg::decode(&proto::read_frame(stream)?)? {
-            ClientMsg::Begin(b) => b,
-            ClientMsg::Reply(_) => return Err(io::Error::other("transaction without Begin")),
-        };
+        let begin = read_begin(stream)?;
+        self.answer(stream, &begin)
+    }
+
+    /// [`serve`](Self::serve) after `Begin` has been read.
+    pub fn answer<S: Read + Write>(&self, stream: &mut S, begin: &Begin) -> io::Result<Verdict> {
         let json = begin.caps & proto::caps::GDM_CUSTOM_JSON != 0;
         let verdict = {
             let mut conv = Conversation {
@@ -159,7 +169,7 @@ impl Broker {
                 prompts: 0,
                 json,
             };
-            self.decide(&begin, &mut conv)?
+            self.decide(begin, &mut conv)?
         };
         // `{:?}` escapes control characters: whoever types the name must not
         // be able to add log lines.

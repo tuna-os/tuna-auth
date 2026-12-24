@@ -7,12 +7,16 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::Duration;
 
+use tuna_auth_proto::Verdict;
+
 use crate::log;
-use crate::pam::{Broker, peer_allowed};
+use crate::pam::{Broker, peer_allowed, read_begin};
 
 /// Concurrent PAM transactions. A login screen, a lock screen and a few
 /// `sudo` prompts at once is the normal ceiling.
 pub const MAX_CONCURRENT: usize = 16;
+/// Longest wait for `Begin`, which the shim sends as soon as it connects.
+pub const BEGIN_TIMEOUT: Duration = Duration::from_secs(5);
 /// Longest wait for the person to answer a prompt, or for the shim.
 pub const READ_TIMEOUT: Duration = Duration::from_secs(600);
 pub const WRITE_TIMEOUT: Duration = Duration::from_secs(30);
@@ -29,6 +33,15 @@ fn peer_uid(s: &UnixStream) -> Option<u32> {
     rustix::net::sockopt::socket_peercred(s)
         .ok()
         .map(|c| c.uid.as_raw())
+}
+
+/// One accepted connection, with its timeouts.
+pub fn transaction(broker: &Broker, stream: &mut UnixStream) -> std::io::Result<Verdict> {
+    stream.set_read_timeout(Some(BEGIN_TIMEOUT))?;
+    stream.set_write_timeout(Some(WRITE_TIMEOUT))?;
+    let begin = read_begin(stream)?;
+    stream.set_read_timeout(Some(READ_TIMEOUT))?;
+    broker.answer(stream, &begin)
 }
 
 /// Serve the PAM socket until the listener fails.
@@ -58,12 +71,7 @@ pub fn serve_pam(listener: UnixListener, broker: Arc<Broker>) -> std::io::Result
         let broker = broker.clone();
         let spawned = thread::Builder::new().name("pam".into()).spawn(move || {
             let _slot = slot;
-            if stream.set_read_timeout(Some(READ_TIMEOUT)).is_err()
-                || stream.set_write_timeout(Some(WRITE_TIMEOUT)).is_err()
-            {
-                return;
-            }
-            if let Err(e) = broker.serve(&mut stream) {
+            if let Err(e) = transaction(&broker, &mut stream) {
                 log::warn(&format!("pam: transaction ended without a verdict: {e}"));
             }
         });

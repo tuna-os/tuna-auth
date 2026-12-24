@@ -9,7 +9,9 @@
 //! through as opaque bytes.
 //!
 //! **Fail closed.** Only a `Verdict::Success` frame from the broker turns
-//! into `PAM_SUCCESS` (and `pam_sm_setcred`, which never authenticates).
+//! into `PAM_SUCCESS` (and `pam_sm_setcred`, which never authenticates),
+//! and only for an account in the broker's UID range, so that a compromised
+//! broker cannot approve `root` or another source's user.
 //! A missing broker is `PAM_AUTHINFO_UNAVAIL`, so a stack can fall through
 //! to `pam_unix`. Every other error is `PAM_SYSTEM_ERR` or the operation's
 //! own failure code.

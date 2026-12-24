@@ -35,6 +35,8 @@ account  [success=done user_unknown=ignore authinfo_unavail=ignore default=die] 
 account  required pam_unix.so
 EOF
 useradd -m bob && echo 'bob:local pw' | chpasswd || { echo "cannot create bob"; exit 2; }
+# The broker's own user: the shim accepts a success only for a UID in its range.
+useradd -M -l -u 2000300000 alice || { echo "cannot create alice"; exit 2; }
 
 pass=0 fail=0
 check() { # NAME EXPECT(0|1) INPUT ARGS...
@@ -56,6 +58,7 @@ for _ in $(seq 50); do [ -S "$SOCK" ] && break; sleep 0.1; done
 check "right password authenticates"        0 "correct horse" tuna-test alice authenticate
 check "wrong password fails"                1 "wrong"         tuna-test alice authenticate
 check "unknown user fails"                  1 "correct horse" tuna-test mallory authenticate
+check "broker cannot approve root"          1 "correct horse" tuna-test root authenticate
 check "account ok"                          0 ""              tuna-test alice acct_mgmt
 check "expired account fails"               1 ""              tuna-test locked acct_mgmt
 check "auth then account in one handle"     0 "correct horse" tuna-test alice authenticate acct_mgmt

@@ -5,12 +5,14 @@
 use std::io;
 use std::os::unix::net::UnixStream;
 use std::thread;
+use std::time::Duration;
 
 use tuna_auth_proto::{
     self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Secret, Verdict,
 };
 use tuna_idbroker::config::{Config, Provider};
 use tuna_idbroker::pam::{Backend, Broker, Conversation, peer_allowed};
+use tuna_idbroker::server;
 
 fn config() -> Config {
     Config::from_sources([(
@@ -203,4 +205,17 @@ fn only_root_peers() {
     assert!(peer_allowed(0));
     assert!(!peer_allowed(1000));
     assert!(!peer_allowed(65534));
+}
+
+/// The shim sends `Begin` as soon as it connects. A peer that does not (a
+/// stopped `sudo`, say) must not keep one of the few transaction slots for
+/// as long as a person may take to answer a prompt.
+#[test]
+fn a_peer_that_sends_no_begin_is_dropped_quickly() {
+    let (mut a, _silent) = UnixStream::pair().unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(server::transaction(&Broker::new(config()), &mut a).is_err());
+    });
+    assert_eq!(ended.recv_timeout(Duration::from_secs(15)), Ok(true));
 }
