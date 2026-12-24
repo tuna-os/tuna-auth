@@ -2,8 +2,9 @@
 
 Issue: tuna-os/tuna-auth#60 (split from #2). Status: **no live run done yet**;
 see the results table. Part of both sides runs in CI, in containers: see
-[Samba AD](#in-ci-samba-ad) and [FreeIPA](#in-ci-freeipa). A VM client is there
-for Samba AD only: see [Samba AD, VM client](#in-ci-samba-ad-with-a-vm-client).
+[Samba AD](#in-ci-samba-ad) and [FreeIPA](#in-ci-freeipa). Both have a VM client
+too: see [Samba AD, VM client](#in-ci-samba-ad-with-a-vm-client) and
+[FreeIPA, VM client](#in-ci-freeipa-with-a-vm-client).
 
 ## Scope and design
 
@@ -191,7 +192,7 @@ Not covered: see [Not covered in CI](#not-covered-in-ci).
 The job `SSSD with Samba AD (VM)` of `sssd.yml` runs `tests/container/sssd-ad.sh`
 with `SSSDTEST_CLIENT=vm`. The domain controller is the same container, but the
 client is a VM: Fedora 45's own cloud image, pinned by its SHA-256, booted with
-QEMU/KVM in a container beside the DC (`tests/container/sssd-ad-vm.sh`). To run it
+QEMU/KVM in a container beside the DC (`tests/container/sssd-vm.sh`). To run it
 elsewhere, `/dev/kvm` must be readable and writable for the user; without it the
 script stops at once, and never uses emulation. The disk is a throwaway overlay.
 
@@ -200,7 +201,7 @@ in the join names its sender's address, and Samba refuses it when it arrives fro
 another one (`gensec_unwrap failed - NT_STATUS_ACCESS_DENIED`). So the guest takes the
 address of its container for its traffic to the DC.
 
-In the guest, `tests/container/sssd-ad-vm-guest.sh` joins the domain with `adcli`,
+In the guest, `tests/container/sssd-vm-guest.sh` joins the domain with `adcli`,
 selects authselect's `sssd` profile, upgrades `c-ares` (with the image's 1.34.8, SSSD
 rejects the DC's DNS answers), starts `sssd.service`, and installs the real
 `tuna-idbroker` with its shipped units and its SELinux module
@@ -354,6 +355,29 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
   container: no real card, reader or `pcscd`, no removal of the card, one
   certificate only, no GDM or greeter. `authenticate` only.
 
+## In CI: FreeIPA with a VM client
+
+The job `SSSD with FreeIPA (VM)` of `sssd.yml` runs `tests/container/sssd-ipa.sh`
+with `SSSDTEST_CLIENT=vm`. The server is the same container as above, and the client
+is the same VM as for [Samba AD](#in-ci-samba-ad-with-a-vm-client), with the same
+two scripts. It needs podman and KVM.
+
+The guest is enrolled by hand, as the container client is: the host entry and keytab
+are made on the server, and `krb5.conf` and `sssd.conf` are written. So
+`ipa-client-install` is not tested. Unlike in the container, `selinux_provider` is
+SSSD's default, `ipa`. The server's name is in the guest's `/etc/hosts`. UIDs are in
+the range that the rootless server needs, 60001 to 65000.
+
+It makes the checks that the Samba AD VM job makes, with `ipauser` for `aduser`:
+C5's refused start under systemd on an enrolled client, C1's ssh and console logins
+through Fedora's own units and PAM files, the broker's `UserUnknown`, and the SELinux
+types. In addition `ipadenied`, with the right password, is refused over ssh, where
+sshd's journal shows that the account step (HBAC) did it, and at the console, where
+`login` says `Permission denied`.
+
+It does not cover a GDM or greeter login, C7, `ipa-client-install`, a one-time code,
+an external IdP, a passkey or a smartcard on the VM, home directories, or a reboot.
+
 ## Not covered in CI
 
 - FreeIPA: C7, for a password because of the SSSD bug; a passkey sign-in, with a
@@ -370,9 +394,7 @@ Last, with SSSD's `[pam]` section and `gdm-json-client` as for Samba AD:
 - Both: a GDM or greeter login, any login on an image that ships the packages, the
   real broker's sign-in backends, and its user database (its half of C4 and C8). The last
   two do not exist yet.
-- FreeIPA: any login on a VM, with it a console login through `agetty` and Fedora's
-  own `login` PAM file, and the refused start under systemd on an enrolled client.
-  Samba AD has these in the VM job, for ssh and console logins.
+- FreeIPA: `ipa-client-install` itself, also on the VM.
 
 ## Teardown (remove everything)
 
@@ -480,7 +502,7 @@ broker then does not start. A change to `sssd.conf` counts from the next start.
 
 `Restart=on-failure` repeats a refused start until systemd's start limit; the
 service then stays in `failed`. `tests/container/systemd-inner.sh`, and on a joined
-client `tests/container/sssd-ad-vm-guest.sh`, check that a local user can log in
+client `tests/container/sssd-vm-guest.sh`, check that a local user can log in
 after that. A login during the retries can fail closed,
 because the socket still accepts it; that is not tested. After fixing the
 configuration, clear both units: `systemctl reset-failed tuna-idbroker.service
@@ -662,11 +684,11 @@ leaves directory lookups working, and vice versa.
 
 | ID | FreeIPA | Samba AD | Date | Notes |
 |----|---------|----------|------|-------|
-| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh and console logins on a joined Fedora VM, with Fedora's own sshd and serial getty units and PAM files, SELinux enforcing and the module of `dist/selinux`; `tuna-idbroker` answers there too (`SSSD with Samba AD (VM)`). No GDM or greeter login, no FreeIPA login on a VM, no live run |
+| C1 | not run | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; directory user also with `tuna-idbroker`). FreeIPA: partly covered in CI by `SSSD with FreeIPA (containers)`: directory, broker and local users, wrong passwords, a user refused by HBAC; directory user also with `tuna-idbroker`. Both: real ssh logins through sshd in the client container, by password and keyboard-interactive, and real console logins through `login` on a pseudo-terminal there, both with `tuna-idbroker`. Samba AD: also ssh and console logins on a joined Fedora VM, with Fedora's own sshd and serial getty units and PAM files, SELinux enforcing and the module of `dist/selinux`; `tuna-idbroker` answers there too (`SSSD with Samba AD (VM)`). FreeIPA: the same on an enrolled Fedora VM, where a user refused by HBAC is refused too (`SSSD with FreeIPA (VM)`). No GDM or greeter login, no live run |
 | C2 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | Both: measured with `tuna-idbroker`, which has no sign-in backend yet; measure again when one lands. No live run |
 | C3 | covered in CI: `SSSD with FreeIPA (containers)` | not run | | Samba AD: partly covered in CI by sssd.yml (scripted broker; stopped broker also with `tuna-idbroker`). FreeIPA: `tuna-idbroker` stopped, killed, and unable to start. A broker that hangs or hangs up fails closed by design. No live run |
 | C4 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |
-| C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD. Samba AD: also on a joined Fedora VM with SSSD running (`SSSD with Samba AD (VM)`). Open: FreeIPA under systemd; `krb5_realm` in other case and a trailing dot on a joined client |
+| C5 | not run | not run | | Unit tests. Both: the check against a live sssd.conf runs in CI (sssd.yml); the refused start under systemd in ci.yml, without SSSD. Samba AD: also on a joined Fedora VM with SSSD running (`SSSD with Samba AD (VM)`). FreeIPA: also on an enrolled Fedora VM (`SSSD with FreeIPA (VM)`). Open: `krb5_realm` in other case and a trailing dot on a joined client |
 | C6 | covered in CI: `SSSD with FreeIPA (containers)` | covered in CI: `SSSD with Samba AD (containers)` | | sssd.yml, with the scripted broker, `curl`, and `sssd_kcm` started without its systemd units. No live run |
 | C7 | not run | not run | | Both: password login not proven, blocked by SSSD/sssd#9824; sssd.yml expects that bug and fails once it is fixed. FreeIPA, password plus OTP: sssd.yml checks that the password alone does not sign in, and prints what the user gets. FreeIPA, external IdP: sssd.yml compares the request with the golden file, and checks that the right identity signs in and a wrong one does not, against a mock provider. FreeIPA, smartcard: sssd.yml compares the request with the golden file, and checks that the right PIN signs in and a wrong one does not, with a SoftHSM token. Samba AD, smartcard: the same checks, with PKINIT at Samba's KDC and no revocation check. Both, passkey: sssd.yml compares the request with the golden file (FreeIPA: except for the random challenge, whose form is checked); no sign-in, no security key. Samba AD, web login: not applicable, its KDC has no such mechanism. No GDM or greeter. A passkey sign-in (both) is open |
 | C8 | not run | not run | | Both: SSSD's half covered in CI by sssd.yml (scripted broker) |

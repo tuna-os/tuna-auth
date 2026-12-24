@@ -1,20 +1,31 @@
 #!/usr/bin/bash
-# Runs inside the VM that sssd-ad-vm.sh boots, as root and as a systemd unit:
-#   sssd-ad-vm-guest.sh DC_IP LIMIT CLIENT_IP
-# CLIENT_IP is the address that the DC sees for this VM, behind QEMU's NAT.
-# Joins the VM to the throwaway Samba AD domain and checks, for
-# docs/test-plan-sssd.md: C5, that systemd refuses to start tuna-idbroker while
-# SSSD serves its provider's domain; and C1, ssh logins through Fedora's own
-# sshd.service and /etc/pam.d/sshd, and console logins through its
+# Runs inside the VM that sssd-vm.sh boots, as root and as a systemd unit:
+#   sssd-vm-guest.sh ad|ipa SERVER_IP LIMIT CLIENT_IP
+# SERVER_IP is the throwaway domain's server: Samba AD's DC, or FreeIPA's.
+# CLIENT_IP is the address that it sees for this VM, behind QEMU's NAT.
+# Joins the VM to the domain, or enrolls it with what the server made for it, and
+# checks, for docs/test-plan-sssd.md: C5, that systemd refuses to start
+# tuna-idbroker while SSSD serves its provider's domain; and C1, ssh logins through
+# Fedora's own sshd.service and /etc/pam.d/sshd, and console logins through its
 # serial-getty@.service, agetty, login and /etc/pam.d/login, with SELinux enforcing.
+# With FreeIPA, also that both refuse a user whom its access rules do not let in.
 # Writes to the second serial port. Runs itself again with "checks" as LIMIT for
 # the work proper, for at most LIMIT seconds, and ends with one line
-# "=== RESULT exit=E passed=N failed=N known=N ===", which sssd-ad-vm.sh needs.
+# "=== RESULT exit=E passed=N failed=N known=N ===", which sssd-vm.sh needs.
 set -uo pipefail
-DC_IP=$1
-LIMIT=$2
-CLIENT_IP=$3
-ADUSER=aduser@ad.tunatest.lan
+DIRECTORY=$1
+SERVER_IP=$2
+LIMIT=$3
+CLIENT_IP=$4
+case $DIRECTORY in
+  ad) DOMAIN=ad.tunatest.lan NAME=aduser ;;
+  ipa) DOMAIN=ipa.tunatest.lan NAME=ipauser ;;
+  *) echo "the directory is 'ad' or 'ipa', not '$DIRECTORY'"; exit 2 ;;
+esac
+# The directory's user who logs in.
+DIRUSER=$NAME@$DOMAIN
+# No access rule on the FreeIPA server lets this one in.
+DENIED=ipadenied@$DOMAIN
 RUN=/run/tunatest
 RESULTS=$RUN/results
 
@@ -22,7 +33,7 @@ if [ "$LIMIT" != checks ]; then
   exec </dev/null >/dev/ttyS1 2>&1
   stty -F /dev/ttyS1 -opost
   mkdir -m 0700 "$RUN" && touch "$RESULTS"
-  timeout -k 10 "$LIMIT" bash "$0" "$DC_IP" checks "$CLIENT_IP"; rc=$?
+  timeout -k 10 "$LIMIT" bash "$0" "$DIRECTORY" "$SERVER_IP" checks "$CLIENT_IP"; rc=$?
   case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
   [ "$rc" -le 1 ] || rc=2
   pass=$(grep -c '^ok' "$RESULTS") fail=$(grep -c '^FAIL' "$RESULTS") known=$(grep -c '^KNOWN' "$RESULTS")
@@ -53,17 +64,22 @@ check() { # NAME EXPECT(0|1) INPUT ARGS...
   [ "$rc" -ne 0 ] && rc=1
   if [ "$rc" = "$want" ]; then ok "$name"; else bad "$name" "exit $rc, want $want" "$out"; fi
 }
-ADUSER_PW=$(cat /t/aduser.pw) || die "no password for aduser"
+DIRUSER_PW=$(cat "/t/$NAME.pw") || die "no password for $NAME"
+[ "$DIRECTORY" != ipa ] || DENIED_PW=$(cat /t/ipadenied.pw) || die "no password for ipadenied"
 
 phase "install packages"
 # c-ares, SSSD's DNS client, is in the image already, in version 1.34.8, with which
 # SSSD finds no DC ("SRV query failed: Misformatted DNS reply").
 timeout -k 10 120 dnf -y upgrade c-ares >"$RUN/dnf.log" 2>&1 ||
   { cat "$RUN/dnf.log"; die "cannot upgrade c-ares (or not within 120 s)"; }
-timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd sssd-ad adcli \
+case $DIRECTORY in
+  ad) packages=(sssd-ad adcli) ;;
+  ipa) packages=(sssd-ipa krb5-workstation) ;;
+esac
+timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd "${packages[@]}" \
   openssh-server openssh-clients pamtester audit authselect >"$RUN/dnf.log" 2>&1 ||
   { cat "$RUN/dnf.log"; die "cannot install the guest's packages (or not within 240 s)"; }
-rpm -q c-ares sssd-ad selinux-policy openssh-server
+rpm -q c-ares "sssd-$DIRECTORY" selinux-policy openssh-server
 mode=$(getenforce)
 if [ "$mode" = Enforcing ]; then ok "SELinux is enforcing"; else bad "SELinux is enforcing" "$mode"; fi
 
@@ -88,7 +104,7 @@ domains = ["$1"]
 allow = ["anyone"]
 TOML
 }
-provider_owns ad.tunatest.lan
+provider_owns "$DOMAIN"
 # The stack of docs/test-plan-sssd.md. Keep the two the same.
 cat >/etc/pam.d/tuna-sssd <<'PAM'
 auth    [success=done user_unknown=ignore authinfo_unavail=ignore default=die] pam_tuna.so
@@ -105,28 +121,28 @@ restorecon -RF /usr/libexec/tuna-idbroker /usr/lib64/security/pam_tuna.so /etc/s
 systemctl daemon-reload || die "systemd does not reload"
 { useradd -m bob && echo 'bob:local pw' | chpasswd; } || die "cannot create bob"
 
-# ---- The DC is the only DNS server from here on; nothing may write
-# resolv.conf again. Without systemd-resolved, glibc and SSSD both ask the DC.
-phase "join the domain"
-printf '[main]\ndns=none\n' >/etc/NetworkManager/conf.d/90-tunatest.conf
-{ timeout 30 systemctl reload NetworkManager.service &&
-  timeout 30 systemctl mask --now systemd-resolved.service systemd-resolved-varlink.socket systemd-resolved-monitor.socket; } ||
-  die "cannot turn off the VM's own DNS settings"
-rm -f /etc/resolv.conf
-printf 'search ad.tunatest.lan\nnameserver %s\n' "$DC_IP" >/etc/resolv.conf
-restorecon /etc/resolv.conf
-# QEMU's user-mode network is a NAT, but the message that sets the computer's
-# password names its sender's address, and Samba refuses one that came from
-# another ("gensec_unwrap failed"). So the guest talks to the DC from the address
-# that the DC sees. 10.0.2.2 is QEMU's gateway.
-{ ip address add "$CLIENT_IP/32" dev lo && ip route add "$DC_IP/32" via 10.0.2.2 src "$CLIENT_IP"; } ||
-  die "cannot use the address $CLIENT_IP towards the DC"
-# --stdin-password reads to the end of input, so no newline.
-printf %s "$(cat /t/admin.pw)" | timeout -k 5 90 adcli join --stdin-password -U Administrator \
-  --host-fqdn=client.ad.tunatest.lan ad.tunatest.lan || die "cannot join the domain (or not within 90 s)"
+# The DC is the only DNS server from here on; nothing may write resolv.conf
+# again. Without systemd-resolved, glibc and SSSD both ask the DC.
+join_ad() {
+  printf '[main]\ndns=none\n' >/etc/NetworkManager/conf.d/90-tunatest.conf
+  { timeout 30 systemctl reload NetworkManager.service &&
+    timeout 30 systemctl mask --now systemd-resolved.service systemd-resolved-varlink.socket systemd-resolved-monitor.socket; } ||
+    die "cannot turn off the VM's own DNS settings"
+  rm -f /etc/resolv.conf
+  printf 'search ad.tunatest.lan\nnameserver %s\n' "$SERVER_IP" >/etc/resolv.conf
+  restorecon /etc/resolv.conf
+  # QEMU's user-mode network is a NAT, but the message that sets the computer's
+  # password names its sender's address, and Samba refuses one that came from
+  # another ("gensec_unwrap failed"). So the guest talks to the DC from the address
+  # that the DC sees. 10.0.2.2 is QEMU's gateway.
+  { ip address add "$CLIENT_IP/32" dev lo && ip route add "$SERVER_IP/32" via 10.0.2.2 src "$CLIENT_IP"; } ||
+    die "cannot use the address $CLIENT_IP towards the DC"
+  # --stdin-password reads to the end of input, so no newline.
+  printf %s "$(cat /t/admin.pw)" | timeout -k 5 90 adcli join --stdin-password -U Administrator \
+    --host-fqdn=client.ad.tunatest.lan ad.tunatest.lan || die "cannot join the domain (or not within 90 s)"
 
-# As in sssd-ad-client.sh, whose comments say why, but with SSSD's own UID range.
-cat >/etc/sssd/sssd.conf <<'CONF'
+  # As in sssd-ad-client.sh, whose comments say why, but with SSSD's own UID range.
+  cat >/etc/sssd/sssd.conf <<'CONF'
 [sssd]
 services = nss, pam
 domains = ad.tunatest.lan
@@ -143,6 +159,62 @@ dyndns_update = false
 krb5_ccname_template = FILE:/tmp/krb5cc_%U
 fallback_homedir = /home/%u
 CONF
+}
+# What ipa-client-install would write, as in sssd-ipa-client.sh. It would also
+# set up what the checks here do not use. The host entry and the keytab come from
+# the server. No DNS server has the realm's records: the server's name is in
+# /etc/hosts, which SSSD reads too.
+enroll_ipa() {
+  { echo "$SERVER_IP ipa.ipa.tunatest.lan" >>/etc/hosts &&
+    install -D -m 0644 /t/ca.crt /etc/ipa/ca.crt &&
+    install -m 0600 /t/client.keytab /etc/krb5.keytab; } || die "cannot install the CA and the keytab"
+  cat >/etc/krb5.conf <<'CONF'
+includedir /etc/krb5.conf.d/
+
+[libdefaults]
+    default_realm = IPA.TUNATEST.LAN
+    dns_lookup_realm = false
+    dns_lookup_kdc = false
+    dns_canonicalize_hostname = false
+    rdns = false
+
+[realms]
+    IPA.TUNATEST.LAN = {
+        kdc = ipa.ipa.tunatest.lan:88
+        admin_server = ipa.ipa.tunatest.lan:749
+    }
+
+[domain_realm]
+    .ipa.tunatest.lan = IPA.TUNATEST.LAN
+    ipa.tunatest.lan = IPA.TUNATEST.LAN
+CONF
+  restorecon -RF /etc/hosts /etc/ipa /etc/krb5.conf || die "cannot label the client's files"
+  timeout -k 5 30 kinit -k -c "FILE:$RUN/host.ccache" host/client.ipa.tunatest.lan ||
+    die "the host keytab does not work"
+  # As in sssd-ipa-client.sh, but with SSSD's default selinux_provider, which an
+  # enrolled host has: there is a policy here to write a login to.
+  cat >/etc/sssd/sssd.conf <<'CONF'
+[sssd]
+services = nss, pam
+domains = ipa.tunatest.lan
+
+[domain/ipa.tunatest.lan]
+debug_level = 6
+id_provider = ipa
+access_provider = ipa
+ipa_server = ipa.ipa.tunatest.lan
+ipa_hostname = client.ipa.tunatest.lan
+use_fully_qualified_names = true
+cache_credentials = false
+dyndns_update = false
+krb5_ccname_template = FILE:/tmp/krb5cc_%U
+fallback_homedir = /home/%u
+CONF
+}
+case $DIRECTORY in
+  ad) phase "join the domain"; join_ad ;;
+  ipa) phase "enroll the client"; enroll_ipa ;;
+esac
 { chown root:sssd /etc/sssd/sssd.conf && chmod 0640 /etc/sssd/sssd.conf && restorecon /etc/sssd/sssd.conf /etc/krb5.keytab; } ||
   die "cannot protect sssd.conf"
 # What "realm join" does: SSSD in nsswitch.conf and in password-auth, whose
@@ -152,20 +224,20 @@ phase "start SSSD"
 timeout 100 systemctl start sssd.service || die "sssd.service did not start"
 
 lookup() { timeout -k 5 15 "$@"; }
-resolves() { # NAME: getent and id both find aduser, with the same UID
+resolves() { # NAME: getent and id both find DIRUSER, with the same UID
   local entry uid
-  entry=$(lookup getent passwd "$ADUSER"); uid=$(lookup id -u "$ADUSER" 2>&1)
-  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$ADUSER:$uid" ]; then ok "$1"
+  entry=$(lookup getent passwd "$DIRUSER"); uid=$(lookup id -u "$DIRUSER" 2>&1)
+  if [ -n "$entry" ] && [ "$(cut -d: -f1,3 <<<"$entry")" = "$DIRUSER:$uid" ]; then ok "$1"
   else bad "$1" "getent and id disagree" "getent: $entry"$'\n'"id: $uid"; fi
 }
 end=$((SECONDS + 60))
-until lookup getent passwd "$ADUSER" >/dev/null; do
-  [ "$SECONDS" -lt "$end" ] || die "SSSD does not resolve $ADUSER"
+until lookup getent passwd "$DIRUSER" >/dev/null; do
+  [ "$SECONDS" -lt "$end" ] || die "SSSD does not resolve $DIRUSER"
   sleep 1
 done
-resolves "aduser resolves on the joined client"
+resolves "$NAME resolves on the joined client"
 
-# ---- C5: the provider owns ad.tunatest.lan, which SSSD serves here.
+# ---- C5: the provider owns the domain that SSSD serves here.
 phase "C5: refused start under systemd"
 in_journal() { # PATTERN [CURSOR]: within 5 s, as journald may lag behind
   for _ in $(seq 10); do
@@ -178,8 +250,8 @@ broker_journal() { journalctl -b -u tuna-idbroker.service --no-pager -o cat | ta
 out=$(timeout 60 systemctl start tuna-idbroker.service 2>&1); rc=$?
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok "C5: systemd: the start is refused"
 else bad "C5: systemd: the start is refused" "exit $rc" "$out"; fi
-if in_journal 'also owned by SSSD.*ad\.tunatest\.lan'; then ok "C5: systemd: the journal names ad.tunatest.lan as SSSD's"
-else bad "C5: systemd: the journal names ad.tunatest.lan as SSSD's" "not there" "$(broker_journal)"; fi
+if in_journal "also owned by SSSD.*${DOMAIN//./\\.}"; then ok "C5: systemd: the journal names $DOMAIN as SSSD's"
+else bad "C5: systemd: the journal names $DOMAIN as SSSD's" "not there" "$(broker_journal)"; fi
 # Restart=on-failure tries again until the start limit. Settled: failed twice
 # in a row, further apart than RestartSec.
 settled=false
@@ -202,7 +274,7 @@ for path in /run/tuna-auth /run/tuna-auth/pam.sock; do
   if [[ $context == *:tuna_auth_runtime_t:* ]]; then ok "SELinux: $path has the module's type"
   else bad "SELinux: $path has the module's type" "$context"; fi
 done
-resolves "C5: aduser still resolves beside the broker"
+resolves "C5: $NAME still resolves beside the broker"
 
 # ---- C1: ssh, through the packaged unit, sshd_config and PAM file.
 phase "C1: ssh login"
@@ -235,36 +307,53 @@ ssh_accepted() { # NAME USER PASSWORD: runs a command, as that user
   if [ "$SSH_RC" -eq 0 ] && [ "$SSH_OUT" = "$2" ]; then ok "$1"
   else bad "$1" "exit $SSH_RC, want 0 and '$2'" "stdout: $SSH_OUT"$'\n'"stderr: $SSH_ERR"; fi
 }
+# sshd says this only after the password was right. It then closes the connection
+# without a "Permission denied".
+ssh_account_refused() { # NAME USER PASSWORD
+  local before said=false
+  before=$(journal_cursor)
+  [ -n "$before" ] || die "the journal has no cursor"
+  ssh_login "$2" "$3"
+  for _ in $(seq 10); do
+    if journalctl -b --after-cursor="$before" --no-pager -o cat |
+      grep -F "Access denied for user $2 by PAM account configuration" >/dev/null; then said=true; break; fi
+    sleep 0.5
+  done
+  if [ "$SSH_RC" -eq 255 ] && [ -z "$SSH_OUT" ] && [ "$said" = true ]; then ok "$1"
+  else bad "$1" "exit $SSH_RC, want 255 and the account step's refusal in sshd's journal" "stdout: $SSH_OUT"$'\n'"stderr: $SSH_ERR"; fi
+}
 journal_cursor() { journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p'; }
-aduser_unknown="Authenticate .*user=\"$ADUSER\" -> UserUnknown"
+diruser_unknown="Authenticate .*user=\"$DIRUSER\" -> UserUnknown"
 # First without sshd: the broker answers a caller that SELinux does not confine.
 cursor=$(journal_cursor); [ -n "$cursor" ] || die "the journal has no cursor"
-check "C1: pamtester: aduser logs in" 0 "$ADUSER_PW" tuna-sssd "$ADUSER" authenticate acct_mgmt
-if in_journal "$aduser_unknown" "$cursor"; then ok "C1: pamtester: tuna-idbroker answered UserUnknown for aduser"
-else bad "C1: pamtester: tuna-idbroker answered UserUnknown for aduser" "not in its journal" "$(broker_journal)"; fi
+check "C1: pamtester: $NAME logs in" 0 "$DIRUSER_PW" tuna-sssd "$DIRUSER" authenticate acct_mgmt
+if in_journal "$diruser_unknown" "$cursor"; then ok "C1: pamtester: tuna-idbroker answered UserUnknown for $NAME"
+else bad "C1: pamtester: tuna-idbroker answered UserUnknown for $NAME" "not in its journal" "$(broker_journal)"; fi
 
 cursor=$(journal_cursor); [ -n "$cursor" ] || die "the journal has no cursor"
-ssh_login "$ADUSER" wrong
+ssh_login "$DIRUSER" wrong
 # ssh exits with 255 for a lost connection too, so its message counts.
 if [ "$SSH_RC" -eq 255 ] && [ -z "$SSH_OUT" ] && grep -q 'Permission denied' <<<"$SSH_ERR"
-then ok "C1: ssh, Fedora's PAM file: aduser, wrong password"
-else bad "C1: ssh, Fedora's PAM file: aduser, wrong password" "exit $SSH_RC" "stdout: $SSH_OUT"$'\n'"stderr: $SSH_ERR"; fi
-ssh_accepted "C1: ssh, Fedora's PAM file: aduser logs in" "$ADUSER" "$ADUSER_PW"
+then ok "C1: ssh, Fedora's PAM file: $NAME, wrong password"
+else bad "C1: ssh, Fedora's PAM file: $NAME, wrong password" "exit $SSH_RC" "stdout: $SSH_OUT"$'\n'"stderr: $SSH_ERR"; fi
+ssh_accepted "C1: ssh, Fedora's PAM file: $NAME logs in" "$DIRUSER" "$DIRUSER_PW"
 ssh_accepted "C1: ssh, Fedora's PAM file: local user logs in" bob "local pw"
+[ "$DIRECTORY" != ipa ] ||
+  ssh_account_refused "C1: ssh, Fedora's PAM file: ipadenied, refused by HBAC" "$DENIED" "$DENIED_PW"
 # sshd and login are confined, unlike pamtester above: this needs dist/selinux.
 # Without the broker's answer the logins work all the same, through pam_sss.
 broker_answered() { # NAME: since $cursor
   local denials
-  if in_journal "$aduser_unknown" "$cursor"; then ok "$1"; return; fi
+  if in_journal "$diruser_unknown" "$cursor"; then ok "$1"; return; fi
   denials=$(timeout 20 ausearch --input-logs -m AVC -ts boot 2>/dev/null | grep -E 'tuna[-_]auth')
   bad "$1" "not in its journal" "AVC denials: ${denials:-none for tuna-auth}"$'\n'"$(broker_journal)"
 }
-broker_answered "C1: ssh: tuna-idbroker answered UserUnknown for aduser"
+broker_answered "C1: ssh: tuna-idbroker answered UserUnknown for $NAME"
 
 # ---- C1: console, through the packaged getty unit and PAM file. SELinux domains
 # as on a real console: getty_t, then local_login_t.
 phase "C1: console login"
-serial_port() { # PCI_SLOT: the name of the port that sssd-ad-vm.sh put there
+serial_port() { # PCI_SLOT: the name of the port that sssd-vm.sh put there
   local port
   for port in /sys/class/tty/ttyS*; do
     case $(readlink -f "$port") in */0000:00:"$1".0/*) echo "${port##*/}"; return ;; esac
@@ -283,7 +372,7 @@ restorecon /etc/pam.d/login
 cursor=$(journal_cursor); [ -n "$cursor" ] || die "the journal has no cursor"
 # console-login.py has a limit of 40 s itself, so that it can say what was on the
 # terminal; the one here is for a driver that hangs.
-console() { # NAME USER PASSWORD shell|incorrect
+console() { # NAME USER PASSWORD shell|incorrect|refused
   local out rc unit=serial-getty@$GETTY_PORT.service
   out=$(CONSOLE_PW=$3 timeout -k 2 45 python3 /t/console-login.py --line "$PERSON_PORT" "$GETTY_PORT" "$2" "$4" 2>&1); rc=$?
   if [ "$rc" -eq 0 ]; then ok "$1"; return; fi
@@ -292,10 +381,12 @@ console() { # NAME USER PASSWORD shell|incorrect
     timeout 10 journalctl -b --after-cursor="$cursor" --no-pager -o short-monotonic \
       "_SYSTEMD_UNIT=$unit" + "UNIT=$unit" + SYSLOG_IDENTIFIER=login | tail -n 40)"
 }
-console "C1: console, Fedora's PAM file: aduser, wrong password"       "$ADUSER" wrong        incorrect
-console "C1: console, Fedora's PAM file: aduser logs in, gets a shell" "$ADUSER" "$ADUSER_PW" shell
+console "C1: console, Fedora's PAM file: $NAME, wrong password"       "$DIRUSER" wrong        incorrect
+console "C1: console, Fedora's PAM file: $NAME logs in, gets a shell" "$DIRUSER" "$DIRUSER_PW" shell
 console "C1: console, Fedora's PAM file: local user logs in"           bob       "local pw"   shell
-broker_answered "C1: console: tuna-idbroker answered UserUnknown for aduser"
+[ "$DIRECTORY" != ipa ] ||
+  console "C1: console, Fedora's PAM file: ipadenied, refused by HBAC" "$DENIED" "$DENIED_PW" refused
+broker_answered "C1: console: tuna-idbroker answered UserUnknown for $NAME"
 mode=$(getenforce)
 if [ "$mode" = Enforcing ]; then ok "SELinux is still enforcing"; else bad "SELinux is still enforcing" "$mode"; fi
 

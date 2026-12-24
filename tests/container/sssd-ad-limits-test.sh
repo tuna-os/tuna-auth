@@ -2,7 +2,7 @@
 # sssd-ad.sh must end by itself, clean up and say why when a container
 # blocks: the CI job's own limit would end it without any of that. Uses a stub
 # engine and a stub cargo, so it needs neither podman nor a build. The same for
-# the VM client (SSSDTEST_CLIENT=vm), whose script sssd-ad-vm.sh must also fail
+# the VM client (SSSDTEST_CLIENT=vm), whose script sssd-vm.sh (FreeIPA uses it too) must also fail
 # without a good result line from the guest; with stubs, so without KVM. And
 # console-login.py must read what a getty sends on the VM's serial port.
 # shellcheck disable=SC2329 # `start` calls the functions
@@ -40,7 +40,7 @@ blocked() { # ENGINE_COMMAND MESSAGE [PREFIX]
 # /dev/null stands in for /dev/kvm: a device that can be read and written.
 vm_blocked() {
   SSSDTEST_CLIENT=vm SSSDTEST_KVM=/dev/null blocked run "client did not finish" vm- || return
-  if grep -q '^run --name .*--device /dev/null:/dev/kvm .*sssd-ad-vm\.sh 192\.0\.2\.1 1$' "$tmp/vm-run.calls"
+  if grep -q '^run --name .*--device /dev/null:/dev/kvm .*sssd-vm\.sh ad 192\.0\.2\.1 1$' "$tmp/vm-run.calls"
   then echo "ok   the VM client gets the KVM device"
   else echo "FAIL the VM client gets the KVM device"; cat "$tmp/vm-run.calls"; return 1; fi
 }
@@ -52,11 +52,11 @@ refused() { # NAME MESSAGE CLIENT KVM: before anything is built or started
   else echo "FAIL $1 (exit $rc)"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
 }
 
-# ---- sssd-ad-vm.sh with stubs for its tools. QEMU's writes what the guest
+# ---- sssd-vm.sh with stubs for its tools. QEMU's writes what the guest
 # would: the files are the ones named by its -serial options.
 mkdir -p "$tmp/vm-bin" "$tmp/t/dist"
-cp tests/container/sssd-ad-vm.sh "$tmp/t/" || exit 1
-touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-ad-vm-guest.sh,console-login.py,admin.pw,aduser.pw}
+cp tests/container/sssd-vm.sh "$tmp/t/" || exit 1
+touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-vm-guest.sh,console-login.py,admin.pw,aduser.pw,ipauser.pw,ipadenied.pw,client.keytab,ca.crt}
 for tool in dnf qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho image >"${@: -2:1}"\n' >"$tmp/vm-bin/curl"
@@ -73,7 +73,7 @@ STUB
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho "$5 via 192.0.2.254 dev eth0 src 192.0.2.7 uid 0 \\    cache"\n' >"$tmp/vm-bin/ip"
 # shellcheck disable=SC2016 # for the stub to expand
-printf '#!/usr/bin/bash\n[ ! -e "${@: -1}/user-data" ] || cp "${@: -1}/user-data" "$(dirname "$0")/"\n[ ! -e "${@: -1}/console-login.py" ] || touch "$(dirname "$0")/has-driver"\n' >"$tmp/vm-bin/xorrisofs"
+printf '#!/usr/bin/bash\n[ ! -e "${@: -1}/user-data" ] || cp "${@: -1}/user-data" "$(dirname "$0")/"\n[ ! -e "${@: -1}/console-login.py" ] || touch "$(dirname "$0")/has-driver"\n[ ! -e "${@: -1}/console-login.py" ] || ls "${@: -1}" >"$(dirname "$0")/cd-files"\n' >"$tmp/vm-bin/xorrisofs"
 chmod +x "$tmp/vm-bin/"*
 vm() { # NAME EXIT MESSAGE LIMIT GUEST_OUTPUT CONSOLE_OUTPUT [exits|BAD_IMAGE]
   local out rc bin=$tmp/vm-bin
@@ -82,7 +82,7 @@ vm() { # NAME EXIT MESSAGE LIMIT GUEST_OUTPUT CONSOLE_OUTPUT [exits|BAD_IMAGE]
     printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
   fi
   out=$(PATH="$bin:$PATH" STUB_GUEST=$5 STUB_CONSOLE=$6 STUB_QEMU=${7:-} \
-    timeout -k 5 40 bash "$tmp/t/sssd-ad-vm.sh" 192.0.2.1 "$4" 2>&1); rc=$?
+    timeout -k 5 40 bash "$tmp/t/sssd-vm.sh" ad 192.0.2.1 "$4" 2>&1); rc=$?
   if [ "$rc" -eq "$2" ] && grep -q "$3" <<<"$out"; then echo "ok   VM: $1"
   else echo "FAIL VM: $1 (exit $rc, want $2 and '$3')"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
 }
@@ -92,7 +92,7 @@ vm() { # NAME EXIT MESSAGE LIMIT GUEST_OUTPUT CONSOLE_OUTPUT [exits|BAD_IMAGE]
 vm_address() {
   vm "all checks passed" 0 "RESULT exit=0" 60 "=== RESULT exit=0 passed=9 failed=0 known=1 ===" "" || return
   # Any case's file will do: they all have the same address.
-  if grep -qE 'sssd-ad-vm-guest\.sh, "192\.0\.2\.1", "-?[0-9]+", "192\.0\.2\.7"\]$' "$tmp"/bin.*/user-data
+  if grep -qE 'sssd-vm-guest\.sh, "ad", "192\.0\.2\.1", "-?[0-9]+", "192\.0\.2\.7"\]$' "$tmp"/bin.*/user-data
   then echo "ok   VM: the guest gets the address that the DC sees"
   else echo "FAIL VM: the guest gets the address that the DC sees"; cat "$tmp"/bin.*/user-data | tail -n 1; return 1; fi
 }
@@ -103,7 +103,7 @@ vm_ports() {
   mkdir "$bin" && cp "$tmp/vm-bin/"* "$bin/" || return
   printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
   PATH="$bin:$PATH" STUB_GUEST='' STUB_CONSOLE='' STUB_QEMU=exits \
-    timeout -k 5 40 bash "$tmp/t/sssd-ad-vm.sh" 192.0.2.1 60 >/dev/null 2>&1
+    timeout -k 5 40 bash "$tmp/t/sssd-vm.sh" ad 192.0.2.1 60 >/dev/null 2>&1
   args=$(cat "$bin/qemu.args")
   sock=$(sed -nE 's/^socket,id=getty,path=([^,]+),server=on,wait=off$/\1/p' <<<"$args")
   if [ -n "$sock" ] && grep -qxF "socket,id=person,path=$sock" <<<"$args" &&
@@ -112,6 +112,21 @@ vm_ports() {
   else echo "FAIL $name"; printf '%s\n' "$args" | sed 's/^/     /'; return 1; fi
   if [ -e "$bin/has-driver" ]; then echo "ok   VM: the guest gets console-login.py"
   else echo "FAIL VM: the guest gets console-login.py"; return 1; fi
+}
+
+# A FreeIPA guest needs its host's keytab and the CA, and no AD password.
+vm_ipa_files() {
+  local name="VM: a FreeIPA guest gets its keytab, CA and passwords" bin=$tmp/ipa-bin files
+  mkdir "$bin" && cp "$tmp/vm-bin/"* "$bin/" || return
+  printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
+  PATH="$bin:$PATH" STUB_GUEST='' STUB_CONSOLE='' STUB_QEMU=exits \
+    timeout -k 5 40 bash "$tmp/t/sssd-vm.sh" ipa 192.0.2.1 60 >/dev/null 2>&1
+  files=$(cat "$bin/cd-files" 2>/dev/null)
+  if grep -qx client.keytab <<<"$files" && grep -qx ca.crt <<<"$files" && grep -qx ipauser.pw <<<"$files" &&
+    grep -qx ipadenied.pw <<<"$files" && ! grep -qx admin.pw <<<"$files" &&
+    grep -qF 'fqdn: client.ipa.tunatest.lan' "$bin/user-data" && grep -qF 'sssd-vm-guest.sh, "ipa", ' "$bin/user-data"
+  then echo "ok   $name"
+  else echo "FAIL $name"; printf '%s\n' "$files" | sed 's/^/     /'; return 1; fi
 }
 
 # What a getty's hangup did to one of systemd's control sequences in the VM. With
@@ -141,6 +156,55 @@ PY
   else echo "FAIL console-login.py reads past control sequences"; return 1; fi
 }
 
+# An account step's refusal on the serial line: login says so and ends, and the
+# next getty asks for a user name. login's exit status is not known there.
+driver_refused() {
+  if python3 -B - tests/container/console-login.py <<'PY'
+import importlib.util, os, sys, time
+spec = importlib.util.spec_from_file_location("driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+prompt = f"{os.uname().nodename.split('.')[0]} login: "
+
+
+class Scripted(driver.LineLogin):
+    """What the far end writes: the password prompt, then `answer`."""
+
+    def __init__(self, answer):
+        self.text = self.raw = ""
+        self.status = None
+        self.deadline = time.monotonic() + 2
+        self.limit = 2
+        self.master, self.person = os.pipe()
+        self.answer = answer
+
+    def begin(self):
+        os.write(self.person, b"Password: ")
+
+    def write(self, line):
+        start = len(self.text)
+        os.write(self.person, self.answer.encode())
+        return start
+
+
+for answer, want, ok in (
+    ("\r\nPermission denied\r\n" + prompt, "refused", True),
+    ("\r\nLogin incorrect\r\n" + prompt, "refused", False),
+    ("\r\n" + prompt, "refused", False),
+    ("\r\nLogin incorrect\r\n" + prompt, "incorrect", True),
+):
+    try:
+        driver.attempt(Scripted(answer), "user", "password", want)
+        got = True
+    except driver.Failed:
+        got = False
+    if got != ok:
+        sys.exit(f"     {answer!r} as {want}: passed={got}, want {ok}")
+PY
+  then echo "ok   console-login.py knows a refused account on the serial line"
+  else echo "FAIL console-login.py knows a refused account on the serial line"; return 1; fi
+}
+
 cases=()
 start() { "$@" & cases+=($!); }
 start blocked exec "domain controller did not come up"
@@ -151,6 +215,8 @@ start refused "an unknown client is refused" "SSSDTEST_CLIENT" other /dev/null
 start vm_address
 start vm_ports
 start driver_reads
+start driver_refused
+start vm_ipa_files
 start vm "a failed check" 1 "stub console" 60 "=== RESULT exit=1 passed=8 failed=1 known=0 ===" ""
 start vm "no check ran" 2 "stub console" 60 "=== RESULT exit=0 passed=0 failed=0 known=0 ===" ""
 start vm "the guest could not run its checks" 2 "stub console" 60 "=== RESULT exit=2 passed=3 failed=0 known=0 ===" ""
