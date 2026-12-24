@@ -314,6 +314,9 @@ done
 # error. --check-config follows a symlinked sssd.conf or conf.d snippet.
 if may tuna_idbroker_t system_u:system_r:tuna_idbroker_t:s0 unix_dgram_socket connect; then ok "SELinux: the broker may connect its notify socket"
 else bad "SELinux: the broker may connect its notify socket" "refused"; fi
+# On Fedora 45 the socket of systemd that receives READY=1 is labelled kernel_t.
+if may tuna_idbroker_t system_u:system_r:kernel_t:s0 unix_dgram_socket sendto; then ok "SELinux: the broker may send to systemd's notify socket"
+else bad "SELinux: the broker may send to systemd's notify socket" "refused"; fi
 # The broker's work on the socket that systemd passes in, and on what it accepts.
 for permission in accept getattr getopt setopt read write shutdown; do
   if may tuna_idbroker_t system_u:system_r:tuna_idbroker_t:s0 unix_stream_socket "$permission"; then ok "SELinux: the broker may $permission on its PAM socket"

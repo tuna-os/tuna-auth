@@ -63,10 +63,12 @@
 (allow tuna_idbroker_t tuna_idbroker_exec_t (file (entrypoint getattr open read execute map ioctl)))
 
 ; sd_notify (Type=notify) creates a datagram socket of the broker's own, connects
-; it to systemd's and writes. `daemon` allows the sendto to systemd and access to
-; its socket file, nothing on the broker's own socket. Without connect the unit
-; stays in "activating" until it times out.
+; it to systemd's and writes. `daemon` allows nothing on the broker's own socket.
+; On the Fedora 45 VM the socket that receives, /run/systemd/notify, is labelled
+; kernel_t (from the AVC), and `daemon` does not allow the sendto to that domain.
+; Without either rule the unit stays in "activating" until it times out.
 (allow tuna_idbroker_t self (unix_dgram_socket (create connect getattr getopt setopt write)))
+(allow tuna_idbroker_t kernel_t (unix_dgram_socket (sendto)))
 
 ; The unit's ExecStartPre, `tuna-idbroker --check-config --sssd-dir /etc/sssd`,
 ; runs as root in the same domain and reads the domains that SSSD serves. The

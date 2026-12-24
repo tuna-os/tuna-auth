@@ -40,7 +40,11 @@ systemctl start tuna-idbroker-pam.socket
 ```
 
 - **Image build:** `semodule -n -i tuna-auth.cil`, which does not load the policy
-  into the running kernel. `/run` is empty at boot, so there is nothing to relabel.
+  into the running kernel. If the broker is already installed in the image, then run
+  `restorecon -F /usr/libexec/tuna-idbroker`; otherwise install the module before
+  the broker. Without the label the broker runs in `unconfined_service_t`, and
+  login programs cannot reach it. `/run` is empty at boot, so there is nothing to
+  relabel there.
 - **RPM package:** install the file below `%{_datadir}/selinux/packages/targeted/`,
   and use the macros of `selinux-policy`: `%selinux_modules_install -s targeted
   <file>` in `%post`, `%selinux_modules_uninstall -s targeted tuna-auth` in
