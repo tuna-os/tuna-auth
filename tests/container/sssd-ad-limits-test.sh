@@ -56,7 +56,7 @@ refused() { # NAME MESSAGE CLIENT KVM: before anything is built or started
 # would: the files are the ones named by its -serial options.
 mkdir -p "$tmp/vm-bin" "$tmp/t/dist"
 cp tests/container/sssd-vm.sh "$tmp/t/" || exit 1
-touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-vm-guest.sh,console-login.py,admin.pw,aduser.pw,ipauser.pw,ipadenied.pw,client.keytab,ca.crt}
+touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-vm-guest.sh,console-login.py,gdm-keyboard.py,admin.pw,aduser.pw,ipauser.pw,ipadenied.pw,client.keytab,ca.crt}
 for tool in dnf qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho image >"${@: -2:1}"\n' >"$tmp/vm-bin/curl"
@@ -112,6 +112,46 @@ vm_ports() {
   else echo "FAIL $name"; printf '%s\n' "$args" | sed 's/^/     /'; return 1; fi
   if [ -e "$bin/has-driver" ]; then echo "ok   VM: the guest gets console-login.py"
   else echo "FAIL VM: the guest gets console-login.py"; return 1; fi
+}
+
+# GDM needs a display device that the guest's DRM driver can use, and the
+# script that types into the greeter.
+vm_gdm() {
+  local name="VM: QEMU gets a virtio display and the guest gdm-keyboard.py" bin=$tmp/gdm-bin args
+  mkdir "$bin" && cp "$tmp/vm-bin/"* "$bin/" || return
+  printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
+  PATH="$bin:$PATH" STUB_GUEST='' STUB_CONSOLE='' STUB_QEMU=exits \
+    timeout -k 5 40 bash "$tmp/t/sssd-vm.sh" ad 192.0.2.1 60 >/dev/null 2>&1
+  args=$(cat "$bin/qemu.args")
+  if grep -qxF virtio-gpu-pci <<<"$args" && grep -A1 -xF -- -vga <<<"$args" | grep -qxF none &&
+    grep -qx gdm-keyboard.py "$bin/cd-files"
+  then echo "ok   $name"
+  else echo "FAIL $name"; printf '%s\n' "$args" | sed 's/^/     /'; return 1; fi
+}
+
+# The keys that gdm-keyboard.py presses, on the US layout, and the order of
+# press and release.
+keyboard_keys() {
+  if python3 -B - tests/container/gdm-keyboard.py <<'PY'
+import importlib.util, sys
+spec = importlib.util.spec_from_file_location("keyboard", sys.argv[1])
+keyboard = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(keyboard)
+shift, enter, a, two, dot, minus = 42, 28, 30, 3, 52, 12
+for text, want in (
+    ("a", [(a, 1), (a, 0)]),
+    ("A@", [(shift, 1), (a, 1), (a, 0), (shift, 0), (shift, 1), (two, 1), (two, 0), (shift, 0)]),
+    (".-\n", [(dot, 1), (dot, 0), (minus, 1), (minus, 0), (enter, 1), (enter, 0)]),
+):
+    got = list(keyboard.strokes(text))
+    if got != want:
+        sys.exit(f"     {text!r}: {got}, want {want}")
+printable = "".join(map(chr, range(32, 127)))
+if len([1 for code, down in keyboard.strokes(printable) if down and code != shift]) != len(printable):
+    sys.exit("     not every printable ASCII character has a key")
+PY
+  then echo "ok   gdm-keyboard.py presses the right keys"
+  else echo "FAIL gdm-keyboard.py presses the right keys"; return 1; fi
 }
 
 # A FreeIPA guest needs its host's keytab and the CA, and no AD password.
@@ -217,6 +257,8 @@ start vm_ports
 start driver_reads
 start driver_refused
 start vm_ipa_files
+start vm_gdm
+start keyboard_keys
 start vm "a failed check" 1 "stub console" 60 "=== RESULT exit=1 passed=8 failed=1 known=0 ===" ""
 start vm "no check ran" 2 "stub console" 60 "=== RESULT exit=0 passed=0 failed=0 known=0 ===" ""
 start vm "the guest could not run its checks" 2 "stub console" 60 "=== RESULT exit=2 passed=3 failed=0 known=0 ===" ""

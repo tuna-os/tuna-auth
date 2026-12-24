@@ -66,7 +66,7 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$vm/base.qcow2" "$vm/disk.qcow2" 12G ||
 # keytab on (-R keeps the modes). They are in no argument and not in the cloud-init data,
 # which cloud-init logs.
 (umask 077 && mkdir "$vm/t" "$vm/seed") || die "cannot make the VM's files"
-cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-vm-guest.sh" "$SRC/console-login.py" \
+cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-vm-guest.sh" "$SRC/console-login.py" "$SRC/gdm-keyboard.py" \
   "${SECRETS[@]/#/$SRC/}" "${FILES[@]/#/$SRC/}" "$vm/t/" ||
   die "cannot copy the VM's files"
 (cd "$vm/t" && chmod 0400 "${SECRETS[@]}") || die "cannot protect the VM's secrets"
@@ -95,9 +95,11 @@ phase "boot; the guest has ${guest_limit}s"
 # Two more for the console logins, each the other's far end (a null modem): agetty
 # runs on "getty", console-login.py types at "person". On PCI, as ISA ports 3 and 4
 # share the interrupts of the first two. The guest finds them by their slots.
+# A virtio GPU, and no other, for GDM's greeter; nothing shows its screen.
 CONSOLE=$vm/console.log GUEST=$vm/guest.log
 touch "$CONSOLE" "$GUEST"
 qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 2 -m 3072 -display none -no-reboot \
+  -vga none -device virtio-gpu-pci \
   -drive "file=$vm/disk.qcow2,if=virtio,format=qcow2,cache=unsafe" \
   -drive "file=$vm/seed.iso,if=virtio,format=raw,readonly=on" \
   -drive "file=$vm/t.iso,if=virtio,format=raw,readonly=on" \
