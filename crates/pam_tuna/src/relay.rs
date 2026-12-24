@@ -155,6 +155,9 @@ pub enum RelayError {
     Protocol(proto::Error),
     /// The broker sent something out of order, or too many prompts.
     Violation(&'static str),
+    /// A PAM item is longer than the protocol carries. Sending it empty
+    /// would make, say, a remote login look local.
+    Oversized(Item),
 }
 
 impl fmt::Display for RelayError {
@@ -165,6 +168,7 @@ impl fmt::Display for RelayError {
             RelayError::Io(e) => write!(f, "broker I/O: {e}"),
             RelayError::Protocol(e) => write!(f, "broker protocol: {e}"),
             RelayError::Violation(why) => write!(f, "broker protocol violation: {why}"),
+            RelayError::Oversized(item) => write!(f, "PAM item {item:?} is too long"),
         }
     }
 }
@@ -251,14 +255,31 @@ pub fn custom_json_type(supported: Option<&str>) -> Option<u8> {
         .and_then(|i| u8::try_from(i).ok())
 }
 
-/// Collect the items for `Begin`. A user name that is missing, not UTF-8
-/// or too long is `PAM_USER_UNKNOWN` without contacting the broker.
-pub fn begin(op: PamOp, flags: u32, pam: &mut dyn Pam) -> Result<Begin, PamCode> {
+/// Collect the items for `Begin`, without contacting the broker. A user
+/// name that is missing, not UTF-8 or too long is `PAM_USER_UNKNOWN`. Any
+/// other item that is too long fails the transaction.
+pub fn begin(
+    op: PamOp,
+    flags: u32,
+    pam: &mut dyn Pam,
+) -> Result<Begin, (PamCode, Option<RelayError>)> {
     let user = match pam.user() {
         Some(u) if !u.is_empty() && u.len() <= 256 => u,
-        _ => return Err(PamCode::UserUnknown),
+        _ => return Err((PamCode::UserUnknown, None)),
     };
-    let clamp = |s: Option<String>| s.filter(|s| s.len() <= proto::MAX_STR).unwrap_or_default();
+    // An unset item is sent empty.
+    let get = |item| {
+        let s = pam.item(item).unwrap_or_default();
+        if s.len() > proto::MAX_STR {
+            let e = RelayError::Oversized(item);
+            return Err((e.code(), Some(e)));
+        }
+        Ok(s)
+    };
+    let service = get(Item::Service)?;
+    let rhost = get(Item::Rhost)?;
+    let ruser = get(Item::Ruser)?;
+    let tty = get(Item::Tty)?;
     Ok(Begin {
         op,
         flags,
@@ -267,11 +288,11 @@ pub fn begin(op: PamOp, flags: u32, pam: &mut dyn Pam) -> Result<Begin, PamCode>
         } else {
             0
         },
-        service: clamp(pam.item(Item::Service)),
+        service,
         user,
-        rhost: clamp(pam.item(Item::Rhost)),
-        ruser: clamp(pam.item(Item::Ruser)),
-        tty: clamp(pam.item(Item::Tty)),
+        rhost,
+        ruser,
+        tty,
     })
 }
 
@@ -347,7 +368,7 @@ pub fn run<S: Read + Write>(
 ) -> (PamCode, Option<RelayError>) {
     let b = match begin(op, flags, pam) {
         Ok(b) => b,
-        Err(code) => return (code, None),
+        Err(failed) => return failed,
     };
     let mut stream = match connect() {
         Ok(s) => s,
