@@ -13,3 +13,4 @@ workspace = true
 
 [dependencies]
 tuna-userdb = { path = "../tuna-userdb", version = "0.1.0" }
+rustix.workspace = true

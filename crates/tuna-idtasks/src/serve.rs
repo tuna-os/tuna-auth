@@ -1,7 +1,7 @@
 //! Unix socket server for `tuna-idtasks`.
 
 use std::io::{self, Read, Write};
-use std::os::unix::net::UnixListener;
+use std::os::unix::net::{UnixListener, UnixStream};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
@@ -133,16 +133,36 @@ impl Drop for Slot {
     }
 }
 
-/// Accept clients on `listener` forever, one thread each, at most
-/// [`MAX_CONNECTIONS`] at a time. Returns only on an accept error.
-pub fn serve(listener: &UnixListener, svc: Arc<HomeService>) -> io::Result<()> {
-    serve_limited(listener, svc, MAX_CONNECTIONS)
+fn peer_uid(s: &UnixStream) -> Option<u32> {
+    rustix::net::sockopt::socket_peercred(s)
+        .ok()
+        .map(|c| c.uid.as_raw())
 }
 
-fn serve_limited(listener: &UnixListener, svc: Arc<HomeService>, max: usize) -> io::Result<()> {
+/// Accept clients on `listener` forever, one thread each, at most
+/// [`MAX_CONNECTIONS`] at a time. Only root and `broker_uid` are served, by
+/// `SO_PEERCRED`, whatever the socket's mode allows. Returns only on an accept error.
+pub fn serve(listener: &UnixListener, svc: Arc<HomeService>, broker_uid: u32) -> io::Result<()> {
+    serve_limited(listener, svc, broker_uid, MAX_CONNECTIONS)
+}
+
+fn serve_limited(
+    listener: &UnixListener,
+    svc: Arc<HomeService>,
+    broker_uid: u32,
+    max: usize,
+) -> io::Result<()> {
     let active = Arc::new(AtomicUsize::new(0));
     loop {
         let (stream, _) = listener.accept()?;
+        // Before the slot count: a refused peer must not take one.
+        match peer_uid(&stream) {
+            Some(uid) if uid == 0 || uid == broker_uid => {}
+            other => {
+                eprintln!("tuna-idtasks: refused peer uid {other:?}");
+                continue;
+            }
+        }
         if active.fetch_add(1, Ordering::SeqCst) >= max {
             active.fetch_sub(1, Ordering::SeqCst);
             continue;
@@ -203,7 +223,8 @@ mod tests {
             },
             Arc::new(NoopSystem),
         ));
-        std::thread::spawn(move || serve(&listener, svc));
+        let me = rustix::process::geteuid().as_raw();
+        std::thread::spawn(move || serve(&listener, svc, me));
 
         let mut client = UnixStream::connect(&sock).unwrap();
         let req = EnsureHomeRequest {
@@ -251,7 +272,8 @@ mod tests {
             },
             Arc::new(NoopSystem),
         ));
-        std::thread::spawn(move || serve_limited(&listener, svc, 1));
+        let me = rustix::process::geteuid().as_raw();
+        std::thread::spawn(move || serve_limited(&listener, svc, me, 1));
 
         let req = EnsureHomeRequest {
             user_name: "alice".into(),
@@ -285,5 +307,38 @@ mod tests {
         }
         let _ = fs::remove_dir_all(&dir);
         assert!(ok);
+    }
+
+    #[test]
+    fn a_peer_that_is_neither_root_nor_the_broker_is_refused() {
+        let dir = std::env::temp_dir().join(format!("tuna-idtasks-peer-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        let home_root = dir.join("home");
+        fs::create_dir_all(&home_root).unwrap();
+        let sock: PathBuf = dir.join("tasks.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let svc = Arc::new(HomeService::new(
+            HomeConfig {
+                home_root: home_root.clone(),
+                skel_dir: None,
+                uid_range: UID_MIN..=UID_MIN + 10,
+            },
+            Arc::new(NoopSystem),
+        ));
+        let me = rustix::process::geteuid().as_raw();
+        std::thread::spawn(move || serve(&listener, svc, me + 1));
+
+        let req = EnsureHomeRequest {
+            user_name: "alice".into(),
+            uid: UID_MIN,
+            gid: UID_MIN,
+        };
+        let mut c = UnixStream::connect(&sock).unwrap();
+        let res = client_ensure_home(&mut c, &req);
+        let created = home_root.join("alice").exists();
+        let _ = fs::remove_dir_all(&dir);
+        // Root is always allowed.
+        assert_eq!(res.is_ok(), me == 0, "{res:?}");
+        assert_eq!(created, me == 0);
     }
 }
