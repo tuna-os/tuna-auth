@@ -150,6 +150,8 @@ impl Options {
 pub enum RelayError {
     /// The socket is missing or refuses connections.
     Unavailable(io::Error),
+    /// The application is not root, so the root-only broker is not for it.
+    NotRoot(u32),
     /// The socket exists but fails the ownership or mode check.
     Untrusted(String),
     Io(io::Error),
@@ -165,6 +167,9 @@ impl fmt::Display for RelayError {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             RelayError::Unavailable(e) => write!(f, "broker unavailable: {e}"),
+            RelayError::NotRoot(euid) => {
+                write!(f, "broker unavailable: effective uid {euid} is not root")
+            }
             RelayError::Untrusted(why) => write!(f, "broker socket not trusted: {why}"),
             RelayError::Io(e) => write!(f, "broker I/O: {e}"),
             RelayError::Protocol(e) => write!(f, "broker protocol: {e}"),
@@ -178,7 +183,7 @@ impl RelayError {
     /// The PAM code to return. Never `Success`.
     pub fn code(&self) -> PamCode {
         match self {
-            RelayError::Unavailable(_) => PamCode::AuthInfoUnavail,
+            RelayError::Unavailable(_) | RelayError::NotRoot(_) => PamCode::AuthInfoUnavail,
             _ => PamCode::SystemErr,
         }
     }
@@ -232,9 +237,15 @@ pub fn check_socket(path: &Path, owner: u32) -> Result<(), RelayError> {
     Ok(())
 }
 
-/// Connect to the broker after [`check_socket`].
-pub fn connect(opts: &Options, owner: u32) -> Result<UnixStream, RelayError> {
-    check_socket(&opts.socket, owner)?;
+/// Connect to the broker after [`check_socket`]. `euid` is the process's
+/// effective UID. Only root may use the broker: any other caller is refused
+/// before the socket is looked at, with `AUTHINFO_UNAVAIL`, so that its
+/// stack falls through to the next module.
+pub fn connect(opts: &Options, euid: u32) -> Result<UnixStream, RelayError> {
+    if euid != 0 {
+        return Err(RelayError::NotRoot(euid));
+    }
+    check_socket(&opts.socket, euid)?;
     let s = UnixStream::connect(&opts.socket).map_err(RelayError::Unavailable)?;
     s.set_read_timeout(Some(opts.timeout))?;
     s.set_write_timeout(Some(Duration::from_secs(30)))?;
