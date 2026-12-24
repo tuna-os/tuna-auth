@@ -66,6 +66,9 @@ account sufficient pam_localuser.so
 account [success=ok user_unknown=ignore default=bad] pam_sss.so
 PAM
 { useradd -m bob && echo 'bob:local pw' | chpasswd; } || die "cannot create bob"
+# The scripted broker's user: pam_tuna accepts a success only for a UID in the
+# broker's range.
+useradd -M -l -u 2000300000 alice || die "cannot create alice"
 
 ok() { echo "ok   $1" | tee -a /tmp/results; }
 bad() { # NAME WHY [OUTPUT]

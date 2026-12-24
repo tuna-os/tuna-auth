@@ -398,6 +398,7 @@ name = "pam_tuna"
 version = "0.1.0"
 dependencies = [
  "tuna-auth-proto",
+ "tuna-userdb",
  "zeroize",
 ]
 

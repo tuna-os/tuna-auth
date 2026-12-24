@@ -17,6 +17,10 @@ crate-type = ["cdylib", "rlib"]
 tuna-auth-proto.workspace = true
 zeroize.workspace = true
 
+[dev-dependencies]
+# Only to check that the shim's UID range is the one the broker allocates.
+tuna-userdb = { path = "../tuna-userdb" }
+
 # Not the workspace lints: this crate needs `unsafe` for the PAM FFI, and
 # only `src/ffi.rs` may use it (it carries the one `allow`).
 [lints.rust]

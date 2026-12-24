@@ -55,6 +55,9 @@ impl Pam for Gdm {
     fn custom_json_type(&self) -> Option<u8> {
         Some(2)
     }
+    fn uid(&self, _user: &str) -> Option<u32> {
+        Some(tuna_userdb::UID_MIN)
+    }
 }
 
 #[test]

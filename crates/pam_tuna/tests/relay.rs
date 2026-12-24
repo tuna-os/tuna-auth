@@ -18,6 +18,8 @@ struct FakePam {
     answers: Vec<Result<Option<Secret>, ConvFailed>>,
     seen: Vec<Prompt>,
     json: Option<u8>,
+    /// What NSS answers for the user: `None` here means a Tuna account.
+    account: Option<Option<u32>>,
 }
 
 impl Pam for FakePam {
@@ -41,6 +43,9 @@ impl Pam for FakePam {
     }
     fn custom_json_type(&self) -> Option<u8> {
         self.json
+    }
+    fn uid(&self, _user: &str) -> Option<u32> {
+        self.account.unwrap_or(Some(tuna_userdb::UID_MIN))
     }
 }
 
@@ -506,4 +511,44 @@ fn socket_mode_and_directory_bits_each_matter() {
     }
     mode(&dir, 0o755);
     std::fs::remove_dir_all(&dir).unwrap();
+}
+
+/// A broker that says yes to whatever it is asked.
+fn yes_for(account: Option<u32>, op: PamOp) -> (PamCode, Option<RelayError>) {
+    let (s, h) = broker(|b| {
+        recv(b);
+        send(b, BrokerMsg::Verdict(Verdict::Success));
+    });
+    let mut pam = FakePam {
+        user: Some("root".into()),
+        account: Some(account),
+        ..Default::default()
+    };
+    let r = relay::run(op, 0, &mut pam, move || Ok(s));
+    h.join().unwrap();
+    r
+}
+
+/// A compromised broker must not be able to approve `root`, a local user or
+/// a directory (SSSD) user: it only speaks for accounts in its UID range.
+#[test]
+fn success_for_an_account_outside_the_tuna_range_fails_closed() {
+    let outside = [
+        Some(0),
+        Some(1000),
+        Some(tuna_userdb::UID_MIN - 1),
+        Some(tuna_userdb::UID_MAX + 1),
+        None,
+    ];
+    for account in outside {
+        for op in [PamOp::Authenticate, PamOp::AcctMgmt, PamOp::ChAuthTok] {
+            let (code, err) = yes_for(account, op);
+            assert_eq!(code, PamCode::SystemErr, "{account:?} {op:?}");
+            assert!(matches!(err, Some(RelayError::Violation(_))), "{err:?}");
+        }
+    }
+    for account in [tuna_userdb::UID_MIN, tuna_userdb::UID_MAX] {
+        let (code, _) = yes_for(Some(account), PamOp::Authenticate);
+        assert_eq!(code, PamCode::Success, "{account}");
+    }
 }

@@ -1,7 +1,7 @@
 //! The PAM FFI: the only `unsafe` code in pam_tuna.
 //!
-//! Kept to: the `pam_sm_*` exports, `pam_get_user`, `pam_get_item`, one
-//! conversation call, GDM's CustomJSON struct, `free`, `geteuid` and
+//! Kept to: the `pam_sm_*` exports, `pam_get_user`, `pam_get_item`,
+//! `pam_modutil_getpwnam`, one conversation call, GDM's CustomJSON struct, `free`, `geteuid` and
 //! `syslog`. Everything else is in [`crate::relay`].
 
 #![allow(unsafe_code)]
@@ -40,6 +40,15 @@ type ConvFn = unsafe extern "C" fn(
     resp: *mut *mut PamResponse,
     appdata_ptr: *mut c_void,
 ) -> c_int;
+
+/// The start of `struct passwd` (`pwd.h`); only ever read through a
+/// pointer libpam returns.
+#[repr(C)]
+struct Passwd {
+    pw_name: *const c_char,
+    pw_passwd: *const c_char,
+    pw_uid: u32,
+}
 
 #[repr(C)]
 struct PamConv {
@@ -93,6 +102,7 @@ unsafe extern "C" {
     fn pam_get_item(pamh: *const PamHandle, item_type: c_int, item: *mut *const c_void) -> c_int;
     fn pam_get_user(pamh: *mut PamHandle, user: *mut *const c_char, prompt: *const c_char)
     -> c_int;
+    fn pam_modutil_getpwnam(pamh: *mut PamHandle, user: *const c_char) -> *const Passwd;
 }
 
 unsafe extern "C" {
@@ -281,6 +291,15 @@ impl Pam for Handle {
 
     fn custom_json_type(&self) -> Option<u8> {
         self.json_type
+    }
+
+    fn uid(&self, user: &str) -> Option<u32> {
+        let name = CString::new(user).ok()?;
+        // SAFETY: valid handle and NUL-terminated name. The result is null
+        // or a `passwd` that PAM keeps for the handle's life.
+        let p = unsafe { pam_modutil_getpwnam(self.pamh, name.as_ptr()) };
+        // SAFETY: as above.
+        unsafe { p.as_ref() }.map(|p| p.pw_uid)
     }
 }
 
