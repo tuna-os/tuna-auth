@@ -39,6 +39,8 @@
 # in seconds.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
+# shellcheck source=tests/container/sssd-vm-summary.sh
+. tests/container/sssd-vm-summary.sh
 TARGET=${1:-${CARGO_TARGET_DIR:-target}}
 IMAGE=${SSSDTEST_IMAGE:-quay.io/fedora/fedora:45}
 # The FreeIPA project's own image. By version tag and not by digest: the project
@@ -94,6 +96,8 @@ cleanup() {
     # Last: it ends with the command that failed, if `provision` did.
     echo "--- FreeIPA server: the web login"
     engine 10 exec "$server" bash /t/sssd-ipa-server.sh logs 2>&1 | redact || true
+    # After it only for the VM client: what failed in the guest.
+    vm_summary "$work/client.log" "$work" || true
   fi
   # -v: the image declares volumes besides /data.
   engine 40 rm -f -v "$client" "$server" >/dev/null || true
@@ -184,7 +188,7 @@ if [ "$CLIENT" = vm ]; then
   # the guest reaches the server by its address. Limits: as for the container below.
   rc=0
   engine $((CLIENT_LIMIT + 30)) run --name "$client" --network "$net" --device "$KVM:/dev/kvm" -v "$work:/t:ro,z" \
-    "$IMAGE" bash /t/sssd-vm.sh ipa "$server_ip" "$CLIENT_LIMIT" || rc=$?
+    "$IMAGE" bash /t/sssd-vm.sh ipa "$server_ip" "$CLIENT_LIMIT" 2>&1 | tee "$work/client.log" || rc=$?
   case $rc in 124 | 137) echo "the client did not finish within its limit" >&2; rc=2 ;; esac
   exit "$rc"
 fi

@@ -36,7 +36,10 @@
 
 ; The broker's domain and the type of /usr/libexec/tuna-idbroker. The attributes
 ; `domain` and `daemon` give what every service has: the loader and libraries,
-; reading /etc, the journal stream and the listening socket that systemd passes in.
+; reading /etc, the journal stream, and listen, accept, read, write and socket
+; options on stream sockets of the domain's own, which the listening socket that
+; systemd passes in is. So the module has no rule for that socket;
+; sssd-vm-guest.sh asks the loaded policy for those permissions.
 (type tuna_idbroker_t)
 (roletype system_r tuna_idbroker_t)
 (typeattributeset domain (tuna_idbroker_t))

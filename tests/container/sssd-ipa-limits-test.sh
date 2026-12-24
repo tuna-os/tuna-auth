@@ -3,7 +3,8 @@
 # blocks, as sssd-ad-limits-test.sh checks for sssd-ad.sh; and it must keep the
 # passwords out of its output and off the engine's command line. Its last lines
 # must be about the step that failed: the installation's log only when the
-# installation did not finish, and the server script's own log last. Uses a stub
+# installation did not finish, and the server script's own log last; after a
+# VM client, only the summary of the guest's failures follows. Uses a stub
 # engine and a stub cargo, so it needs neither podman nor a build.
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
@@ -23,6 +24,17 @@ case $1 in
   exec) echo "stub file: ${*: -1}" ;;
   cp) echo "stub installation log" >"$3" ;;
   logs) echo "stub server log, password $(cat "$STUB_CALLS.pw")" ;;
+  run)
+    # A VM client whose checks fail; it shows one of the run's passwords.
+    if [ -n "${STUB_GUEST_FAILS:-}" ] && [ "${2:-}" != -d ]; then
+      for arg; do case $arg in *:/t:ro,z) pw=$(cat "${arg%:/t:ro,z}/ipauser.pw") ;; esac; done
+      echo "FAIL stub check (exit 1, password $pw)"
+      for i in $(seq 25); do echo "tuna-idbroker: stub journal $i."; done
+      echo "tuna-idbroker.service: stub unit message, $pw"
+      for i in $(seq 35); do echo "avc:  denied  { read } comm=tuna-idbroker stub=$i."; done
+      echo "avc:  denied  { read } comm=other"
+      exit 1
+    fi ;;
 esac
 STUB
 chmod +x "$tmp/bin/"*
@@ -57,6 +69,25 @@ vm_blocked() {
   then echo "ok   the FreeIPA VM client gets the KVM device"
   else echo "FAIL the FreeIPA VM client gets the KVM device"; cat "$tmp/vm-run.calls"; return 1; fi
 }
+vm_failed() {
+  local name="a failed FreeIPA VM run ends with the guest's failures" out=$tmp/failed.out rc why='' summary
+  PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_GUEST_FAILS=1 STUB_CALLS=$tmp/failed.calls \
+    SSSDTEST_CLIENT=vm SSSDTEST_KVM=/dev/null timeout -k 5 90 tests/container/sssd-ipa.sh "$tmp/target" >"$out" 2>&1; rc=$?
+  [ "$rc" -eq 1 ] || why="exit $rc, want the client's 1"
+  # The summary is all that follows its title, at the very end of the output.
+  summary=$(sed -n '/^--- the VM guest.s failures$/,$p' "$out")
+  grep -q '^FAIL stub check' <<<"$summary" || why="$why; no FAIL line in a summary at the end"
+  grep -q 'tuna-idbroker.service: stub unit message' <<<"$summary" || why="$why; no line about the unit"
+  { grep -q 'stub journal 25\.' <<<"$summary" && ! grep -q 'stub journal 6\.' <<<"$summary"; } ||
+    why="$why; not the last 20 journal lines"
+  { grep -q 'stub=6\.' <<<"$summary" && ! grep -q 'stub=5\.' <<<"$summary"; } || why="$why; not the last 30 AVC lines"
+  ! grep -q 'comm=other' <<<"$summary" || why="$why; shows another program's AVC"
+  { grep -qF '[password]' <<<"$summary" && ! grep -q 'Aa1-' <<<"$summary"; } || why="$why; the summary shows a password"
+  [ "$(grep -n '^--- FreeIPA server: the web login' "$out" | cut -d: -f1)" -lt "$(grep -n "^--- the VM guest" "$out" | cut -d: -f1)" ] 2>/dev/null ||
+    why="$why; the summary is not after the server's logs"
+  if [ -z "$why" ]; then echo "ok   $name"
+  else echo "FAIL $name ($why)"; sed 's/^/     /' "$out"; return 1; fi
+}
 # Before anything is built or started.
 no_kvm() {
   local out rc
@@ -68,11 +99,13 @@ no_kvm() {
 }
 vm_blocked & vm_case=$!
 no_kvm & kvm_case=$!
+vm_failed & failed_case=$!
 blocked exec "FreeIPA server did not come up" yes & exec_case=$!
 blocked run "client did not finish" no & run_case=$!
 fail=0
 wait "$vm_case" || fail=1
 wait "$kvm_case" || fail=1
+wait "$failed_case" || fail=1
 wait "$exec_case" || fail=1
 wait "$run_case" || fail=1
 exit "$fail"
