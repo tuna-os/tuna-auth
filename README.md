@@ -28,6 +28,8 @@ Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered b
 
 Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, and to a throwaway FreeIPA domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. With both it also checks Kerberos SSO: a directory login gets a ticket into KCM, and the ticket opens a web page. The GDM prompts and the broker's own user database are not done yet.
 
+SELinux: on an enforcing system, sshd reaches the broker only with the policy module in [dist/selinux](dist/selinux/README.md).
+
 The login prompt uses the `authSelection` JSON on GDM's
 `gdm-switchable-auth` service, the format SSSD defined and gnome-shell 51
 draws. The broker builds it; the shim passes it through as opaque bytes.
