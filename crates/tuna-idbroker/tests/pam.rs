@@ -2,7 +2,7 @@
 
 #![allow(clippy::unwrap_used)]
 
-use std::io;
+use std::io::{self, Write};
 use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
@@ -216,6 +216,29 @@ fn a_peer_that_sends_no_begin_is_dropped_quickly() {
     let (done, ended) = std::sync::mpsc::channel();
     thread::spawn(move || {
         let _ = done.send(server::transaction(&Broker::new(config()), &mut a).is_err());
+    });
+    assert_eq!(ended.recv_timeout(Duration::from_secs(15)), Ok(true));
+}
+
+/// Nor by sending `Begin` a byte at a time: the limit is for the whole frame,
+/// not for each read.
+#[test]
+fn a_peer_that_trickles_begin_is_dropped_too() {
+    let (mut a, mut slow) = UnixStream::pair().unwrap();
+    let (done, ended) = std::sync::mpsc::channel();
+    thread::spawn(move || {
+        let _ = done.send(server::transaction(&Broker::new(config()), &mut a).is_err());
+    });
+    thread::spawn(move || {
+        // A frame of 64 bytes, one a second, until the broker hangs up.
+        let mut frame = 64u32.to_be_bytes().to_vec();
+        frame.resize(68, 0);
+        for byte in frame {
+            if slow.write_all(&[byte]).is_err() {
+                break;
+            }
+            thread::sleep(Duration::from_secs(1));
+        }
     });
     assert_eq!(ended.recv_timeout(Duration::from_secs(15)), Ok(true));
 }

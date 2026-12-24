@@ -47,7 +47,8 @@ considers and says must not be able to become root, could answer `Success` for
 
 Fix: a `Success` is accepted only if NSS gives the user a UID in
 2000300000–2000499999, looked up with `pam_modutil_getpwnam` after the verdict.
-Anything else is `PAM_SYSTEM_ERR`.
+Anything else is `PAM_SYSTEM_ERR`. The check trusts the range: a local or
+directory account that was given a UID inside it can still be approved.
 
 - Regression test: `success_for_an_account_outside_the_tuna_range_fails_closed`
   (`crates/pam_tuna/tests/relay.rs`). It failed before the fix
@@ -56,7 +57,9 @@ Anything else is `PAM_SYSTEM_ERR`.
   unprivileged user against the scripted broker, returned 4
   (`PAM_SYSTEM_ERR`) for `root`.
 - `tests/container/pamtester-inner.sh` now has the same case as root in a
-  container. That script was not run by this reviewer (no podman).
+  container. It and the SSSD client scripts now create the scripted broker's
+  `alice` with a UID in the range. None of them was run by this reviewer (no
+  podman).
 - What the fix requires of later slices: the broker's userdb record must
   resolve, under the name PAM was given, before it sends `Success`.
   `nsswitch.conf` must list `files` and `sss` before `systemd`, or a
@@ -71,10 +74,14 @@ user, `root` included. A user can signal their own `su` or `sudo`, so stopping
 16 of them between `connect` and the first write would do this. The window is
 small, and this review did not reproduce the race.
 
-Fix: `Begin` must arrive within 5 s (`server::BEGIN_TIMEOUT`); prompts keep
-600 s. Regression test: `a_peer_that_sends_no_begin_is_dropped_quickly`
-(`crates/tuna-idbroker/tests/pam.rs`), which failed before the fix
-(`left: Err(Timeout)`).
+Fix: the whole `Begin` frame must arrive within 5 s
+(`server::BEGIN_TIMEOUT`); each read of a prompt's reply keeps 600 s.
+Regression tests: `a_peer_that_sends_no_begin_is_dropped_quickly` and
+`a_peer_that_trickles_begin_is_dropped_too`
+(`crates/tuna-idbroker/tests/pam.rs`), which both failed before their fix
+(`left: Err(Timeout)`). The second one, and the deadline it tests, were added
+after the code review of the pull request, by a later Claude Sonnet 5.6
+session.
 
 For the backend slices: once a backend prompts, 16 waiting prompts would fill
 the same slots. The limit must then not affect users the broker does not own.

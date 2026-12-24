@@ -93,8 +93,9 @@ systemd themselves.
    every user as `pam_unix` does for users it has no credentials for.
    A success for an account that NSS does not place in the broker's UID
    range (2000300000–2000499999) is a failure, so a compromised broker
-   cannot approve `root`, a local user or an SSSD user. This relies on
-   `nsswitch.conf` listing `files` and `sss` before `systemd`.
+   cannot approve `root`, a local user or an SSSD user. This relies on no
+   other source giving an account a UID in that range, and on `nsswitch.conf`
+   listing `files` and `sss` before `systemd`.
 3. **Root-only socket.** The shim connects only if the socket is a socket
    (via `lstat`, so no symlinks), owned by the shim's effective UID (root),
    with no group or other permission bits, inside a directory owned by root
