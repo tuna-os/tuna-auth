@@ -21,15 +21,37 @@ case $1 in
   inspect) [[ $* == *Running* ]] && echo true || echo 192.0.2.1 ;;
   logs) echo "stub DC log" ;;
   run)
-    # A VM client whose checks fail; it shows one of the run's passwords.
+    # A VM client whose checks fail, with the output of sssd-vm.sh and the guest.
+    # It shows one of the run's passwords.
     if [ -n "${STUB_GUEST_FAILS:-}" ] && [ "${2:-}" != -d ]; then
       for arg; do case $arg in *:/t:ro,z) pw=$(cat "${arg%:/t:ro,z}/aduser.pw") ;; esac; done
-      echo "FAIL stub check (exit 1, password $pw)"
-      for i in $(seq 25); do echo "tuna-idbroker: stub journal $i."; done
-      echo "tuna-idbroker.service: stub unit message, $pw"
-      for i in $(seq 35); do echo "avc:  denied  { read } comm=tuna-idbroker stub=$i."; done
-      echo "avc:  denied  { read } comm=other"
-      exit 1
+      echo "=== guest: C1: ssh login (at 300s)"
+      case $STUB_GUEST_FAILS in
+        checks)
+          echo "FAIL stub check (exit 1, password $pw)"
+          rc=1 why="checks failed in the guest" ;;
+        die) echo "cannot label the broker, password $pw"; rc=2 why="the guest did not finish its checks" ;;
+        panic) echo "stub last words, password $pw"; rc=2 why="kernel panic in the guest" ;;
+      esac
+      if [ "$STUB_GUEST_FAILS" != panic ]; then
+        # journalctl -o cat: messages with no name of a program or unit.
+        echo "--- tuna-idbroker journal"
+        for i in $(seq 25); do echo "stub journal $i."; done
+        echo "tuna-idbroker.service: stub unit message, $pw"
+        echo "pam: stub warning"
+        echo "--- GDM journal"
+        echo "stub gdm line"
+        echo "--- SELinux: Enforcing, stub-policy; all AVC denials since boot"
+        for i in $(seq 35); do echo "avc:  denied  { read } comm=tuna-idbroker stub=$i."; done
+        echo "avc:  denied  { read } comm=other"
+        echo "type=SELINUX_ERR msg=stub : seresult=denied newcontext=system_u:system_r:tuna_idbroker_t:s0"
+        echo "=== RESULT exit=$rc passed=1 failed=0 known=0 ==="
+      fi
+      echo "=== VM: end (at 400s)"
+      echo "--- the guest's console"
+      for i in $(seq 20); do echo "stub console $i"; done
+      echo "--- $why"
+      exit "$rc"
     fi ;;
 esac
 STUB
@@ -50,20 +72,38 @@ blocked() { # ENGINE_COMMAND MESSAGE [PREFIX]
 
 vm_failed() {
   local name="a failed VM run ends with the guest's failures" out=$tmp/failed.out rc why='' summary
-  PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_GUEST_FAILS=1 STUB_CALLS=$tmp/failed.calls \
+  PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_GUEST_FAILS=checks STUB_CALLS=$tmp/failed.calls \
     SSSDTEST_CLIENT=vm SSSDTEST_KVM=/dev/null timeout -k 5 50 tests/container/sssd-ad.sh "$tmp/target" >"$out" 2>&1; rc=$?
   [ "$rc" -eq 1 ] || why="exit $rc, want the client's 1"
   # The summary is all that follows its title, at the very end of the output.
   summary=$(sed -n '/^--- the VM guest.s failures$/,$p' "$out")
   grep -q '^FAIL stub check' <<<"$summary" || why="$why; no FAIL line in a summary at the end"
-  grep -q 'tuna-idbroker.service: stub unit message' <<<"$summary" || why="$why; no line about the unit"
-  { grep -q 'stub journal 25\.' <<<"$summary" && ! grep -q 'stub journal 6\.' <<<"$summary"; } ||
-    why="$why; not the last 20 journal lines"
-  { grep -q 'stub=6\.' <<<"$summary" && ! grep -q 'stub=5\.' <<<"$summary"; } || why="$why; not the last 30 AVC lines"
+  { grep -q 'tuna-idbroker.service: stub unit message' <<<"$summary" && grep -q '^pam: stub warning' <<<"$summary"; } ||
+    why="$why; not the broker's journal"
+  { grep -q '^stub journal 8\.' <<<"$summary" && ! grep -q 'stub journal 7\.' <<<"$summary" &&
+    ! grep -q 'stub gdm line' <<<"$summary"; } || why="$why; not the last 20 journal lines"
+  grep -q '^type=SELINUX_ERR' <<<"$summary" || why="$why; no SELINUX_ERR line"
+  { grep -q 'stub=7\.' <<<"$summary" && ! grep -q 'stub=6\.' <<<"$summary"; } || why="$why; not the last 30 denials"
   ! grep -q 'comm=other' <<<"$summary" || why="$why; shows another program's AVC"
   { grep -qF '[password]' <<<"$summary" && ! grep -q 'Aa1-' <<<"$summary"; } || why="$why; the summary shows a password"
   [ "$(grep -n 'stub DC log' "$out" | cut -d: -f1)" -lt "$(grep -n "^--- the VM guest" "$out" | cut -d: -f1)" ] 2>/dev/null ||
     why="$why; the summary is not after the server's log"
+  if [ -z "$why" ]; then echo "ok   $name"
+  else echo "FAIL $name ($why)"; sed 's/^/     /' "$out"; return 1; fi
+}
+
+# Failures that have no FAIL line: the summary still says why the run failed.
+vm_died() { # HOW LINE_OF_THE_GUEST REASON_OF_SSSD_VM
+  local name="a failed VM run says why without a FAIL line: $1" out=$tmp/$1.out rc why='' summary
+  PATH="$tmp/bin:$PATH" STUB_BLOCKS=none STUB_GUEST_FAILS=$1 STUB_CALLS=$tmp/$1.calls \
+    SSSDTEST_CLIENT=vm SSSDTEST_KVM=/dev/null timeout -k 5 50 tests/container/sssd-ad.sh "$tmp/target" >"$out" 2>&1; rc=$?
+  [ "$rc" -eq 2 ] || why="exit $rc, want the client's 2"
+  summary=$(sed -n '/^--- the VM guest.s failures$/,$p' "$out")
+  grep -qF "$2" <<<"$summary" || why="$why; not the guest's last line"
+  grep -qF -- "--- $3" <<<"$summary" || why="$why; not sssd-vm.sh's reason"
+  grep -q '^=== guest: C1: ssh login' <<<"$summary" || why="$why; not the last phase"
+  [ "$1" = panic ] || grep -q '^=== RESULT exit=2 ' <<<"$summary" || why="$why; no result line"
+  ! grep -q 'Aa1-' <<<"$summary" || why="$why; the summary shows a password"
   if [ -z "$why" ]; then echo "ok   $name"
   else echo "FAIL $name ($why)"; sed 's/^/     /' "$out"; return 1; fi
 }
@@ -314,6 +354,8 @@ start blocked exec "domain controller did not come up"
 start blocked run "client did not finish"
 start vm_blocked
 start vm_failed
+start vm_died die "cannot label the broker, password [password]" "the guest did not finish its checks"
+start vm_died panic "stub last words, password [password]" "kernel panic in the guest"
 start refused "the VM client without KVM is refused" "needs KVM" vm "$tmp/no-kvm"
 start refused "an unknown client is refused" "SSSDTEST_CLIENT" other /dev/null
 start vm_address
