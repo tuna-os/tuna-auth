@@ -11,9 +11,8 @@ no dependencies. `tuna-idbroker` takes all of these decisions from this crate.
 1. **Rules.** Parse the `allow` and `admin` rules from `/etc/tuna/auth.d` with
    `tuna_auth_policy::Rule::parse(&str) -> Result<Rule, RuleError>`. The
    grammar is `anyone`, `owner`, `user:<login>`, `domain:<d>`, `hd:<d>` and
-   `group:<name>`. The broker-skeleton config in PR #3 has its own `Rule`
-   (Anyone/User/Domain/Group). Replace it with this crate's `Rule` so that
-   `owner` and `hd:` work.
+   `group:<name>`. The broker's configuration holds this `Rule`, and also
+   refuses a `domain:` or `hd:` value that is not a domain name.
 2. **Sign-in.** Gate every sign-in with
    `allowed(rules: &[Rule], claims: &Claims, owner: Option<&str>) -> bool`.
    An empty allow list means nobody may sign in.

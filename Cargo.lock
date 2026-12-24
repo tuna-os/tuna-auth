@@ -819,6 +819,7 @@ dependencies = [
  "sd-notify",
  "serde",
  "toml",
+ "tuna-auth-idtoken",
  "tuna-auth-policy",
  "tuna-auth-proto",
  "zeroize",

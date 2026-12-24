@@ -236,3 +236,32 @@ fn header_null_kid_ok_and_crit_rejected() {
         Err(Error::BadClaim("crit"))
     );
 }
+
+#[test]
+fn claims_for_the_allowlist() {
+    let c = check(r#","email_verified":true,"hd":"example.com","groups":["staff","a b"]"#).unwrap();
+    assert!(c.email_verified);
+    assert_eq!(c.hd.as_deref(), Some("example.com"));
+    assert_eq!(c.groups, ["staff", "a b"]);
+    let c = check(r#","email_verified":null,"hd":null,"groups":null"#).unwrap();
+    assert_eq!((c.email_verified, c.hd, c.groups.len()), (false, None, 0));
+}
+
+#[test]
+fn only_a_json_true_verifies_an_email() {
+    for extra in [
+        "",
+        r#","email_verified":false"#,
+        r#","email_verified":"true""#,
+        r#","email_verified":1"#,
+    ] {
+        assert!(!check(extra).unwrap().email_verified, "{extra}");
+    }
+}
+
+#[test]
+fn groups_must_be_a_list_of_strings() {
+    for extra in [r#","groups":"staff""#, r#","groups":["staff",1]"#] {
+        assert_eq!(check(extra), Err(Error::BadClaim("groups")), "{extra}");
+    }
+}
