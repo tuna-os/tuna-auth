@@ -7,11 +7,12 @@ use std::os::unix::net::UnixStream;
 use std::thread;
 use std::time::Duration;
 
+use tuna_auth_idtoken::Claims;
 use tuna_auth_proto::{
     self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Secret, Verdict,
 };
 use tuna_idbroker::config::{Config, Provider};
-use tuna_idbroker::pam::{Backend, Broker, Conversation, peer_allowed};
+use tuna_idbroker::pam::{Backend, Broker, Conversation, Failure, Identity, Outcome, peer_allowed};
 use tuna_idbroker::server;
 
 fn config() -> Config {
@@ -100,6 +101,23 @@ fn own_user_without_backend_is_unavailable() {
     assert_eq!(v, Verdict::AuthInfoUnavail);
 }
 
+fn verified() -> Outcome {
+    Outcome::Verified(Identity {
+        login: "alice@example.org".into(),
+        claims: Claims {
+            iss: "https://mail.example.org/".into(),
+            sub: "u1".into(),
+            exp: 0,
+            iat: 0,
+            preferred_username: None,
+            email: None,
+            email_verified: false,
+            hd: None,
+            groups: Vec::new(),
+        },
+    })
+}
+
 struct PasswordBackend;
 impl Backend for PasswordBackend {
     fn authenticate(
@@ -107,11 +125,11 @@ impl Backend for PasswordBackend {
         _: &Provider,
         _: &Begin,
         conv: &mut Conversation<'_>,
-    ) -> io::Result<Verdict> {
+    ) -> io::Result<Outcome> {
         conv.info("hello")?;
         match conv.ask(Prompt::EchoOff("Password: ".into()))? {
-            Reply::Text(p) if p.expose() == b"pw" => Ok(Verdict::Success),
-            _ => Ok(Verdict::AuthErr),
+            Reply::Text(p) if p.expose() == b"pw" => Ok(verified()),
+            _ => Ok(Outcome::Failed(Failure::AuthErr)),
         }
     }
 }
@@ -147,13 +165,13 @@ impl Backend for JsonBackend {
         _: &Provider,
         _: &Begin,
         conv: &mut Conversation<'_>,
-    ) -> io::Result<Verdict> {
+    ) -> io::Result<Outcome> {
         conv.ask(Prompt::CustomJson {
             protocol: "auth-mechanisms".into(),
             version: 1,
             json: "{}".into(),
         })?;
-        Ok(Verdict::Success)
+        Ok(verified())
     }
 }
 
