@@ -14,7 +14,7 @@ use std::ptr;
 use tuna_auth_proto::{MAX_BLOB, PamOp, Prompt, Secret};
 use zeroize::Zeroize;
 
-use crate::relay::{self, ConvFailed, Item, Options, Pam, PamCode};
+use crate::relay::{self, ConvFailed, Item, NotUtf8, Options, Pam, PamCode};
 
 /// Opaque `pam_handle_t`.
 #[repr(C)]
@@ -238,16 +238,16 @@ impl Handle {
         Ok(out)
     }
 
-    fn string_item(&self, item: c_int) -> Option<String> {
+    fn string_item(&self, item: c_int) -> Result<Option<String>, NotUtf8> {
         let mut p: *const c_void = ptr::null();
         // SAFETY: valid handle; string items yield `const char *` or null.
         let r = unsafe { pam_get_item(self.pamh, item, &mut p) };
         if r != PAM_SUCCESS || p.is_null() {
-            return None;
+            return Ok(None);
         }
         // SAFETY: PAM string items are NUL-terminated.
         let s = unsafe { CStr::from_ptr(p.cast::<c_char>()) };
-        s.to_str().ok().map(str::to_owned)
+        relay::item_string(Some(s))
     }
 }
 
@@ -264,7 +264,7 @@ impl Pam for Handle {
         s.to_str().ok().map(str::to_owned)
     }
 
-    fn item(&self, item: Item) -> Option<String> {
+    fn item(&self, item: Item) -> Result<Option<String>, NotUtf8> {
         self.string_item(match item {
             Item::Service => PAM_SERVICE,
             Item::Tty => PAM_TTY,
