@@ -3,7 +3,7 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt;
 use std::fs;
-use std::io;
+use std::io::{self, Write};
 use std::ops::RangeInclusive;
 use std::path::{Path, PathBuf};
 
@@ -36,6 +36,20 @@ impl From<io::Error> for AllocError {
     fn from(e: io::Error) -> Self {
         Self::Io(e)
     }
+}
+
+/// `fsync` a file or directory.
+fn sync(file: &fs::File) -> io::Result<()> {
+    #[cfg(test)]
+    tests::record_sync(file)?;
+    file.sync_all()
+}
+
+/// The directory holding `path`: `.` for a bare file name.
+fn parent_dir(path: &Path) -> &Path {
+    path.parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."))
 }
 
 /// Map of `(issuer, sub)` to UID. UIDs are never reused or reassigned.
@@ -165,8 +179,14 @@ impl UidStore {
             text.push_str(&format!("{uid} {} {}\n", hex(issuer), hex(sub)));
         }
         let tmp = path.with_extension("tmp");
-        fs::write(&tmp, text)?;
+        // A UID must not be handed out and then forgotten on power loss, or
+        // it could go to another subject: sync the contents before the
+        // rename, and the directory after it to make the rename durable.
+        let mut file = fs::File::create(&tmp)?;
+        file.write_all(text.as_bytes())?;
+        sync(&file)?;
         fs::rename(&tmp, path)?;
+        sync(&fs::File::open(parent_dir(path))?)?;
         Ok(())
     }
 }
@@ -181,6 +201,46 @@ impl Default for UidStore {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use std::cell::RefCell;
+    use std::os::unix::fs::MetadataExt;
+
+    /// A synced inode, and the store file's inode at that time.
+    type SyncEvent = (u64, Option<u64>);
+
+    thread_local! {
+        /// The store file a test is watching, and the syncs on this thread.
+        static SYNCS: RefCell<(PathBuf, Vec<SyncEvent>)> = RefCell::default();
+    }
+
+    pub(super) fn record_sync(file: &fs::File) -> io::Result<()> {
+        let synced = file.metadata()?.ino();
+        SYNCS.with_borrow_mut(|(path, log)| {
+            let current = fs::metadata(path).ok().map(|m| m.ino());
+            log.push((synced, current));
+        });
+        Ok(())
+    }
+
+    #[test]
+    fn allocation_is_synced_before_and_after_rename() {
+        let dir = std::env::temp_dir().join(format!("tuna-userdb-sync-{}", std::process::id()));
+        fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("uids");
+        let _ = fs::remove_file(&path);
+        let mut s = UidStore::open(&path).unwrap();
+        s.allocate("i", "a").unwrap();
+        let old = fs::metadata(&path).unwrap().ino();
+
+        SYNCS.set((path.clone(), Vec::new()));
+        s.allocate("i", "b").unwrap();
+        let new = fs::metadata(&path).unwrap().ino();
+        let parent = fs::metadata(&dir).unwrap().ino();
+        let (_, log) = SYNCS.take();
+        // The new file while the old one is still in place, then the
+        // directory once the new one has replaced it.
+        assert_eq!(log, [(new, Some(old)), (parent, Some(new))]);
+        fs::remove_dir_all(&dir).unwrap();
+    }
 
     #[test]
     fn same_subject_same_uid() {
@@ -230,6 +290,12 @@ mod tests {
         let c = s.allocate("https://idp", "carol").unwrap();
         assert!(c != a && c != b);
         fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn bare_file_name_syncs_the_current_directory() {
+        assert_eq!(parent_dir(Path::new("uids")), Path::new("."));
+        assert_eq!(parent_dir(Path::new("/a/uids")), Path::new("/a"));
     }
 
     #[test]
