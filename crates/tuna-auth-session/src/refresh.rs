@@ -132,12 +132,14 @@ pub fn parse_refresh_response(
     if !matches!(v, Value::Obj(_)) {
         return Err(RefreshError::Malformed("not a JSON object".into()));
     }
+    // Wrapped here, so that the `?`s below cannot drop it unwiped.
     let access_token = opt_non_empty_str(&v, "access_token")?
+        .map(Zeroizing::new)
         .ok_or_else(|| RefreshError::Malformed("missing access_token".into()))?;
     let expires_in = json::opt_u64(&v, "expires_in").map_err(RefreshError::Malformed)?;
     let expires_at = expires_in.and_then(|s| now.checked_add(Duration::from_secs(s)));
     Ok(TokenResponse {
-        access_token: Zeroizing::new(access_token),
+        access_token,
         token_type: opt_non_empty_str(&v, "token_type")?,
         expires_at,
         refresh_token: opt_non_empty_str(&v, "refresh_token")?.map(Zeroizing::new),
@@ -328,6 +330,7 @@ mod tests {
             r#"{"access_token":""}"#,
             r#"{"access_token":5}"#,
             r#"{"access_token":"at","expires_in":-1}"#,
+            r#"{"access_token":"at","expires_in":"3600"}"#,
             r#"{"access_token":"at","expires_in":1.5}"#,
             r#"{"access_token":"at","refresh_token":123}"#,
         ] {

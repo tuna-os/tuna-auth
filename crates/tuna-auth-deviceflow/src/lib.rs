@@ -104,19 +104,26 @@ impl DeviceAuthorization {
 
 /// A parsed reply whose strings are wiped on drop: it holds the device code
 /// or the tokens.
-struct Wiped(serde_json::Map<String, Value>);
+struct Wiped(Value);
 
-impl Drop for Wiped {
-    fn drop(&mut self) {
-        fn wipe(v: &mut Value) {
+impl Wiped {
+    /// Zeroes every string value in the reply.
+    fn wipe(&mut self) {
+        fn walk(v: &mut Value) {
             match v {
                 Value::String(s) => s.zeroize(),
-                Value::Array(a) => a.iter_mut().for_each(wipe),
-                Value::Object(o) => o.values_mut().for_each(wipe),
+                Value::Array(a) => a.iter_mut().for_each(walk),
+                Value::Object(o) => o.values_mut().for_each(walk),
                 _ => {}
             }
         }
-        self.0.values_mut().for_each(wipe);
+        walk(&mut self.0);
+    }
+}
+
+impl Drop for Wiped {
+    fn drop(&mut self) {
+        self.wipe();
     }
 }
 
@@ -124,13 +131,15 @@ fn parse_object(body: &[u8]) -> Result<Wiped, Error> {
     if body.len() > MAX_BODY_LEN {
         return Err(Error::TooLarge);
     }
-    match serde_json::from_slice(body) {
-        Ok(Value::Object(m)) => Ok(Wiped(m)),
-        _ => Err(Error::Malformed),
+    // Wrapped before the type check, so that a rejected reply is wiped too.
+    let reply = Wiped(serde_json::from_slice(body).map_err(|_| Error::Malformed)?);
+    if !reply.0.is_object() {
+        return Err(Error::Malformed);
     }
+    Ok(reply)
 }
 
-fn req_str(m: &serde_json::Map<String, Value>, k: &'static str) -> Result<String, Error> {
+fn req_str(m: &Value, k: &'static str) -> Result<String, Error> {
     match m.get(k) {
         Some(Value::String(s)) if !s.is_empty() => Ok(s.clone()),
         _ => Err(Error::BadField(k)),
@@ -482,6 +491,15 @@ mod tests {
             }
             other => panic!("not a token: {other:?}"),
         }
+    }
+
+    #[test]
+    fn parsed_reply_strings_are_wiped() {
+        let body = br#"{"a":"secret","b":["secret",{"c":"secret"}]}"#;
+        let mut reply = parse_object(body).unwrap();
+        assert!(format!("{:?}", reply.0).contains("secret"));
+        reply.wipe();
+        assert!(!format!("{:?}", reply.0).contains("secret"));
     }
 
     #[test]
