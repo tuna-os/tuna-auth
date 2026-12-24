@@ -16,6 +16,8 @@ struct CliOptions {
     socket: PathBuf,
     socket_mode: Option<u32>,
     socket_gid: Option<u32>,
+    /// The broker's UID, served besides root.
+    peer_uid: Option<u32>,
     home_root: PathBuf,
     skel_dir: Option<PathBuf>,
     help: bool,
@@ -28,6 +30,7 @@ impl Default for CliOptions {
             socket: PathBuf::from(DEFAULT_SOCKET),
             socket_mode: None,
             socket_gid: None,
+            peer_uid: None,
             home_root: home.home_root,
             skel_dir: home.skel_dir,
             help: false,
@@ -86,6 +89,13 @@ fn parse_args(args: impl IntoIterator<Item = String>) -> Result<CliOptions, Stri
                     .parse::<u32>()
                     .map_err(|_| format!("invalid gid: {raw}"))?;
                 opts.socket_gid = Some(gid);
+            }
+            "--peer-uid" => {
+                let raw = next_arg(&mut it, "--peer-uid")?;
+                let uid = raw
+                    .parse::<u32>()
+                    .map_err(|_| format!("invalid uid: {raw}"))?;
+                opts.peer_uid = Some(uid);
             }
             "--home-root" => {
                 opts.home_root = PathBuf::from(next_arg(&mut it, "--home-root")?);
@@ -151,14 +161,15 @@ fn run() -> Result<(), String> {
     let opts = parse_args(std::env::args().skip(1))?;
     if opts.help {
         println!(
-            "Usage: tuna-idtasks [--socket PATH] [--socket-mode OCTAL] [--socket-gid GID] [--home-root PATH] [--skel PATH | --no-skel]"
+            "Usage: tuna-idtasks [--socket PATH] [--socket-mode OCTAL] [--socket-gid GID] [--peer-uid UID] [--home-root PATH] [--skel PATH | --no-skel]"
         );
         return Ok(());
     }
     let listener = bind_socket(&opts.socket, opts.effective_mode(), opts.socket_gid)
         .map_err(|e| format!("bind {}: {e}", opts.socket.display()))?;
     let svc = Arc::new(HomeService::new(opts.home_config(), Arc::new(RealSystem)));
-    serve(&listener, svc).map_err(|e| format!("serve: {e}"))
+    // Without --peer-uid only root is served.
+    serve(&listener, svc, opts.peer_uid.unwrap_or(0)).map_err(|e| format!("serve: {e}"))
 }
 
 fn main() -> ExitCode {
@@ -186,6 +197,8 @@ mod tests {
             "/run/tuna-auth/custom.sock".into(),
             "--socket-gid".into(),
             "999".into(),
+            "--peer-uid".into(),
+            "998".into(),
             "--home-root".into(),
             "/var/home".into(),
             "--no-skel".into(),
@@ -194,6 +207,9 @@ mod tests {
         assert_eq!(custom.socket, PathBuf::from("/run/tuna-auth/custom.sock"));
         assert_eq!(custom.socket_gid, Some(999));
         assert_eq!(custom.effective_mode(), 0o660);
+        assert_eq!(custom.peer_uid, Some(998));
+        assert_eq!(defaults.peer_uid, None);
+        assert!(parse_args(["--peer-uid".into(), "broker".into()]).is_err());
         assert_eq!(custom.home_root, PathBuf::from("/var/home"));
         assert_eq!(custom.skel_dir, None);
 

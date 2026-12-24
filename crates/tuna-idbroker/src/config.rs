@@ -14,10 +14,13 @@
 //! ```
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,
-//! an empty allowlist, or a non-HTTPS issuer (except on loopback, for
+//! an empty allowlist, a bad rule, or a non-HTTPS issuer (except on loopback, for
 //! tests) are errors, and the broker refuses to start. So is a domain that
 //! SSSD serves too, which the unit's pre-start check looks for
 //! ([`Config::check_sssd_overlap`]).
+//!
+//! `allow` and `admin` hold [`tuna_auth_policy::Rule`]s: `anyone`, `owner`,
+//! `user:`, `domain:`, `hd:` and `group:`.
 
 use std::collections::BTreeSet;
 use std::fmt;
@@ -25,7 +28,8 @@ use std::io::ErrorKind;
 use std::path::Path;
 
 use serde::Deserialize;
-use tuna_auth_policy::DomainConflict;
+use tuna_auth_idtoken::Claims;
+use tuna_auth_policy::{DomainConflict, Rule};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -34,39 +38,6 @@ pub enum Kind {
     Oidc,
     /// A Matrix homeserver's OAuth 2.0 device grant plus `whoami` (Spindle).
     Matrix,
-}
-
-/// One entry of an `allow` or `admin` list.
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum Rule {
-    /// Everyone the provider authenticates. Must be written out; never a default.
-    Anyone,
-    /// A login name, `alice@example.org`.
-    User(String),
-    /// Every name in a mail domain (from the verified `email` claim).
-    Domain(String),
-    /// Membership of an IdP group (from the `groups` claim).
-    Group(String),
-}
-
-impl Rule {
-    fn parse(s: &str) -> Result<Self, String> {
-        if s == "anyone" {
-            return Ok(Rule::Anyone);
-        }
-        let (k, v) = s
-            .split_once(':')
-            .ok_or_else(|| format!("rule {s:?}: expected anyone, user:, domain: or group:"))?;
-        if v.is_empty() {
-            return Err(format!("rule {s:?}: empty value"));
-        }
-        match k {
-            "user" => Ok(Rule::User(v.to_ascii_lowercase())),
-            "domain" => Ok(Rule::Domain(normalize_domain(v)?)),
-            "group" => Ok(Rule::Group(v.to_owned())),
-            _ => Err(format!("rule {s:?}: unknown kind {k:?}")),
-        }
-    }
 }
 
 #[derive(Debug, Deserialize)]
@@ -103,6 +74,41 @@ pub struct Provider {
     pub allow: Vec<Rule>,
     pub admin: Vec<Rule>,
     pub offline_max_days: u32,
+}
+
+impl Provider {
+    /// Whether the `allow` list lets this person sign in. `login` is the name
+    /// the caller has tied to the token, `claims` come from a token whose
+    /// signature verified, and `owner` is the machine owner's login name.
+    pub fn allows(&self, login: &str, claims: &Claims, owner: Option<&str>) -> bool {
+        tuna_auth_policy::allowed(&self.allow, &policy_claims(login, claims), owner)
+    }
+
+    /// Whether the `admin` list makes this person an administrator. The
+    /// arguments are those of [`Provider::allows`].
+    pub fn is_admin(&self, login: &str, claims: &Claims, owner: Option<&str>) -> bool {
+        tuna_auth_policy::is_admin(&self.admin, &policy_claims(login, claims), owner)
+    }
+}
+
+fn policy_claims(login: &str, c: &Claims) -> tuna_auth_policy::Claims {
+    tuna_auth_policy::Claims {
+        login: login.to_owned(),
+        email: c.email.clone(),
+        email_verified: c.email_verified,
+        hd: c.hd.clone(),
+        groups: c.groups.clone(),
+    }
+}
+
+/// [`Rule::parse`], with the domain of a `domain:` or `hd:` rule held to the
+/// same syntax as a provider's `domains`.
+fn parse_rule(s: &str) -> Result<Rule, String> {
+    let rule = Rule::parse(s).map_err(|e| format!("rule {s:?}: {e}"))?;
+    if let Rule::Domain(d) | Rule::HostedDomain(d) = &rule {
+        normalize_domain(d).map_err(|e| format!("rule {s:?}: {e}"))?;
+    }
+    Ok(rule)
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -227,13 +233,13 @@ impl Config {
                 let allow = p
                     .allow
                     .iter()
-                    .map(|r| Rule::parse(r))
+                    .map(|r| parse_rule(r))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(err)?;
                 let admin = p
                     .admin
                     .iter()
-                    .map(|r| Rule::parse(r))
+                    .map(|r| parse_rule(r))
                     .collect::<Result<Vec<_>, _>>()
                     .map_err(err)?;
                 if admin.contains(&Rule::Anyone) {

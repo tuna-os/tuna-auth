@@ -193,6 +193,12 @@ pub struct Claims {
     pub preferred_username: Option<String>,
     /// `email`, if present.
     pub email: Option<String>,
+    /// `email_verified`. False unless the token has the JSON value `true`.
+    pub email_verified: bool,
+    /// Google Workspace `hd`, if present.
+    pub hd: Option<String>,
+    /// `groups`; empty if absent.
+    pub groups: Vec<String>,
 }
 
 fn object(bytes: &[u8]) -> Result<serde_json::Map<String, Value>, Error> {
@@ -259,6 +265,18 @@ fn string(m: &serde_json::Map<String, Value>, name: &'static str) -> Result<Opti
     }
 }
 
+/// Optional list of strings: absent and `null` mean none.
+fn strings(m: &serde_json::Map<String, Value>, name: &'static str) -> Result<Vec<String>, Error> {
+    match m.get(name) {
+        None | Some(Value::Null) => Ok(Vec::new()),
+        Some(Value::Array(a)) => a
+            .iter()
+            .map(|x| x.as_str().map(str::to_owned).ok_or(Error::BadClaim(name)))
+            .collect(),
+        Some(_) => Err(Error::BadClaim(name)),
+    }
+}
+
 /// Validate the decoded payload. Call only after the signature verified.
 pub fn validate_claims(payload: &[u8], v: &Validation<'_>) -> Result<Claims, Error> {
     let m = object(payload)?;
@@ -318,6 +336,9 @@ pub fn validate_claims(payload: &[u8], v: &Validation<'_>) -> Result<Claims, Err
         iat,
         preferred_username: lenient(&m, "preferred_username")?,
         email: lenient(&m, "email")?,
+        email_verified: m.get("email_verified") == Some(&Value::Bool(true)),
+        hd: lenient(&m, "hd")?,
+        groups: strings(&m, "groups")?,
     })
 }
 

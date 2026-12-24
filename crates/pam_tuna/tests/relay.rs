@@ -20,6 +20,8 @@ struct FakePam {
     json: Option<u8>,
     /// What NSS answers for the user: `None` here means a Tuna account.
     account: Option<Option<u32>>,
+    /// One item to answer with a string of this length.
+    long: Option<(Item, usize)>,
 }
 
 impl Pam for FakePam {
@@ -27,6 +29,9 @@ impl Pam for FakePam {
         self.user.clone()
     }
     fn item(&self, item: Item) -> Option<String> {
+        if let Some((_, n)) = self.long.filter(|(i, _)| *i == item) {
+            return Some("x".repeat(n));
+        }
         match item {
             Item::Service => Some("tuna-test".into()),
             Item::Tty => Some("/dev/tty1".into()),
@@ -274,6 +279,24 @@ fn no_user_never_contacts_broker() {
     });
     assert_eq!(code, PamCode::UserUnknown);
     assert!(err.is_none());
+}
+
+#[test]
+fn oversized_item_fails_the_transaction() {
+    for item in [Item::Service, Item::Tty, Item::Rhost, Item::Ruser] {
+        let mut pam = FakePam {
+            long: Some((item, proto::MAX_STR + 1)),
+            ..alice()
+        };
+        let (code, err) = relay::run::<UnixStream>(PamOp::Authenticate, 0, &mut pam, || {
+            panic!("must not connect")
+        });
+        assert_eq!(code, PamCode::SystemErr, "{item:?}");
+        assert!(matches!(err, Some(RelayError::Oversized(i)) if i == item));
+
+        pam.long = Some((item, proto::MAX_STR));
+        assert!(relay::begin(PamOp::Authenticate, 0, &mut pam).is_ok());
+    }
 }
 
 #[test]

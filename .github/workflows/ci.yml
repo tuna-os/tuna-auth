@@ -44,6 +44,8 @@ jobs:
       - run: cargo test --workspace --locked
       - name: The shim exports only the PAM entry points
         run: scripts/check-shim-exports.sh
+      - name: The weekly fuzz run gives every target an hour
+        run: scripts/check-fuzz-workflow.sh
 
   pamtester:
     name: pamtester (real Linux-PAM, root, container)

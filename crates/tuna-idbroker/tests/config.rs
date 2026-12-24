@@ -1,6 +1,7 @@
 #![allow(clippy::unwrap_used)]
 
-use tuna_idbroker::config::{Config, Kind, Rule};
+use tuna_auth_policy::Rule;
+use tuna_idbroker::config::{Config, Kind};
 
 const GOOD: &str = r#"
 [[provider]]
@@ -83,7 +84,9 @@ fn rejects() {
         ("allow", "[]", "allow is empty"),
         ("allow", "", "missing field `allow`"),
         ("allow", "[\"everyone\"]", "rule"),
-        ("allow", "[\"domain:\"]", "empty value"),
+        ("allow", "[\"domain:\"]", "needs a value"),
+        ("allow", "[\"domain:localhost\"]", "invalid domain"),
+        ("allow", "[\"hd:-x.org\"]", "invalid domain"),
         ("admin", "[\"anyone\"]", "admin may not"),
         ("domains", "[]", "domains is empty"),
         ("domains", "[\"localhost\"]", "invalid domain"),
