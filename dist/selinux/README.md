@@ -2,9 +2,9 @@
 
 `tuna-auth.cil` lets the programs that log users in reach the broker on a system
 with Fedora's targeted policy. Without it an enforcing system skips the broker for
-ssh: sshd may not look at `/run/tuna-auth/pam.sock`, `pam_tuna` answers
-"unavailable", and the PAM stack goes on to the next module. Directory and local
-users still log in; a user of the broker cannot.
+ssh and console logins: sshd and `login` may not look at `/run/tuna-auth/pam.sock`,
+`pam_tuna` answers "unavailable", and the PAM stack goes on to the next module.
+Directory and local users still log in; a user of the broker cannot.
 
 It gives `/run/tuna-auth` and the socket in it a type of their own,
 `tuna_auth_runtime_t`, and lets the domains of the base policy's `login_pgm`
@@ -39,4 +39,5 @@ Check with `ls -Zd /run/tuna-auth /run/tuna-auth/pam.sock`. Remove with
 `semodule -r tuna-auth`, then the same `restorecon`.
 
 The job `SSSD with Samba AD (VM)` loads the module and logs in through Fedora's own
-sshd: see [the test plan](../../docs/test-plan-sssd.md#in-ci-samba-ad-with-a-vm-client).
+sshd, and through its serial getty and `login`; GDM is not tested. See
+[the test plan](../../docs/test-plan-sssd.md#in-ci-samba-ad-with-a-vm-client).

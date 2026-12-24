@@ -57,7 +57,8 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$vm/base.qcow2" "$vm/disk.qcow2" 12G ||
 # keeps the modes). They are in no argument and not in the cloud-init data,
 # which cloud-init logs.
 (umask 077 && mkdir "$vm/t" "$vm/seed") || die "cannot make the VM's files"
-cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-ad-vm-guest.sh" "$SRC/admin.pw" "$SRC/aduser.pw" "$vm/t/" ||
+cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-ad-vm-guest.sh" "$SRC/console-login.py" \
+  "$SRC/admin.pw" "$SRC/aduser.pw" "$vm/t/" ||
   die "cannot copy the VM's files"
 chmod 0400 "$vm/t/"*.pw
 # The rest of the time, less 60 s for the boot and 20 s for the logs here.
@@ -82,6 +83,9 @@ YAML
 phase "boot; the guest has ${guest_limit}s"
 # Two serial ports: the first is the guest's console, the second is only for
 # sssd-ad-vm-guest.sh, so that no kernel message can split its result line.
+# Two more for the console logins, each the other's far end (a null modem): agetty
+# runs on "getty", console-login.py types at "person". On PCI, as ISA ports 3 and 4
+# share the interrupts of the first two. The guest finds them by their slots.
 CONSOLE=$vm/console.log GUEST=$vm/guest.log
 touch "$CONSOLE" "$GUEST"
 qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 2 -m 3072 -display none -no-reboot \
@@ -89,7 +93,9 @@ qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 2 -m 3072 -display non
   -drive "file=$vm/seed.iso,if=virtio,format=raw,readonly=on" \
   -drive "file=$vm/t.iso,if=virtio,format=raw,readonly=on" \
   -nic user,model=virtio-net-pci -device virtio-rng-pci \
-  -serial "file:$CONSOLE" -serial "file:$GUEST" </dev/null &
+  -serial "file:$CONSOLE" -serial "file:$GUEST" \
+  -chardev "socket,id=getty,path=$vm/tty.sock,server=on,wait=off" -device pci-serial,chardev=getty,addr=0x10 \
+  -chardev "socket,id=person,path=$vm/tty.sock" -device pci-serial,chardev=person,addr=0x11 </dev/null &
 QEMU=$!
 tail -n +1 -f "$GUEST" &
 TAIL=$!

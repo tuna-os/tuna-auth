@@ -3,7 +3,8 @@
 # blocks: the CI job's own limit would end it without any of that. Uses a stub
 # engine and a stub cargo, so it needs neither podman nor a build. The same for
 # the VM client (SSSDTEST_CLIENT=vm), whose script sssd-ad-vm.sh must also fail
-# without a good result line from the guest; with stubs, so without KVM.
+# without a good result line from the guest; with stubs, so without KVM. And
+# console-login.py must read what a getty sends on the VM's serial port.
 # shellcheck disable=SC2329 # `start` calls the functions
 set -uo pipefail
 cd "$(dirname "$0")/../.." || exit 2
@@ -55,12 +56,13 @@ refused() { # NAME MESSAGE CLIENT KVM: before anything is built or started
 # would: the files are the ones named by its -serial options.
 mkdir -p "$tmp/vm-bin" "$tmp/t/dist"
 cp tests/container/sssd-ad-vm.sh "$tmp/t/" || exit 1
-touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-ad-vm-guest.sh,admin.pw,aduser.pw}
+touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-ad-vm-guest.sh,console-login.py,admin.pw,aduser.pw}
 for tool in dnf qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho image >"${@: -2:1}"\n' >"$tmp/vm-bin/curl"
 cat >"$tmp/vm-bin/qemu-system-x86_64" <<'STUB'
 #!/usr/bin/bash
+printf '%s\n' "$@" >"$(dirname "$0")/qemu.args"
 serial=()
 for arg; do case $arg in file:*) serial+=("${arg#file:}") ;; esac; done
 echo "stub console" >"${serial[0]}"
@@ -71,7 +73,7 @@ STUB
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho "$5 via 192.0.2.254 dev eth0 src 192.0.2.7 uid 0 \\    cache"\n' >"$tmp/vm-bin/ip"
 # shellcheck disable=SC2016 # for the stub to expand
-printf '#!/usr/bin/bash\n[ ! -e "${@: -1}/user-data" ] || cp "${@: -1}/user-data" "$(dirname "$0")/"\n' >"$tmp/vm-bin/xorrisofs"
+printf '#!/usr/bin/bash\n[ ! -e "${@: -1}/user-data" ] || cp "${@: -1}/user-data" "$(dirname "$0")/"\n[ ! -e "${@: -1}/console-login.py" ] || touch "$(dirname "$0")/has-driver"\n' >"$tmp/vm-bin/xorrisofs"
 chmod +x "$tmp/vm-bin/"*
 vm() { # NAME EXIT MESSAGE LIMIT GUEST_OUTPUT CONSOLE_OUTPUT [exits|BAD_IMAGE]
   local out rc bin=$tmp/vm-bin
@@ -94,6 +96,50 @@ vm_address() {
   then echo "ok   VM: the guest gets the address that the DC sees"
   else echo "FAIL VM: the guest gets the address that the DC sees"; cat "$tmp"/bin.*/user-data | tail -n 1; return 1; fi
 }
+# The console login needs two more ports, each other's other end: one socket,
+# where one side listens. The guest knows them by their PCI slots.
+vm_ports() {
+  local name="VM: QEMU gets two serial ports that are wired to each other" bin=$tmp/ports-bin args sock
+  mkdir "$bin" && cp "$tmp/vm-bin/"* "$bin/" || return
+  printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
+  PATH="$bin:$PATH" STUB_GUEST='' STUB_CONSOLE='' STUB_QEMU=exits \
+    timeout -k 5 40 bash "$tmp/t/sssd-ad-vm.sh" 192.0.2.1 60 >/dev/null 2>&1
+  args=$(cat "$bin/qemu.args")
+  sock=$(sed -nE 's/^socket,id=getty,path=([^,]+),server=on,wait=off$/\1/p' <<<"$args")
+  if [ -n "$sock" ] && grep -qxF "socket,id=person,path=$sock" <<<"$args" &&
+    grep -qxF 'pci-serial,chardev=getty,addr=0x10' <<<"$args" && grep -qxF 'pci-serial,chardev=person,addr=0x11' <<<"$args"
+  then echo "ok   $name"
+  else echo "FAIL $name"; printf '%s\n' "$args" | sed 's/^/     /'; return 1; fi
+  if [ -e "$bin/has-driver" ]; then echo "ok   VM: the guest gets console-login.py"
+  else echo "FAIL VM: the guest gets console-login.py"; return 1; fi
+}
+
+# What a getty's hangup did to one of systemd's control sequences in the VM. With
+# the end of the sequence gone, the prompt after it must still be seen; and a
+# sequence that arrives in parts must leave no trace.
+driver_reads() {
+  if python3 -B - tests/container/console-login.py <<'PY'
+import importlib.util, os, sys
+spec = importlib.util.spec_from_file_location("driver", sys.argv[1])
+driver = importlib.util.module_from_spec(spec)
+spec.loader.exec_module(driver)
+for sent, want in (
+    (b"logout\r\n\x1b]3008;end=0b8b7\r\r\nFedora\r\n\r\nclient login: ", "logout\n\nFedora\n\nclient login: "),
+    (b"\x1b[!p\x1bP+q544e\x1b\\\x1b]3008;start=1\x1b\\\x1b[?2004h[bob@client ~]$ ", "[bob@client ~]$ "),
+):
+    for step in (1, len(sent)):
+        login = object.__new__(driver.LineLogin)
+        login.text = login.raw = ""
+        login.master, person = os.pipe()
+        for at in range(0, len(sent), step):
+            os.write(person, sent[at : at + step])
+            login.read(1)
+        if login.text != want:
+            sys.exit(f"     got {login.text!r}, held back {login.raw!r}, want {want!r}")
+PY
+  then echo "ok   console-login.py reads past control sequences"
+  else echo "FAIL console-login.py reads past control sequences"; return 1; fi
+}
 
 cases=()
 start() { "$@" & cases+=($!); }
@@ -103,6 +149,8 @@ start vm_blocked
 start refused "the VM client without KVM is refused" "needs KVM" vm "$tmp/no-kvm"
 start refused "an unknown client is refused" "SSSDTEST_CLIENT" other /dev/null
 start vm_address
+start vm_ports
+start driver_reads
 start vm "a failed check" 1 "stub console" 60 "=== RESULT exit=1 passed=8 failed=1 known=0 ===" ""
 start vm "no check ran" 2 "stub console" 60 "=== RESULT exit=0 passed=0 failed=0 known=0 ===" ""
 start vm "the guest could not run its checks" 2 "stub console" 60 "=== RESULT exit=2 passed=3 failed=0 known=0 ===" ""
