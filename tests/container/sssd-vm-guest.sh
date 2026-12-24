@@ -30,10 +30,12 @@ DENIED=ipadenied@$DOMAIN
 RUN=/run/tunatest
 RESULTS=$RUN/results
 
-# A keystroke that went astray can put a password where a user name belongs.
+# A keystroke that went astray can put a password where a user name belongs, and
+# SSSD writes a name in lower case for AD: so whatever can show a name that was
+# typed goes through this, and it ignores case.
 redact() {
-  local file args=(-e 's/local pw/[password]/g')
-  for file in /t/*.pw; do [ ! -r "$file" ] || args+=(-e "s/$(cat "$file")/[password]/g"); done
+  local file args=(-e 's/local pw/[password]/gI')
+  for file in /t/*.pw; do [ ! -r "$file" ] || args+=(-e "s/$(cat "$file")/[password]/gI"); done
   sed "${args[@]}"
 }
 
@@ -48,8 +50,8 @@ if [ "$LIMIT" != checks ]; then
   echo "--- tuna-idbroker journal"; timeout 10 journalctl -b -u tuna-idbroker.service -u tuna-idbroker-pam.socket --no-pager -o cat | tail -n 60 | redact
   if [ "$rc" -ne 0 ]; then
     echo "--- GDM journal"; timeout 10 journalctl -b _SYSTEMD_UNIT=gdm.service + UNIT=gdm.service --no-pager -o short-monotonic | tail -n 150 | redact
-    echo "--- sshd and sssd journal"; timeout 10 journalctl -b -u sshd.service -u sssd.service --no-pager -o short-monotonic | tail -n 80
-    for f in /var/log/sssd/*.log; do [ ! -e "$f" ] || { echo "--- $f"; tail -n 80 "$f"; }; done
+    echo "--- sshd and sssd journal"; timeout 10 journalctl -b -u sshd.service -u sssd.service --no-pager -o short-monotonic | tail -n 80 | redact
+    for f in /var/log/sssd/*.log; do [ ! -e "$f" ] || { echo "--- $f"; tail -n 80 "$f" | redact; }; done
   fi
   echo "--- SELinux: $(getenforce), $(rpm -q selinux-policy); all AVC denials since boot"
   timeout 20 ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot -i 2>&1
@@ -260,7 +262,7 @@ in_journal() { # PATTERN [CURSOR]: within 5 s, as journald may lag behind
   done
   return 1
 }
-broker_journal() { journalctl -b -u tuna-idbroker.service --no-pager -o cat | tail -n 20; }
+broker_journal() { journalctl -b -u tuna-idbroker.service --no-pager -o cat | tail -n 20 | redact; }
 out=$(timeout 60 systemctl start tuna-idbroker.service 2>&1); rc=$?
 if [ "$rc" -ne 0 ] && [ "$rc" -ne 124 ]; then ok "C5: systemd: the start is refused"
 else bad "C5: systemd: the start is refused" "exit $rc" "$out"; fi
@@ -391,9 +393,9 @@ console() { # NAME USER PASSWORD shell|incorrect|refused
   out=$(CONSOLE_PW=$3 timeout -k 2 45 python3 /t/console-login.py --line "$PERSON_PORT" "$GETTY_PORT" "$2" "$4" 2>&1); rc=$?
   if [ "$rc" -eq 0 ]; then ok "$1"; return; fi
   # login's own messages belong to the session's unit once there is one.
-  bad "$1" "exit $rc, want 0" "$out"$'\n'"journal of the getty and login:"$'\n'"$(
+  bad "$1" "exit $rc, want 0" "$(redact <<<"$out")"$'\n'"journal of the getty and login:"$'\n'"$(
     timeout 10 journalctl -b --after-cursor="$cursor" --no-pager -o short-monotonic \
-      "_SYSTEMD_UNIT=$unit" + "UNIT=$unit" + SYSLOG_IDENTIFIER=login | tail -n 40)"
+      "_SYSTEMD_UNIT=$unit" + "UNIT=$unit" + SYSLOG_IDENTIFIER=login | tail -n 40 | redact)"
 }
 console "C1: console, Fedora's PAM file: $NAME, wrong password"       "$DIRUSER" wrong        incorrect
 console "C1: console, Fedora's PAM file: $NAME logs in, gets a shell" "$DIRUSER" "$DIRUSER_PW" shell

@@ -31,7 +31,9 @@ case $DIRECTORY in
 esac
 
 phase "install QEMU"
-timeout -k 10 180 dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-img xorriso iproute >/tmp/dnf.log 2>&1 ||
+# The virtio GPU is a device module, which qemu-system-x86-core does not need.
+timeout -k 10 180 dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-device-display-virtio-gpu-pci \
+  qemu-img xorriso iproute >/tmp/dnf.log 2>&1 ||
   { cat /tmp/dnf.log; die "cannot install QEMU (or not within 180 s)"; }
 # This container's address, which the server sees as the guest's: see the guest's
 # script.
