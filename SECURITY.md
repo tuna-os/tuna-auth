@@ -96,8 +96,14 @@ systemd themselves.
    cannot approve `root`, a local user or an SSSD user. This relies on no
    other source giving an account a UID in that range, and on `nsswitch.conf`
    listing `files` and `sss` before `systemd`.
-3. **Root-only socket.** The shim connects only if the socket is a socket
-   (via `lstat`, so no symlinks), owned by the shim's effective UID (root),
+3. **Root-only socket.** The shim contacts the broker only when its
+   effective UID is root. In any other process (some screen lockers) it
+   returns `PAM_AUTHINFO_UNAVAIL`, never success, without looking at the
+   socket, so a stack with `authinfo_unavail=ignore` falls through to the
+   next module; a Tuna user cannot log in through such an application.
+   (`pam_sm_setcred` is as in 2: it does nothing for any caller.)
+   For root, the shim connects only if the socket is a socket
+   (via `lstat`, so no symlinks), owned by root,
    with no group or other permission bits, inside a directory owned by root
    that is not group- or other-writable. The broker additionally checks
    `SO_PEERCRED` and serves only UID 0.
@@ -159,6 +165,8 @@ For each reviewer in the gate above. Each item names where to look.
       `malloc`ed by GDM).
 - [ ] No double free or leak of a password when the application returns an
       error from the conversation function.
+- [ ] A caller whose effective UID is not root gets
+      `PAM_AUTHINFO_UNAVAIL` from `relay::connect` and never a success.
 - [ ] `check_socket`: the `lstat` checks and the directory check are enough
       to stop a non-root user from substituting a socket; consider races
       between the check and `connect`.

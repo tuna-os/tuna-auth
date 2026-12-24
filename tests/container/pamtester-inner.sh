@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # Runs inside the container started by pamtester.sh, as root.
 set -uo pipefail
-dnf -q -y install pamtester shadow-utils >/dev/null 2>&1 || { echo "cannot install pamtester"; exit 2; }
+dnf -q -y install pamtester shadow-utils util-linux >/dev/null 2>&1 || { echo "cannot install pamtester"; exit 2; }
 
 SOCK=/run/tuna-auth/pam.sock
 mkdir -p -m 0755 /run/tuna-auth
@@ -38,11 +38,23 @@ useradd -m bob && echo 'bob:local pw' | chpasswd || { echo "cannot create bob"; 
 # The broker's own user: the shim accepts a success only for a UID in its range.
 useradd -M -l -u 2000300000 alice || { echo "cannot create alice"; exit 2; }
 
+# For an application that is not root, which cannot read /t: a copy of the
+# module it can load, alone and before pam_permit.
+install -D -m 0755 /t/pam_tuna.so /usr/local/lib/tuna-nonroot/pam_tuna.so
+cat >/etc/pam.d/tuna-nonroot <<'EOF'
+auth     required /usr/local/lib/tuna-nonroot/pam_tuna.so
+EOF
+cat >/etc/pam.d/tuna-nonroot-permit <<'EOF'
+auth     [success=done authinfo_unavail=ignore default=die] /usr/local/lib/tuna-nonroot/pam_tuna.so
+auth     required pam_permit.so
+EOF
+
 pass=0 fail=0
+RUNAS=() # prefix for pamtester
 check() { # NAME EXPECT(0|1) INPUT ARGS...
   local name=$1 want=$2 input=$3; shift 3
   local out rc
-  out=$(printf '%s\n' "$input" | pamtester "$@" 2>&1); rc=$?
+  out=$(printf '%s\n' "$input" | "${RUNAS[@]}" pamtester "$@" 2>&1); rc=$?
   [ "$rc" -ne 0 ] && rc=1
   if [ "$rc" = "$want" ]; then
     echo "ok   $name"; pass=$((pass+1))
@@ -70,6 +82,11 @@ check "unix: alice via broker"              0 "correct horse" tuna-unix alice au
 check "unix: local user via pam_unix"       0 "local pw"      tuna-unix bob authenticate
 check "unix: local user wrong password"     1 "wrong"         tuna-unix bob authenticate
 check "unix: broker user wrong pw, no fall" 1 "wrong"         tuna-unix alice authenticate
+
+RUNAS=(setpriv --reuid=65534 --regid=65534 --clear-groups)
+check "non-root application: no success"    1 "correct horse" tuna-nonroot alice authenticate
+check "non-root application: falls through" 0 "correct horse" tuna-nonroot-permit alice authenticate
+RUNAS=()
 
 chmod 0666 "$SOCK"
 check "world-accessible socket refused"     1 "correct horse" tuna-test alice authenticate
