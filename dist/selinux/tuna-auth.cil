@@ -36,7 +36,7 @@
 
 ; The broker's domain and the type of /usr/libexec/tuna-idbroker. The attributes
 ; `domain` and `daemon` give what every service has: the loader and libraries,
-; reading /etc, the journal, sd_notify, and the socket that systemd passes in.
+; reading /etc, the journal stream and the listening socket that systemd passes in.
 (type tuna_idbroker_t)
 (roletype system_r tuna_idbroker_t)
 (typeattributeset domain (tuna_idbroker_t))
@@ -59,13 +59,16 @@
 (allow init_t tuna_idbroker_t (process2 (nnp_transition nosuid_transition)))
 (allow tuna_idbroker_t tuna_idbroker_exec_t (file (entrypoint getattr open read execute map ioctl)))
 
-; sd_notify (Type=notify) sends from a datagram socket of the broker's own.
-; `daemon` allows the sendto to systemd, not the socket.
-(allow tuna_idbroker_t self (unix_dgram_socket (create getattr getopt setopt write)))
+; sd_notify (Type=notify) creates a datagram socket of the broker's own, connects
+; it to systemd's and writes. `daemon` allows the sendto to systemd and access to
+; its socket file, nothing on the broker's own socket. Without connect the unit
+; stays in "activating" until it times out.
+(allow tuna_idbroker_t self (unix_dgram_socket (create connect getattr getopt setopt write)))
 
 ; The unit's ExecStartPre, `tuna-idbroker --check-config --sssd-dir /etc/sssd`,
 ; runs as root in the same domain and reads the domains that SSSD serves. The
 ; broker's own user still cannot read sssd.conf: its mode says so.
 (allow tuna_idbroker_t sssd_conf_t (dir (getattr search open read)))
 (allow tuna_idbroker_t sssd_conf_t (file (getattr open read)))
+(allow tuna_idbroker_t sssd_conf_t (lnk_file (getattr read)))
 (allow tuna_idbroker_t self (capability (dac_read_search)))

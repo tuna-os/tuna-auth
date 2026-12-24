@@ -298,8 +298,11 @@ if [[ $context == *:tuna_idbroker_t:* ]]; then ok "SELinux: the broker runs in i
 else bad "SELinux: the broker runs in its own domain" "$context"; fi
 # Asks the loaded policy. xdm_t is left out of the refusal: Fedora's own policy
 # lets it connect to unconfined services.
+may() { # SOURCE_DOMAIN TARGET_CONTEXT CLASS PERMISSION
+  selinux_check_access "system_u:system_r:$1:s0" "$2" "$3" "$4" >/dev/null 2>&1
+}
 connectto() { # SOURCE_DOMAIN TARGET_DOMAIN
-  selinux_check_access "system_u:system_r:$1:s0" "system_u:system_r:$2:s0" unix_stream_socket connectto >/dev/null 2>&1
+  may "$1" "system_u:system_r:$2:s0" unix_stream_socket connectto
 }
 for domain in sshd_session_t local_login_t; do
   if connectto "$domain" tuna_idbroker_t; then ok "SELinux: $domain may connect to the broker"
@@ -307,6 +310,12 @@ for domain in sshd_session_t local_login_t; do
   if connectto "$domain" unconfined_service_t; then bad "SELinux: $domain may not connect to unconfined services" "allowed"
   else ok "SELinux: $domain may not connect to unconfined services"; fi
 done
+# sd_notify connects its datagram socket before it sends, and main.rs ignores the
+# error. --check-config follows a symlinked sssd.conf or conf.d snippet.
+if may tuna_idbroker_t system_u:system_r:tuna_idbroker_t:s0 unix_dgram_socket connect; then ok "SELinux: the broker may connect its notify socket"
+else bad "SELinux: the broker may connect its notify socket" "refused"; fi
+if may tuna_idbroker_t system_u:object_r:sssd_conf_t:s0 lnk_file read; then ok "SELinux: the broker may follow links in /etc/sssd"
+else bad "SELinux: the broker may follow links in /etc/sssd" "refused"; fi
 resolves "C5: $NAME still resolves beside the broker"
 
 # ---- C1: ssh, through the packaged unit, sshd_config and PAM file.
