@@ -287,9 +287,9 @@ fn an_unreachable_provider_backs_off_and_then_expires() {
     assert_eq!(s.connectivity("home"), State::Offline { until: t(145) });
     assert_eq!(locked(&locks), 0);
 
-    s.tick(t(30 * DAY));
+    s.tick(t(14 * DAY));
     assert_eq!(locked(&locks), 0);
-    s.tick(t(30 * DAY + 1));
+    s.tick(t(14 * DAY + 1));
     assert_eq!(locked(&locks), 1);
     assert_eq!(s.user(USER).unwrap().status, IdpStatus::Active);
 }
@@ -334,17 +334,17 @@ fn errors_do_not_extend_offline_max_days_and_a_refresh_recovers() {
         idp.token(401, error("invalid_client"));
     }
     s.tick(t(100));
-    // The default limit is 30 days; the boundary itself is allowed.
-    s.tick(t(30 * DAY));
+    // The default limit is 14 days; the boundary itself is allowed.
+    s.tick(t(14 * DAY));
     assert_eq!(locked(&locks), 0);
-    s.tick(t(30 * DAY + 1));
+    s.tick(t(14 * DAY + 1));
     assert_eq!(s.connectivity("home"), State::Online);
     assert_eq!(locked(&locks), 1);
 
     // The errors stop.
     idp.answers.lock().unwrap().token.clear();
-    s.tick(t(31 * DAY));
-    assert_eq!(s.user(USER).unwrap().last_verified_online, t(31 * DAY));
+    s.tick(t(15 * DAY));
+    assert_eq!(s.user(USER).unwrap().last_verified_online, t(15 * DAY));
     assert_eq!(locked(&locks), 1);
 }
 
@@ -358,9 +358,9 @@ fn a_long_lived_access_token_is_refreshed_before_offline_max_days() {
         expires_at: Some(t(90 * DAY)),
     };
     s.record_sign_in(&public(&idp.base), sign_in, t(0));
-    s.tick(t(30 * DAY - 61));
+    s.tick(t(14 * DAY - 61));
     assert!(idp.posts("/token").is_empty());
-    s.tick(t(30 * DAY - 60));
+    s.tick(t(14 * DAY - 60));
     assert_eq!(idp.posts("/token").len(), 1);
     assert_eq!(locked(&locks), 0);
 }
