@@ -3,9 +3,9 @@
 //!
 //! [`register::ClientRegistration::to_stored`] / `from_stored` define the
 //! stored client-registration record. The broker writes it atomically with
-//! mode 0600 under its state directory. The refresh and revocation calls,
-//! driving `Connectivity`/`decide()` and sending `LockSession` remain for
-//! `tuna-idbroker`.
+//! mode 0600 under its state directory. `tuna-idbroker`'s `session` module
+//! makes the refresh and revocation calls and drives `Connectivity` and
+//! `decide()`; sending `LockSession` to the session remains for it.
 
 mod json;
 mod oauth;
