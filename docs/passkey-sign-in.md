@@ -89,19 +89,26 @@ messages below only after the list.
 1. Only after an online sign-in at the greeter that the provider's rules admit,
    as the last step, after the local password one, when the record has a
    password, a key is connected and no passkey is enrolled.
-2. A `passkey` prompt asks for the key's PIN (empty skips), then for a touch.
-   Its text says that Cancel ends the sign-in. A key without a PIN is not
-   enrolled, and the person is told why. [PIN attempts](#pin-attempts) applies
-   here too.
+2. The broker probes the key first. If it has no PIN, is blocked or has 3 or
+   fewer [PIN attempts](#pin-attempts) left, or if more than one key is
+   connected, no `passkey` mechanism is sent: an info message says why and, for
+   the attempts, how to restore them after signing in, and the login succeeds. A
+   failed probe is only logged. Otherwise a `passkey` prompt asks for the key's
+   PIN (empty skips), then for a touch. Its text says that Cancel ends the
+   sign-in.
 3. `makeCredential`: RP ID `tuna-auth.invalid` (no web origin can claim it),
    ES256 or EdDSA, non-discoverable, a random user handle.
 4. The broker requires the RP ID hash and the UP and UV flags, and stores the
    credential ID, public key and signature counter under the `(issuer, sub)`
    UID. Attestation is not verified: the online sign-in vouches for the key.
 
-An empty PIN, a wrong PIN, a touch that times out or a helper failure leaves
-the login successful, with a message for all but the first. A wrong PIN is not
-asked for again until the next sign-in.
+After the prompt, an empty PIN, a wrong PIN, a touch that times out, a helper
+failure, a credential the broker rejects or a failure to store it leaves the
+login successful, with a message for all but the first. If the helper finds 3 or
+fewer attempts left once the PIN is typed, it does not try it; the message is
+the one above. A wrong PIN is not asked for again until the next sign-in.
+Enrolment has no passkey in the record yet, so it neither consults nor counts in
+the passkey's limiter.
 
 **Cancel and key removal do not.** Enrolment runs inside the login transaction,
 before the verdict, so Cancel at either prompt, or inserting or removing a key
@@ -135,6 +142,9 @@ PIN and user verification required. The broker succeeds only if all hold:
 The counter is compared and the new one written under the store's lock,
 against the value stored at that moment, before success is reported.
 
+These verdicts are for signing in with a passkey. At [enrolment](#enrolment) no
+result from the key or the helper changes the verdict.
+
 | Result | Verdict |
 |---|---|
 | Wrong PIN, bad assertion, counter not greater, limiter wait | `AuthErr` |
@@ -154,21 +164,24 @@ destroys all its credentials, recovers it. The broker **never tries a PIN when
   exclusive lock, shared by all of them, before it reads `pinRetries` and holds
   it until the PIN has been tried. It does not wait for the lock: a second
   attempt fails as busy. Other programs using the key are not covered.
-- **Found while probing:** the passkey mechanism is sent with
+- **At unlock, found while probing:** the passkey mechanism is sent with
   `keyConnected: false`, so that no PIN is asked for, and its `initInstruction`
   says that the key has too few PIN attempts left, to use the password, and how
   to restore them. The password comes first.
-- **Found after the PIN was typed** (the count fell since the probe): the
-  broker shows the same text as an error and answers `MaxTries`.
-- **Recovery:** a correct PIN restores the count. The person unlocks with the
-  password and enters the PIN in another program that checks it, for example
-  by changing it with libfido2's `fido2-token -C <device>` or in a browser's
-  security-key settings. The enrolment stays. A reset destroys the credential,
-  and an administrator then has to remove the record.
+- **At unlock, found after the PIN was typed** (the count fell since the
+  probe): the broker shows the same text as an error and answers `MaxTries`.
+- **At enrolment:** nothing is tried and the login succeeds
+  ([Enrolment](#enrolment)).
+- **Recovery:** a correct PIN restores the count. The person signs in or
+  unlocks with the password and enters the PIN in another program that checks
+  it, for example by changing it with libfido2's `fido2-token -C <device>` or
+  in a browser's security-key settings. An existing enrolment stays. A reset
+  destroys the credential, and an administrator then has to remove the record.
 
 After 3 wrong PINs in a row the key also refuses until it is removed and
-reinserted; the broker says so. PINs are held as `Secret` and wiped, and never
-stored.
+reinserted; the broker says so. At enrolment the message says to do that after
+the sign-in has finished, as removing the key before then ends it. PINs are
+held as `Secret` and wiped, and never stored.
 
 ## Offline use and storage
 
@@ -247,9 +260,12 @@ This changes the broker's authentication path, so it reopens the
    is still written as version 1.
 3. `tuna-idfido`, its units, udev rule and SELinux domain.
 4. Conversation driver, broker enrolment and unlock, tested in CI against a
-   scripted helper.
+   scripted helper. Tests: with the floor found by the enrolment probe no
+   `passkey` mechanism is sent, with it found after the PIN was typed the PIN is
+   not tried, and both show the message and end in `Success`.
 5. Greeter login, after offline greeter login exists.
 
 Before slice 4 ships, check by hand with real keys and GDM: the second prompt at
 enrolment, Cancel at the PIN prompt and during the touch, key removal, and the
-message and recovery at the PIN-attempt floor.
+message and recovery at the PIN-attempt floor, including whether the greeter
+shows an enrolment message long enough to be read before the session starts.
