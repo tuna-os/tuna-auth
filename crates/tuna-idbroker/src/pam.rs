@@ -326,7 +326,7 @@ struct Choice {
 
 const PASSWORD: Choice = Choice {
     name: "Local password",
-    ask: "Set a local password of at least 8 characters to unlock this screen (empty to skip)",
+    ask: "Set a local password of at least 8 characters to unlock this screen and sign in offline (empty to skip)",
     refused: "Too short: use at least 8 characters (empty to skip)",
     again: "Type the new local password again",
     none: "No local password was set.",

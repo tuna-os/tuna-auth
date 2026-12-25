@@ -52,7 +52,8 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// The provider. With `status` set, it answers everything with that error.
+/// The provider. `fault` spoils the answer to requests that start with its
+/// text; `dead` names an endpoint that discovery puts where nothing listens.
 /// Refresh grants fail once `disabled` is set. `denied` answers
 /// the device grant with `access_denied`, `unverified` leaves the email
 /// unverified, and a stream in `hang_up` is shut down at the token request.
@@ -63,7 +64,16 @@ struct Idp {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
     disabled: Arc<AtomicBool>,
-    status: Arc<AtomicUsize>,
+    fault: Arc<Mutex<Option<(&'static str, Fault)>>>,
+    dead: Arc<Mutex<Option<&'static str>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// A complete error answer.
+    Status(u16),
+    /// The status and the headers, then the connection closes mid-body.
+    Cut(u16),
 }
 
 fn read_request(s: &mut TcpStream) -> String {
@@ -98,8 +108,9 @@ fn idp() -> Idp {
     let unverified = Arc::new(AtomicBool::new(false));
     let hang_up = Arc::new(Mutex::new(None::<UnixStream>));
     let (deny, unverify, hang) = (denied.clone(), unverified.clone(), hang_up.clone());
-    let status_override = Arc::new(AtomicUsize::new(0));
-    let failing = status_override.clone();
+    let fault = Arc::new(Mutex::new(None::<(&str, Fault)>));
+    let dead = Arc::new(Mutex::new(None::<&str>));
+    let (failing, gone) = (fault.clone(), dead.clone());
     let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
     thread::spawn(move || {
@@ -139,20 +150,26 @@ fn idp() -> Idp {
                     "x": b64(key.public_key().as_ref())});
                 (200, json!({"keys": [jwk]}))
             } else {
-                let body = json!({"issuer": b, "token_endpoint": format!("{b}/token"),
+                let mut body = json!({"issuer": b, "token_endpoint": format!("{b}/token"),
                     "device_authorization_endpoint": format!("{b}/device"),
+                    "registration_endpoint": format!("{b}/register"),
                     "jwks_uri": format!("{b}/jwks")});
+                if let Some(endpoint) = *gone.lock().unwrap() {
+                    body[endpoint] = nowhere().into();
+                }
                 (200, body)
             };
-            let (status, body) = match failing.load(Ordering::SeqCst) {
-                0 => (status, body),
-                error => (error, json!({"error": "invalid_client"})),
+            let fault = failing.lock().unwrap().filter(|f| request.starts_with(f.0));
+            let (status, body, missing) = match fault {
+                None => (status, body, 0),
+                Some((_, Fault::Status(e))) => (e, json!({"error": "invalid_client"}), 0),
+                Some((_, Fault::Cut(e))) => (e, json!({}), 100),
             };
             let body = body.to_string();
             let _ = write!(
                 s,
                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                body.len() + missing
             );
         }
     });
@@ -163,7 +180,8 @@ fn idp() -> Idp {
         denied,
         unverified,
         hang_up,
-        status: status_override,
+        fault,
+        dead,
     }
 }
 
@@ -555,11 +573,18 @@ fn a_refusal_removes_the_record_although_the_shim_is_gone() {
     assert!(!dir.record().exists());
 }
 
+/// A loopback URL where nothing listens.
+fn nowhere() -> String {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", port.local_addr().unwrap())
+}
+
 /// The same provider, with nothing listening where it was.
 fn unreachable(idp: Idp) -> Idp {
-    let port = TcpListener::bind("127.0.0.1:0").unwrap();
-    let base = format!("http://{}", port.local_addr().unwrap());
-    Idp { base, ..idp }
+    Idp {
+        base: nowhere(),
+        ..idp
+    }
 }
 
 #[test]
@@ -623,16 +648,63 @@ fn an_unreachable_provider_without_a_local_password_is_unavailable() {
     }
 }
 
-/// An answer, whatever it says, is not an unreachable provider.
+/// The requests a greeter login makes before anything is shown.
+const DISCOVERY: &str = "GET /.well-known/";
+const REGISTRATION: &str = "POST /register ";
+const DEVICE: &str = "POST /device ";
+
+/// A greeter for an enrolled user. For registration, it has no `client_id`
+/// and has to get one.
+fn enrolled_greeter(idp: &Idp, dir: &Dir, step: &str) -> Fixture {
+    enrol(idp, dir);
+    let mut greeter = fixture(idp, dir, SOFT, AWAY);
+    if step == REGISTRATION {
+        greeter.broker.config.providers[0].client_id = None;
+    }
+    greeter
+}
+
+/// An answer, whatever it says and however it ends, is not an unreachable
+/// provider.
 #[test]
-fn a_provider_that_answers_with_an_error_never_falls_back_to_the_cache() {
-    let (idp, dir) = (idp(), Dir::new());
-    enrol(&idp, &dir);
-    let greeter = fixture(&idp, &dir, SOFT, AWAY);
-    for status in [400, 401, 403, 404, 429, 500, 503] {
-        idp.status.store(status, Ordering::SeqCst);
-        let got = talk(&greeter, &[&password(PW)]);
-        assert_eq!(got, (Some(Verdict::AuthInfoUnavail), vec![]), "{status}");
+fn a_provider_that_answers_never_falls_back_to_the_cache() {
+    for step in [DISCOVERY, REGISTRATION, DEVICE] {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = enrolled_greeter(&idp, &dir, step);
+        let errors = [400, 401, 403, 404, 429, 500, 503].map(Fault::Status);
+        for fault in errors
+            .into_iter()
+            .chain([200, 401, 403, 503].map(Fault::Cut))
+        {
+            *idp.fault.lock().unwrap() = Some((step, fault));
+            idp.requests.lock().unwrap().clear();
+            let got = talk(&greeter, &[&password(PW)]);
+            let want = (Some(Verdict::AuthInfoUnavail), vec![]);
+            assert_eq!(got, want, "{step}{fault:?}");
+            let requests = idp.requests.lock().unwrap();
+            assert!(
+                requests.last().unwrap().starts_with(step),
+                "{step}{fault:?}"
+            );
+        }
+        assert!(dir.record().exists());
+    }
+}
+
+/// Discovery answers, then the next request finds no connection. Discovery
+/// itself is covered by the tests above.
+#[test]
+fn an_endpoint_that_is_unreachable_after_discovery_uses_the_cache() {
+    for (step, endpoint) in [
+        (REGISTRATION, "registration_endpoint"),
+        (DEVICE, "device_authorization_endpoint"),
+    ] {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = enrolled_greeter(&idp, &dir, step);
+        *idp.dead.lock().unwrap() = Some(endpoint);
+        let (verdict, prompts) = talk(&greeter, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success), "{step}{prompts:?}");
+        assert_eq!(prompts.len(), 1);
     }
 }
 

@@ -264,14 +264,52 @@ fn a_silent_server_times_out() {
 }
 
 #[test]
-fn a_trickled_body_times_out() {
+fn a_trickled_body_is_an_answer_cut_short() {
     let (url, _rx) = serve(|s| {
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
         while s.write_all(b"x").is_ok() {
             thread::sleep(Duration::from_millis(50));
         }
     });
-    times_out(&url);
+    let start = Instant::now();
+    let e = short().get(&url, None).expect_err("timeout");
+    assert_eq!(e, Error::CutShort);
+    assert!(!e.is_unreachable());
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+/// A provider that sent anything has been reached, however the answer ends.
+#[test]
+fn an_answer_that_breaks_off_is_not_unreachable() {
+    for (sent, stall) in [
+        ("H", false),
+        ("HTTP/1.1 403 Forbidden\r\n", false),
+        ("HTTP/1.1 403 Forbidden\r\nContent-Len", true),
+        (
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n{}",
+            false,
+        ),
+        (
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n{}",
+            true,
+        ),
+    ] {
+        let (url, _rx) = serve(move |s| {
+            let _ = s.write_all(sent.as_bytes());
+            if stall {
+                thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let e = short().post_form(&url, "a=1", None).expect_err(sent);
+        assert_eq!(e, Error::CutShort, "{sent:?} {stall}");
+        assert!(!e.is_unreachable());
+    }
+
+    // Closed without a byte: no answer. Also on a thread that just had one.
+    let (url, _rx) = serve(|_| {});
+    let e = short().get(&url, None).expect_err("closed");
+    assert_eq!(e, Error::Connect);
+    assert!(e.is_unreachable());
 }
 
 #[test]

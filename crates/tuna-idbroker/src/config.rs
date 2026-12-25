@@ -11,8 +11,10 @@
 //! allow = ["domain:example.org"]      # who may log in
 //! admin = ["user:alice@example.org"]  # mapped to wheel
 //! offline_max_days = 30
-//! hsm_type = "soft"                   # optional: local-password unlock;
-//!                                     # or "tpm" (the `tpm` feature)
+//! hsm_type = "soft"                   # optional: a local password, to unlock
+//!                                     # and to sign in while the provider is
+//!                                     # unreachable (`allow` not checked
+//!                                     # then); or "tpm" (the `tpm` feature)
 //! offline_passkey = false             # optional: security-key unlock beside
 //!                                     # the password; needs `hsm_type`
 //! ```
