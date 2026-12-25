@@ -59,7 +59,7 @@ engine() { # SECONDS ARGS...
 
 phase "build"
 cargo build -p pam_tuna --lib --example scripted_broker
-cargo build -p tuna-idbroker --bins
+cargo build -p tuna-idbroker --bins --example lock_session
 
 net=pamtuna-sssd-$$ dc=pamtuna-dc-$$ client=pamtuna-client-$$
 work=$(mktemp -d)
@@ -85,7 +85,7 @@ cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp "$TARGET/debug/examples/scripted_broker" "$TARGET/debug/tuna-idbroker" tests/container/sssd-ad-*.sh \
   tests/container/sssd-ssh.sh tests/container/sssd-console.sh tests/container/console-login.py "$work/"
 cp crates/tuna-auth-selection/tests/fixtures/sssd/sssd_ad_{password,passkey,smartcard}.json "$work/"
-[ "$CLIENT" != vm ] || { cp -r dist "$work/dist" && cp tests/container/sssd-vm.sh tests/container/sssd-vm-guest.sh \
+[ "$CLIENT" != vm ] || { cp -r dist "$work/dist" && cp "$TARGET/debug/examples/lock_session" tests/container/sssd-vm.sh tests/container/sssd-vm-guest.sh \
     tests/container/gdm-keyboard.py "$work/"; }
 cc -Wall -Wextra -o "$work/gdm-json-client" tests/container/gdm-json-client.c -lpam
 

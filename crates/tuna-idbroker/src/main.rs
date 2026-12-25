@@ -19,6 +19,7 @@ use std::sync::Arc;
 
 use tuna_idbroker::config::Config;
 use tuna_idbroker::http::Client;
+use tuna_idbroker::logind::LogindLock;
 use tuna_idbroker::pam::Broker;
 use tuna_idbroker::registration::Registrar;
 use tuna_idbroker::session::Sessions;
@@ -89,7 +90,9 @@ fn start_sessions() -> Result<(), String> {
         log::warn("no STATE_DIRECTORY: tokens will not be refreshed");
         return Ok(());
     };
-    let sessions = Arc::new(Sessions::new(Client::new(), registrar));
+    let lock = LogindLock::system().map_err(|e| format!("cannot start a thread: {e}"))?;
+    let sessions = Sessions::new(Client::new(), registrar).with_screen_lock(Box::new(lock));
+    let sessions = Arc::new(sessions);
     std::thread::Builder::new()
         .name("sessions".into())
         .spawn(move || sessions.run())

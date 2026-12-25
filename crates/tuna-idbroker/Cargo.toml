@@ -21,6 +21,8 @@ serde.workspace = true
 serde_json = "1"
 toml.workspace = true
 ureq.workspace = true
+zbus.workspace = true
+zruntime.workspace = true
 rustls.workspace = true
 
 [lints]

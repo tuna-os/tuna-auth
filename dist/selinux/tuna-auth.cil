@@ -77,3 +77,18 @@
 (allow tuna_idbroker_t sssd_conf_t (file (getattr open read)))
 (allow tuna_idbroker_t sssd_conf_t (lnk_file (getattr read)))
 (allow tuna_idbroker_t self (capability (dac_read_search)))
+
+
+; LockSession of a user whom the provider disabled: connect to the system bus,
+; through the /var/run symlink, send to logind and receive the replies of the
+; bus and of logind. Which action the broker's user may take there is polkit's
+; decision: see dist/polkit-1.
+(allow tuna_idbroker_t var_run_t (lnk_file (getattr read)))
+(allow tuna_idbroker_t system_dbusd_var_run_t (dir (getattr search)))
+(allow tuna_idbroker_t system_dbusd_var_run_t (sock_file (getattr write)))
+(allow tuna_idbroker_t system_dbusd_t (unix_stream_socket (connectto)))
+(allow tuna_idbroker_t self (unix_stream_socket (create connect getattr getopt setopt read write shutdown)))
+(allow tuna_idbroker_t system_dbusd_t (dbus (send_msg)))
+(allow system_dbusd_t tuna_idbroker_t (dbus (send_msg)))
+(allow tuna_idbroker_t systemd_logind_t (dbus (send_msg)))
+(allow systemd_logind_t tuna_idbroker_t (dbus (send_msg)))

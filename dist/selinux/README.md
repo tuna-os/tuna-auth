@@ -14,7 +14,9 @@ It also runs `tuna-idbroker` in a domain of its own, `tuna_idbroker_t`, so the
 login programs get no access to the sockets of other services through this module.
 The domain has what the broker does today: it reads `/etc`, writes to the journal,
 answers on the socket from systemd, and reads `/etc/sssd` for the unit's
-`--check-config`. It has no rules for the network or for its state directory; the
+`--check-config`. It may also reach the system bus and send to logind, to lock
+sessions ([`dist/polkit-1`](../polkit-1/rules.d/50-tuna-idbroker.rules) allows
+that action). It has no rules for the network or for its state directory; the
 slices that add those must add the rules.
 
 For other confined programs that call PAM it changes nothing.

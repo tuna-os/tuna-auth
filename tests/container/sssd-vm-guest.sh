@@ -10,6 +10,8 @@
 # serial-getty@.service, agetty, login and /etc/pam.d/login, and password logins at
 # GDM's greeter through /etc/pam.d/gdm-password, with SELinux enforcing.
 # With FreeIPA, also that all three refuse a user whom its access rules do not let in.
+# Then that the broker's locking code, under the shipped unit, has logind lock the
+# sessions of one user and of no other.
 # Writes to the second serial port. Runs itself again with "checks" as LIMIT for
 # the work proper, for at most LIMIT seconds, and ends with one line
 # "=== RESULT exit=E passed=N failed=N known=N ===", which sssd-vm.sh needs.
@@ -88,7 +90,7 @@ case $DIRECTORY in
   ipa) packages=(sssd-ipa krb5-workstation) ;;
 esac
 timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install sssd "${packages[@]}" \
-  openssh-server openssh-clients pamtester audit authselect >"$RUN/dnf.log" 2>&1 ||
+  openssh-server openssh-clients pamtester audit authselect polkit >"$RUN/dnf.log" 2>&1 ||
   { cat "$RUN/dnf.log"; die "cannot install the guest's packages (or not within 240 s)"; }
 rpm -q c-ares "sssd-$DIRECTORY" selinux-policy openssh-server
 # For the GDM phase, but here: after the join, the DC is the only DNS server.
@@ -105,7 +107,9 @@ phase "install the broker"
   install -D -m 0644 /t/pam_tuna.so /usr/lib64/security/pam_tuna.so &&
   install -m 0644 /t/dist/systemd/tuna-idbroker.service /t/dist/systemd/tuna-idbroker-pam.socket /etc/systemd/system/ &&
   install -D -m 0644 /t/dist/sysusers.d/tuna-idbroker.conf /usr/lib/sysusers.d/tuna-idbroker.conf &&
-  mkdir -p /etc/tuna/auth.d && systemd-sysusers tuna-idbroker.conf; } || die "cannot install the broker"
+  mkdir -p /etc/tuna/auth.d && systemd-sysusers tuna-idbroker.conf &&
+  install -D -m 0644 /t/dist/polkit-1/rules.d/50-tuna-idbroker.rules /etc/polkit-1/rules.d/50-tuna-idbroker.rules &&
+  restorecon -RF /etc/polkit-1; } || die "cannot install the broker"
 # Before the socket unit's first start, so that systemd labels what it creates.
 timeout -k 10 120 semodule -i /t/dist/selinux/tuna-auth.cil >"$RUN/semodule.log" 2>&1 ||
   { cat "$RUN/semodule.log"; die "cannot load the SELinux module (or not within 120 s)"; }
@@ -571,6 +575,72 @@ broker_answered "C1: GDM: tuna-idbroker answered UserUnknown for $NAME"
 timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
 mode=$(getenforce)
 if [ "$mode" = Enforcing ]; then ok "SELinux is still enforcing"; else bad "SELinux is still enforcing" "$mode"; fi
+
+# ---- LockSession. No backend signs anybody in yet, so examples/lock_session.rs
+# runs the broker's locking code in place of the broker: the shipped unit, with
+# its user and sandbox, and the module's SELinux domain.
+phase "LockSession"
+{ useradd -m carol && echo 'carol:local pw' | chpasswd; } || die "cannot create carol"
+open_session() { # USER: an ssh login that stays until it is killed
+  SSH_LOGIN_PW="local pw" SSH_ASKPASS=$RUN/askpass SSH_ASKPASS_REQUIRE=force timeout -k 2 120 \
+    ssh -F none -T -l "$1" -o PreferredAuthentications=password -o NumberOfPasswordPrompts=1 \
+    -o ConnectTimeout=10 -o StrictHostKeyChecking=yes -o UserKnownHostsFile="$RUN/known_hosts" \
+    -o GlobalKnownHostsFile=none 127.0.0.1 sleep 100 </dev/null >/dev/null 2>&1 &
+  SSH_PIDS+=($!)
+}
+session_paths() { # USER: the D-Bus paths of its sshd sessions
+  local id
+  for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$(loginctl show-session "$id" -p Name -p Service 2>/dev/null | sort | tr '\n' ' ')" != "Name=$1 Service=sshd " ] ||
+      busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager GetSession s "$id" |
+      cut -d'"' -f2
+  done
+}
+locked() { grep -F "$1: org.freedesktop.login1.Session.Lock ()" "$RUN/signals" >/dev/null; }
+SSH_PIDS=()
+for user in bob bob carol; do open_session "$user"; done
+end=$((SECONDS + 30))
+until mapfile -t bobs < <(session_paths bob); mapfile -t carols < <(session_paths carol)
+  [ "${#bobs[@]}" -ge 2 ] && [ "${#carols[@]}" -ge 1 ]; do
+  [ "$SECONDS" -lt "$end" ] || die "no logind sessions for bob and carol: $(loginctl list-sessions 2>&1)"
+  sleep 0.5
+done
+gdbus monitor --system --dest org.freedesktop.login1 >"$RUN/signals" 2>&1 &
+MONITOR=$!
+end=$((SECONDS + 10))
+until grep -q 'is owned by' "$RUN/signals"; do
+  [ "$SECONDS" -lt "$end" ] || die "gdbus does not watch logind: $(cat "$RUN/signals")"
+  sleep 0.5
+done
+{ install -m 0755 /t/lock_session /usr/libexec/tuna-idbroker-lock-test &&
+  chcon -t tuna_idbroker_exec_t /usr/libexec/tuna-idbroker-lock-test &&
+  mkdir -p /etc/systemd/system/tuna-idbroker.service.d; } || die "cannot install the lock helper"
+# BOB: the login's case does not matter.
+printf '[Service]\nType=exec\nRestart=no\nExecStartPre=\nExecStart=\nExecStart=/usr/libexec/tuna-idbroker-lock-test BOB\n' \
+  >/etc/systemd/system/tuna-idbroker.service.d/90-lock-test.conf
+restorecon -RF /etc/systemd/system/tuna-idbroker.service.d
+cursor=$(journal_cursor); [ -n "$cursor" ] || die "the journal has no cursor"
+{ systemctl daemon-reload && timeout 60 systemctl stop tuna-idbroker.service &&
+  timeout 60 systemctl start tuna-idbroker.service; } || die "the lock helper did not start: $(broker_journal)"
+pid=$(systemctl show -p MainPID --value tuna-idbroker.service)
+context=$(ps -o user:32=,label= -p "$pid" 2>&1)
+if [[ $context == tuna-idbroker\ *:tuna_idbroker_t:* ]]; then ok "LockSession: runs as the broker's user, in its domain"
+else bad "LockSession: runs as the broker's user, in its domain" "$context"; fi
+end=$((SECONDS + 30))
+while systemctl is-active -q tuna-idbroker.service && [ "$SECONDS" -lt "$end" ]; do sleep 0.5; done
+sleep 1 # for gdbus
+missed=()
+for path in "${bobs[@]}"; do locked "$path" || missed+=("$path"); done
+if [ "${#missed[@]}" -eq 0 ]; then ok "LockSession: logind locks every session of bob"
+else bad "LockSession: logind locks every session of bob" "not ${missed[*]}" "$(cat "$RUN/signals")"$'\n'"$(
+  journalctl -b --after-cursor="$cursor" --no-pager -o cat | tail -n 30 | redact)"; fi
+others=()
+for path in "${carols[@]}"; do ! locked "$path" || others+=("$path"); done
+if [ "${#others[@]}" -eq 0 ]; then ok "LockSession: carol's session is not locked"
+else bad "LockSession: carol's session is not locked" "locked ${others[*]}"; fi
+kill "$MONITOR" "${SSH_PIDS[@]}" 2>/dev/null
+rm -r /etc/systemd/system/tuna-idbroker.service.d /usr/libexec/tuna-idbroker-lock-test
+systemctl daemon-reload
 
 phase "done"
 ! grep -q '^FAIL' "$RESULTS"

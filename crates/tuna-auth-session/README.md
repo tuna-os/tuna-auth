@@ -37,6 +37,6 @@ does the RFC 7009 revocation.
 ## Out of scope (follow-ups)
 
 `tuna-idbroker`'s `session` module makes the refresh and revocation calls and
-drives `Connectivity`/`decide()`. Sending `LockSession` to the session and lock
-screen is still to do, as is the Google fixed client (needs an owner-registered
+drives `Connectivity`/`decide()`, and its `logind` module sends `LockSession`
+to logind. The Google fixed client is still to do (needs an owner-registered
 Google Cloud project).

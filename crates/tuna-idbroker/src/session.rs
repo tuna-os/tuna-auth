@@ -40,20 +40,23 @@ pub const DEFAULT_ACCESS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 /// What locks a user's running session.
 ///
 /// It is called with the sessions locked, so that no newer sign-in can come in
-/// between the decision and the lock: return quickly, and do not call back
-/// into [`Sessions`].
+/// between the decision and the lock: hand the work to another thread and
+/// return, without waiting on anything, and do not call back into
+/// [`Sessions`]. It is called again on every tick while the decision stands.
 pub trait ScreenLock: Send + Sync {
     fn lock_session(&self, login: &str);
 }
 
-/// Locks nothing; it only logs. The D-Bus call replaces it.
+/// Locks nothing; it only logs. The default until
+/// [`with_screen_lock`](Sessions::with_screen_lock): the broker uses
+/// [`LogindLock`](crate::logind::LogindLock).
 #[derive(Debug)]
 pub struct LogOnly;
 
 impl ScreenLock for LogOnly {
     fn lock_session(&self, login: &str) {
         log::warn(&format!(
-            "session of {login:?} should be locked; locking is not implemented"
+            "session of {login:?} should be locked; no screen lock is set"
         ));
     }
 }

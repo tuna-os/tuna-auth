@@ -10,6 +10,7 @@ pub mod config;
 pub mod discovery;
 pub mod http;
 pub mod log;
+pub mod logind;
 pub mod pam;
 pub mod registration;
 pub mod server;

@@ -26,3 +26,18 @@ fn rules_name_action_and_never_grant() {
     assert!(r.contains("polkit.Result.NO"));
     assert!(!r.contains("polkit.Result.YES"));
 }
+
+#[test]
+fn the_broker_may_lock_sessions_and_nothing_else() {
+    let r = read("dist/polkit-1/rules.d/50-tuna-idbroker.rules");
+    let code: Vec<&str> = r.lines().filter(|l| !l.starts_with("//")).collect();
+    assert_eq!(
+        code.join("\n"),
+        r#"polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.login1.lock-sessions" &&
+        subject.user == "tuna-idbroker") {
+        return polkit.Result.YES;
+    }
+});"#
+    );
+}
