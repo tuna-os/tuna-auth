@@ -7,7 +7,6 @@
 
 use std::io;
 use std::sync::Arc;
-use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use tuna_auth_conversation as driver;
@@ -32,6 +31,9 @@ const LEEWAY: Duration = Duration::from_secs(60);
 /// Longest wait for the person's approval, counted from the prompt. Under the
 /// shim's timeout for one frame.
 pub const MAX_WAIT: Duration = Duration::from_secs(600);
+/// How much sooner than the broker gives up the greeter's countdown ends, so
+/// that an answer at its last moment can still be checked.
+const COUNTDOWN_MARGIN: Duration = Duration::from_secs(30);
 /// Fed to the poller when the provider could not be asked: it keeps polling,
 /// less often (RFC 8628 §3.5).
 const SLOW_DOWN: &[u8] = br#"{"error":"slow_down"}"#;
@@ -40,6 +42,7 @@ const SLOW_DOWN: &[u8] = br#"{"error":"slow_down"}"#;
 #[derive(Debug)]
 pub struct Oidc {
     sessions: Arc<Sessions>,
+    max_wait: Duration,
 }
 
 /// What the token endpoint handed out.
@@ -77,7 +80,17 @@ fn failure(verdict: Verdict) -> Failure {
 
 impl Oidc {
     pub fn new(sessions: Arc<Sessions>) -> Self {
-        Oidc { sessions }
+        Oidc {
+            sessions,
+            max_wait: MAX_WAIT,
+        }
+    }
+
+    /// Give up on the person's approval after `max_wait` instead of
+    /// [`MAX_WAIT`].
+    pub fn with_max_wait(mut self, max_wait: Duration) -> Self {
+        self.max_wait = max_wait;
+        self
     }
 
     fn post(
@@ -180,10 +193,12 @@ impl Oidc {
         provider: &Provider,
         begin: &Begin,
         conv: &mut Conversation<'_>,
-        device: tuna_auth_deviceflow::DeviceAuthorization,
+        mut device: tuna_auth_deviceflow::DeviceAuthorization,
         token_endpoint: &str,
         poll: DeviceTokenRequest,
     ) -> io::Result<Result<Granted, Failure>> {
+        let countdown = self.max_wait.saturating_sub(COUNTDOWN_MARGIN);
+        device.cap_countdown(u32::try_from(countdown.as_secs()).unwrap_or(u32::MAX));
         let mut driver = driver::Conversation::new(driver::Config {
             service: begin.service.clone(),
             // Telling an unlock from a login comes with the offline factors.
@@ -196,7 +211,7 @@ impl Oidc {
         let driver::Outcome::Prompt(json) = driver.start(SystemTime::now()) else {
             return Ok(Err(Failure::AuthInfoUnavail));
         };
-        let deadline = Instant::now() + MAX_WAIT;
+        let deadline = Instant::now() + self.max_wait;
         let reply = conv.ask(Prompt::CustomJson {
             protocol: "auth-mechanisms".into(),
             version: 1,
@@ -218,7 +233,7 @@ impl Oidc {
                     if wait >= deadline.saturating_duration_since(Instant::now()) {
                         return Ok(Err(rejected(provider, "not approved in time")));
                     }
-                    thread::sleep(wait);
+                    conv.idle(wait)?;
                 }
                 driver::Outcome::NeedsIdTokenValidation {
                     access_token: _,

@@ -54,6 +54,8 @@ pub struct DeviceAuthorization {
     verification_uri_complete: Option<String>,
     expires_in: u32,
     interval: Duration,
+    /// The longest lifetime to show for the code.
+    countdown_cap: Option<u32>,
 }
 
 impl fmt::Debug for DeviceAuthorization {
@@ -97,8 +99,16 @@ impl DeviceAuthorization {
                 .clone()
                 .unwrap_or_else(|| self.verification_uri.clone()),
             code: self.user_code.clone(),
-            timeout: self.expires_in,
+            timeout: self
+                .countdown_cap
+                .map_or(self.expires_in, |cap| cap.min(self.expires_in)),
         }
+    }
+
+    /// Show no more than `secs` of the code's lifetime, for a caller that
+    /// stops waiting before the code expires. Polling is not affected.
+    pub fn cap_countdown(&mut self, secs: u32) {
+        self.countdown_cap = Some(secs);
     }
 }
 
@@ -190,6 +200,7 @@ pub fn parse_device_authorization(body: &[u8]) -> Result<DeviceAuthorization, Er
         verification_uri_complete,
         expires_in,
         interval,
+        countdown_cap: None,
     })
 }
 
@@ -410,6 +421,18 @@ mod tests {
         ];
         let golden = include_str!("../../pam_tuna/tests/fixtures/authselection/eidp.json");
         assert_eq!(build_request(&mechs), golden.trim_end());
+    }
+
+    #[test]
+    fn the_countdown_can_be_shortened_but_not_lengthened() {
+        for (cap, shown) in [(200, 200), (900, 300)] {
+            let mut a = parse_device_authorization(GOOD.as_bytes()).unwrap();
+            a.cap_countdown(cap);
+            match a.eidp_mechanism("n", "i", "l") {
+                Mechanism::Eidp { timeout, .. } => assert_eq!(timeout, shown),
+                _ => panic!("not eidp"),
+            }
+        }
     }
 
     #[test]

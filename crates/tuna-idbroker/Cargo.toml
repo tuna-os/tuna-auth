@@ -19,7 +19,7 @@ tuna-auth-session = { path = "../tuna-auth-session", version = "0.1.0" }
 zeroize.workspace = true
 # Already what rustls uses: ID-token signatures.
 ring = "0.17"
-rustix = { workspace = true, features = ["system"] }
+rustix = { workspace = true, features = ["event", "system"] }
 listenfd.workspace = true
 sd-notify.workspace = true
 serde.workspace = true

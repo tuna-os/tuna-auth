@@ -4,12 +4,12 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, mpsc};
 use std::thread;
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use ring::rand::SystemRandom;
 use ring::signature::{
@@ -23,6 +23,7 @@ use tuna_auth_proto::{
 use tuna_idbroker::config::Config;
 use tuna_idbroker::http::Client;
 use tuna_idbroker::jwks;
+use tuna_idbroker::oidc::Oidc;
 use tuna_idbroker::pam::Broker;
 use tuna_idbroker::registration::Registrar;
 use tuna_idbroker::session::Sessions;
@@ -111,6 +112,23 @@ struct Script {
     /// Answered before the tokens.
     token_error: Option<&'static str>,
     no_jwks_uri: bool,
+    /// The device code's lifetime.
+    expires_in: u32,
+    /// Answered once before the tokens: an HTTP status, or 0 to close the
+    /// connection without an answer.
+    stumble: Option<u16>,
+    /// Never approved.
+    always_pending: bool,
+    /// The status of the device authorization and of the keys.
+    device_status: u16,
+    jwks_status: u16,
+    /// The status that the tokens come with.
+    token_status: u16,
+    no_id_token: bool,
+    /// Only the first sign-in gets a refresh token.
+    refresh_once: bool,
+    /// The shim's socket, closed when the keys are asked for.
+    hang_up_at_jwks: Arc<Mutex<Option<UnixStream>>>,
 }
 
 impl Default for Script {
@@ -122,6 +140,15 @@ impl Default for Script {
             claims: json!({}),
             token_error: None,
             no_jwks_uri: false,
+            expires_in: 300,
+            stumble: None,
+            always_pending: false,
+            device_status: 200,
+            jwks_status: 200,
+            token_status: 200,
+            no_id_token: false,
+            refresh_once: false,
+            hang_up_at_jwks: Arc::default(),
         }
     }
 }
@@ -179,6 +206,8 @@ fn provider(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
     let (b, seen) = (base.clone(), requests.clone());
     thread::spawn(move || {
         let mut pending = script.token_error;
+        let mut stumble = script.stumble;
+        let mut issued = 0;
         for s in listener.incoming() {
             let mut s = s.unwrap();
             let request = read_request(&mut s);
@@ -186,19 +215,39 @@ fn provider(script: Script) -> (String, Arc<Mutex<Vec<String>>>) {
             let (status, body) = if request.starts_with("POST /device ") {
                 let body = json!({"device_code": "dc", "user_code": "WXYZ-1234",
                     "verification_uri": "https://idp.example/device",
-                    "expires_in": 300, "interval": 1});
-                (200, body)
+                    "expires_in": script.expires_in, "interval": 1});
+                (script.device_status, body)
             } else if request.starts_with("POST /token ") {
-                match pending.take() {
-                    Some(e) => (400, json!({"error": e})),
-                    None => {
-                        let body = json!({"access_token": "at", "refresh_token": "rt",
-                            "expires_in": 3600, "id_token": id_token(&script, &b)});
-                        (200, body)
+                if let Some(status) = stumble.take() {
+                    if status == 0 {
+                        continue;
                     }
+                    (status, json!({}))
+                } else if script.always_pending {
+                    (400, json!({"error": "authorization_pending"}))
+                } else if let Some(e) = pending.take() {
+                    (400, json!({"error": e}))
+                } else {
+                    let mut body = json!({"access_token": "at", "refresh_token": "rt",
+                        "expires_in": 3600, "id_token": id_token(&script, &b)});
+                    let fields = body.as_object_mut().unwrap();
+                    if script.no_id_token {
+                        fields.remove("id_token");
+                    }
+                    if script.refresh_once && issued > 0 {
+                        fields.remove("refresh_token");
+                    }
+                    issued += 1;
+                    (script.token_status, body)
                 }
             } else if request.starts_with("GET /jwks ") {
-                (200, json!({"keys": [script.published.jwk()]}))
+                if let Some(shim) = script.hang_up_at_jwks.lock().unwrap().take() {
+                    shim.shutdown(Shutdown::Both).unwrap();
+                }
+                (
+                    script.jwks_status,
+                    json!({"keys": [script.published.jwk()]}),
+                )
             } else {
                 let mut body = json!({"issuer": b, "token_endpoint": format!("{b}/token"),
                     "device_authorization_endpoint": format!("{b}/device"),
@@ -480,4 +529,141 @@ fn key_selection() {
         check(vec![other, key.jwk()], &header),
         Err(jwks::Error::NoKey)
     );
+}
+
+/// A login whose shim answers the prompt and then hangs up, at once or when
+/// the keys are asked for. `serve` must end soon, and record nothing.
+fn hangs_up(mut script: Script, at_jwks: bool) {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    if at_jwks {
+        script.hang_up_at_jwks = Arc::new(Mutex::new(Some(b.try_clone().unwrap())));
+    }
+    let (base, _) = provider(script);
+    let (broker, sessions, _dir) = broker(&base, "anyone");
+    let (done, served) = mpsc::channel();
+    thread::spawn(move || done.send(broker.serve(&mut a).is_err()).unwrap());
+    let begin = ClientMsg::Begin(begin(caps::GDM_CUSTOM_JSON));
+    proto::write_frame(&mut b, &begin.encode().unwrap()).unwrap();
+    proto::read_frame(&mut b).unwrap();
+    let reply = ClientMsg::Reply(Reply::Json(Secret::from(PICK_EIDP)));
+    proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+    if !at_jwks {
+        drop(b);
+    }
+    let ended = served.recv_timeout(Duration::from_secs(10));
+    assert_eq!(ended, Ok(true), "still serving a shim that is gone");
+    assert_eq!(sessions.user(USER), None);
+}
+
+#[test]
+fn a_hang_up_while_polling_ends_the_transaction() {
+    let script = Script {
+        always_pending: true,
+        ..Script::default()
+    };
+    hangs_up(script, false);
+}
+
+#[test]
+fn a_hang_up_after_approval_records_no_session() {
+    hangs_up(Script::default(), true);
+}
+
+#[test]
+fn a_sign_in_without_a_refresh_token_ends_the_earlier_session() {
+    let (base, _) = provider(Script {
+        refresh_once: true,
+        ..Script::default()
+    });
+    let (broker, sessions, _dir) = broker(&base, "anyone");
+    assert_eq!(login(&broker, caps::GDM_CUSTOM_JSON).0, Verdict::Success);
+    assert!(sessions.user(USER).is_some());
+    assert_eq!(login(&broker, caps::GDM_CUSTOM_JSON).0, Verdict::Success);
+    assert_eq!(sessions.user(USER), None);
+    assert_eq!(sessions.pending_revocations(), 0);
+}
+
+#[test]
+fn the_greeter_is_not_told_of_longer_than_the_broker_waits() {
+    for (expires_in, shown) in [(1800, 570), (300, 300)] {
+        let (base, _) = provider(Script {
+            expires_in,
+            ..Script::default()
+        });
+        let (broker, _, _dir) = broker(&base, "anyone");
+        let (verdict, prompt) = login(&broker, caps::GDM_CUSTOM_JSON);
+        assert_eq!(verdict, Verdict::Success);
+        let prompt = prompt.unwrap();
+        assert!(prompt.contains(&format!("\"timeout\":{shown}")), "{prompt}");
+    }
+}
+
+#[test]
+fn a_provider_that_stumbles_while_polled_is_asked_again() {
+    // No answer, too many requests, and a server error.
+    thread::scope(|s| {
+        for status in [0, 429, 503] {
+            s.spawn(move || {
+                let (base, requests) = provider(Script {
+                    stumble: Some(status),
+                    ..Script::default()
+                });
+                let (broker, sessions, _dir) = broker(&base, "anyone");
+                let got = login(&broker, caps::GDM_CUSTOM_JSON).0;
+                assert_eq!(got, Verdict::Success, "{status}");
+                assert!(sessions.user(USER).is_some());
+                let requests = requests.lock().unwrap();
+                let polls = requests.iter().filter(|r| r.starts_with("POST /token "));
+                assert_eq!(polls.count(), 2);
+            });
+        }
+    });
+}
+
+#[test]
+fn a_refused_device_authorization_is_unavailable() {
+    let script = Script {
+        device_status: 400,
+        ..Script::default()
+    };
+    refused(script, "anyone", Verdict::AuthInfoUnavail);
+}
+
+#[test]
+fn keys_that_cannot_be_fetched_are_unavailable() {
+    let script = Script {
+        jwks_status: 503,
+        ..Script::default()
+    };
+    refused(script, "anyone", Verdict::AuthInfoUnavail);
+}
+
+#[test]
+fn tokens_without_an_id_token_or_a_200_are_refused() {
+    let script = Script {
+        no_id_token: true,
+        ..Script::default()
+    };
+    refused(script, "anyone", Verdict::AuthErr);
+    let script = Script {
+        token_status: 400,
+        ..Script::default()
+    };
+    refused(script, "anyone", Verdict::AuthErr);
+}
+
+#[test]
+fn polling_stops_at_the_cap() {
+    let (base, _) = provider(Script {
+        always_pending: true,
+        ..Script::default()
+    });
+    let (mut broker, sessions, _dir) = broker(&base, "anyone");
+    let oidc = Oidc::new(sessions.clone()).with_max_wait(Duration::from_millis(2500));
+    broker.oidc = Box::new(oidc);
+    let (done, verdict) = mpsc::channel();
+    thread::spawn(move || done.send(login(&broker, caps::GDM_CUSTOM_JSON).0));
+    let got = verdict.recv_timeout(Duration::from_secs(10));
+    assert_eq!(got, Ok(Verdict::AuthErr));
+    assert_eq!(sessions.user(USER), None);
 }

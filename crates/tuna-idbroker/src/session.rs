@@ -318,6 +318,18 @@ impl Sessions {
         }
     }
 
+    /// As [`record_sign_in`](Self::record_sign_in), for a sign-in that came
+    /// with no refresh token: nothing can be checked later, and an earlier
+    /// sign-in of the login no longer speaks for it. Its token is not
+    /// revoked, for the same reason.
+    pub fn record_untracked_sign_in(&self, provider: &Provider, login: &str, now: SystemTime) {
+        let mut inner = self.inner();
+        inner.mark(&provider.id, true, now);
+        if let Some(old) = inner.users.remove(&login.to_lowercase()) {
+            log_replaced(&old.provider.id, &old.login);
+        }
+    }
+
     pub fn user(&self, login: &str) -> Option<User> {
         let inner = self.inner();
         inner.users.get(&login.to_lowercase()).map(|e| User {

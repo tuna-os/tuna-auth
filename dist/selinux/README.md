@@ -16,8 +16,14 @@ The domain has what the broker does today: it reads `/etc`, writes to the journa
 answers on the socket from systemd, and reads `/etc/sssd` for the unit's
 `--check-config`. It may also reach the system bus and send to logind, to lock
 sessions ([`dist/polkit-1`](../polkit-1/rules.d/50-tuna-idbroker.rules) allows
-that action). It has no rules for the network or for its state directory; the
-slices that add those must add the rules.
+that action).
+
+For online sign-in it may resolve names, read the system trust store, and connect
+by TCP to web ports (`http_port_t`, `http_cache_port_t`) and unreserved ports. A
+provider on a reserved port of another type is refused. Its state directory,
+`/var/lib/tuna-idbroker`, has the type `tuna_idbroker_var_lib_t`. No CI job signs
+in online under SELinux yet: the VM jobs only ask the loaded policy for the main
+permissions.
 
 For other confined programs that call PAM it changes nothing.
 
@@ -30,6 +36,8 @@ broker if it is installed already:
 ```sh
 semodule -i tuna-auth.cil
 restorecon -F /usr/libexec/tuna-idbroker
+# Only if the broker has run without the module:
+restorecon -RF /var/lib/tuna-idbroker
 ```
 
 systemd labels the listening socket when it creates it, from the label of the

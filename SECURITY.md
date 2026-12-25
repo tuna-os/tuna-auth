@@ -201,8 +201,9 @@ For each reviewer in the gate above. Each item names where to look.
 - [ ] Device flow: polling interval and `slow_down` honoured; the device
       code expires; the verification URI shown is the provider's. Parser and
       poller: `crates/tuna-auth-deviceflow`; requests and the 600 s cap:
-      `crates/tuna-idbroker/src/oidc.rs`. A shim that hangs up while the
-      broker polls is noticed only when polling ends.
+      `crates/tuna-idbroker/src/oidc.rs`. The greeter's countdown ends before
+      the broker gives up, and a shim that hangs up ends the polling and its
+      transaction, with no session recorded.
 - [ ] The allowlist is checked at every online login, not only the first.
       (`Broker::admit`; a session, and with it the refresh token, is recorded
       only after it succeeds.)
