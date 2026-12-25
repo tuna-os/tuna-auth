@@ -15,13 +15,16 @@
 //! Record layout, integers little-endian:
 //!
 //! ```text
-//! version: u8 (1)
+//! version: u8 (2 while a passkey is enrolled, otherwise 1)
 //! last_verified_online: time
-//! flags: u8 (1 = password blob follows, 2 = PIN blob follows)
+//! flags: u8 (1 = password blob follows, 2 = PIN blob follows,
+//!            4 = passkey blob follows: always and only in version 2)
 //! [password: u32 length, bytes] [pin: u32 length, bytes]
+//! [passkey: u32 length, bytes]
 //! password limiter, PIN limiter:
 //!   flags: u8 (1 = not_before follows, 2 = locked)
 //!   failures: u32, lockouts: u32, [not_before: time]
+//! version 2 only: passkey signature counter: u32, passkey limiter
 //! time: sign u8 (0 = at or after the Unix epoch, 1 = before),
 //!       seconds u64, nanoseconds u32
 //! ```
@@ -31,22 +34,27 @@ use std::str::FromStr;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use tuna_auth_lockout::{Gate, Limiter, Policy};
+use tuna_auth_passkey::{Credential, verify_assertion};
 use zeroize::Zeroizing;
 
 #[cfg(feature = "tpm")]
 use crate::TpmSealer;
+use crate::passkey::{self, PasskeyAttempt, PasskeyOutcome};
 use crate::{
     Attempt, Error, Factor, Floor, MAX_STORED_BLOB, OfflineDecision, Params, ProviderStatus,
     SealError, Sealer, SoftSealer, Verifier, attempt, decide,
 };
 
 const RECORD_VERSION: u8 = 1;
+/// A record with a passkey. Older brokers do not read it.
+const PASSKEY_VERSION: u8 = 2;
 const TIME_LEN: usize = 1 + 8 + 4;
 /// Length of the longest record [`OfflineRecord::from_bytes`] accepts.
 pub(crate) const MAX_RECORD: usize =
-    1 + TIME_LEN + 1 + 2 * (4 + MAX_STORED_BLOB) + 2 * (1 + 4 + 4 + TIME_LEN);
+    1 + TIME_LEN + 1 + 3 * (4 + MAX_STORED_BLOB) + 3 * (1 + 4 + 4 + TIME_LEN) + 4;
 const HAS_PASSWORD: u8 = 1;
 const HAS_PIN: u8 = 2;
+const HAS_PASSKEY: u8 = 4;
 const HAS_NOT_BEFORE: u8 = 1;
 const LOCKED: u8 = 2;
 
@@ -203,8 +211,14 @@ pub enum EnrollError {
     PinUnsupported,
     /// The verifier could not be made.
     Verifier(Error),
-    /// The verifier could not be sealed.
+    /// The verifier or passkey could not be sealed.
     Seal(SealError),
+    /// A passkey is enrolled only beside a password.
+    NoPassword,
+    /// A passkey is already enrolled; it is never replaced.
+    PasskeyEnrolled,
+    /// The credential ID is empty or too long.
+    CredentialId,
 }
 
 impl fmt::Display for EnrollError {
@@ -213,6 +227,9 @@ impl fmt::Display for EnrollError {
             EnrollError::PinUnsupported => f.write_str("a PIN needs a TPM"),
             EnrollError::Verifier(e) => e.fmt(f),
             EnrollError::Seal(e) => e.fmt(f),
+            EnrollError::NoPassword => f.write_str("a passkey needs a local password"),
+            EnrollError::PasskeyEnrolled => f.write_str("a passkey is already enrolled"),
+            EnrollError::CredentialId => f.write_str("unacceptable credential ID"),
         }
     }
 }
@@ -228,7 +245,7 @@ pub enum RecordError {
     Truncated,
     /// Bytes follow the record.
     TrailingBytes,
-    /// An undefined flag bit is set.
+    /// A flag bit is undefined, or does not fit the version.
     UnknownFlags,
     /// A time is malformed or not representable.
     BadTime,
@@ -268,7 +285,7 @@ pub enum CheckOutcome {
     UseOnline,
     /// The last online check is too old, or in the future.
     Denied,
-    /// The provider disabled the account; both factors were removed from the
+    /// The provider disabled the account; all factors were removed from the
     /// record.
     DeniedAndInvalidated,
     /// This factor is not enrolled.
@@ -278,12 +295,23 @@ pub enum CheckOutcome {
     Unavailable,
 }
 
+/// The stored passkey.
+#[derive(Clone, PartialEq, Eq)]
+struct Passkey {
+    /// Sealed [`passkey`] blob.
+    blob: Vec<u8>,
+    /// Last accepted signature counter.
+    counter: u32,
+    limiter: Limiter,
+}
+
 /// One user's persisted offline state.
 #[derive(Clone, PartialEq, Eq)]
 pub struct OfflineRecord {
     last_verified_online: SystemTime,
     password: Option<Vec<u8>>,
     pin: Option<Vec<u8>>,
+    passkey: Option<Passkey>,
     password_limiter: Limiter,
     pin_limiter: Limiter,
 }
@@ -294,8 +322,10 @@ impl fmt::Debug for OfflineRecord {
             .field("last_verified_online", &self.last_verified_online)
             .field("has_password", &self.has_password())
             .field("has_pin", &self.has_pin())
+            .field("has_passkey", &self.has_passkey())
             .field("password_limiter", &self.password_limiter)
             .field("pin_limiter", &self.pin_limiter)
+            .field("passkey_limiter", &self.passkey.as_ref().map(|p| p.limiter))
             .finish()
     }
 }
@@ -307,6 +337,7 @@ impl OfflineRecord {
             last_verified_online,
             password: None,
             pin: None,
+            passkey: None,
             password_limiter: Limiter::new(),
             pin_limiter: Limiter::new(),
         }
@@ -330,6 +361,124 @@ impl OfflineRecord {
     /// Whether a PIN is enrolled.
     pub fn has_pin(&self) -> bool {
         self.pin.is_some()
+    }
+
+    /// Whether a passkey is enrolled.
+    pub fn has_passkey(&self) -> bool {
+        self.passkey.is_some()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passkey_counter(&self) -> Option<u32> {
+        self.passkey.as_ref().map(|p| p.counter)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn passkey_failures(&self) -> Option<u32> {
+        self.passkey.as_ref().map(|p| p.limiter.failures)
+    }
+
+    /// Enrol a passkey, as returned by `tuna_auth_passkey::check_enrolment`.
+    /// The record must have a password, and an enrolled passkey is never
+    /// replaced.
+    pub fn enroll_passkey(
+        &mut self,
+        sealer: &OfflineSealer,
+        credential: &Credential,
+    ) -> Result<(), EnrollError> {
+        if !self.has_password() {
+            return Err(EnrollError::NoPassword);
+        }
+        if self.has_passkey() {
+            return Err(EnrollError::PasskeyEnrolled);
+        }
+        let plain = passkey::encode(credential)
+            .map(Zeroizing::new)
+            .ok_or(EnrollError::CredentialId)?;
+        self.passkey = Some(Passkey {
+            blob: sealer.seal(&plain).map_err(EnrollError::Seal)?,
+            counter: credential.counter,
+            limiter: Limiter::new(),
+        });
+        Ok(())
+    }
+
+    /// The credential ID to ask the security key for, before it is touched:
+    /// only if the access policy and the passkey's limiter allow a check, and
+    /// a password and passkey are enrolled. Store the record afterwards,
+    /// whatever the outcome.
+    pub fn passkey_credential_id(
+        &mut self,
+        sealer: &OfflineSealer,
+        provider: ProviderStatus,
+        offline_max_days: u32,
+        now: SystemTime,
+    ) -> Result<Vec<u8>, CheckOutcome> {
+        let passkey = self.usable_passkey(provider, offline_max_days, now)?;
+        open_passkey(sealer, passkey)
+            .map(|credential| credential.id)
+            .ok_or(CheckOutcome::Unavailable)
+    }
+
+    /// Check what the person did with the key, in the same order as
+    /// [`OfflineRecord::check_password`]. A success advances the stored
+    /// counter, so the record must be stored before it is reported.
+    pub fn check_passkey(
+        &mut self,
+        sealer: &OfflineSealer,
+        attempt: PasskeyAttempt<'_>,
+        provider: ProviderStatus,
+        offline_max_days: u32,
+        now: SystemTime,
+    ) -> PasskeyOutcome {
+        let passkey = match self.usable_passkey(provider, offline_max_days, now) {
+            Ok(passkey) => passkey,
+            Err(refused) => return PasskeyOutcome::Checked(refused),
+        };
+        let verified = match attempt {
+            PasskeyAttempt::WrongPin => Err(tuna_auth_passkey::Error::UserVerification),
+            PasskeyAttempt::Assertion {
+                challenge,
+                assertion,
+            } => {
+                let Some(credential) = open_passkey(sealer, passkey) else {
+                    return PasskeyOutcome::Checked(CheckOutcome::Unavailable);
+                };
+                verify_assertion(&credential, challenge, &assertion)
+            }
+        };
+        match verified {
+            Ok(counter) => {
+                passkey.counter = counter;
+                passkey.limiter.record_success();
+                PasskeyOutcome::Checked(CheckOutcome::Success)
+            }
+            Err(error) => {
+                passkey.limiter.record_failure(now, &Policy::default());
+                if error == tuna_auth_passkey::Error::Counter {
+                    PasskeyOutcome::PossibleClone
+                } else {
+                    PasskeyOutcome::Checked(CheckOutcome::WrongSecret)
+                }
+            }
+        }
+    }
+
+    /// The passkey, if the policy, the enrolment and its limiter allow a
+    /// check now.
+    fn usable_passkey(
+        &mut self,
+        provider: ProviderStatus,
+        offline_max_days: u32,
+        now: SystemTime,
+    ) -> Result<&mut Passkey, CheckOutcome> {
+        self.apply_policy(provider, offline_max_days, now)?;
+        if !self.has_password() {
+            return Err(CheckOutcome::NotEnrolled);
+        }
+        let passkey = self.passkey.as_mut().ok_or(CheckOutcome::NotEnrolled)?;
+        ask_limiter(&passkey.limiter, now)?;
+        Ok(passkey)
     }
 
     /// Set or replace the local password. The limiter keeps its state: only a
@@ -479,6 +628,7 @@ impl OfflineRecord {
             OfflineDecision::DenyAndInvalidate => {
                 self.password = None;
                 self.pin = None;
+                self.passkey = None;
                 Err(CheckOutcome::DeniedAndInvalidated)
             }
         }
@@ -486,23 +636,31 @@ impl OfflineRecord {
 
     /// Serialise for persistence.
     pub fn to_bytes(&self) -> Vec<u8> {
-        let mut out = vec![RECORD_VERSION];
+        let mut out = vec![if self.has_passkey() {
+            PASSKEY_VERSION
+        } else {
+            RECORD_VERSION
+        }];
         put_time(&mut out, self.last_verified_online);
-        out.push(flag(self.has_password(), HAS_PASSWORD) | flag(self.has_pin(), HAS_PIN));
-        for blob in [&self.password, &self.pin].into_iter().flatten() {
+        out.push(
+            flag(self.has_password(), HAS_PASSWORD)
+                | flag(self.has_pin(), HAS_PIN)
+                | flag(self.has_passkey(), HAS_PASSKEY),
+        );
+        let passkey_blob = self.passkey.as_ref().map(|p| &p.blob);
+        for blob in [self.password.as_ref(), self.pin.as_ref(), passkey_blob]
+            .into_iter()
+            .flatten()
+        {
             // Sealers never return more than `MAX_STORED_BLOB` bytes.
             out.extend_from_slice(&(blob.len() as u32).to_le_bytes());
             out.extend_from_slice(blob);
         }
-        for limiter in [&self.password_limiter, &self.pin_limiter] {
-            out.push(
-                flag(limiter.not_before.is_some(), HAS_NOT_BEFORE) | flag(limiter.locked, LOCKED),
-            );
-            out.extend_from_slice(&limiter.failures.to_le_bytes());
-            out.extend_from_slice(&limiter.lockouts.to_le_bytes());
-            if let Some(t) = limiter.not_before {
-                put_time(&mut out, t);
-            }
+        put_limiter(&mut out, &self.password_limiter);
+        put_limiter(&mut out, &self.pin_limiter);
+        if let Some(passkey) = &self.passkey {
+            out.extend_from_slice(&passkey.counter.to_le_bytes());
+            put_limiter(&mut out, &passkey.limiter);
         }
         out
     }
@@ -510,15 +668,29 @@ impl OfflineRecord {
     /// Parse stored bytes. Strict, and never panics.
     pub fn from_bytes(bytes: &[u8]) -> Result<Self, RecordError> {
         let mut r = Reader(bytes);
-        if r.u8()? != RECORD_VERSION {
-            return Err(RecordError::UnknownVersion);
-        }
+        let (known, required) = match r.u8()? {
+            RECORD_VERSION => (HAS_PASSWORD | HAS_PIN, 0),
+            PASSKEY_VERSION => (HAS_PASSWORD | HAS_PIN | HAS_PASSKEY, HAS_PASSKEY),
+            _ => return Err(RecordError::UnknownVersion),
+        };
         let last_verified_online = r.time()?;
-        let flags = r.flags(HAS_PASSWORD | HAS_PIN)?;
+        let flags = r.flags(known)?;
+        if flags & required != required {
+            return Err(RecordError::UnknownFlags);
+        }
         let password = (flags & HAS_PASSWORD != 0).then(|| r.blob()).transpose()?;
         let pin = (flags & HAS_PIN != 0).then(|| r.blob()).transpose()?;
+        let passkey_blob = (flags & HAS_PASSKEY != 0).then(|| r.blob()).transpose()?;
         let password_limiter = r.limiter()?;
         let pin_limiter = r.limiter()?;
+        let passkey = match passkey_blob {
+            Some(blob) => Some(Passkey {
+                blob,
+                counter: r.u32()?,
+                limiter: r.limiter()?,
+            }),
+            None => None,
+        };
         if !r.0.is_empty() {
             return Err(RecordError::TrailingBytes);
         }
@@ -526,6 +698,7 @@ impl OfflineRecord {
             last_verified_online,
             password,
             pin,
+            passkey,
             password_limiter,
             pin_limiter,
         })
@@ -585,6 +758,21 @@ fn verify(
         Attempt::Failure => CheckOutcome::WrongSecret,
         Attempt::Wait(left) => CheckOutcome::Wait(left),
         Attempt::Locked(left) => CheckOutcome::Locked(Some(left)),
+    }
+}
+
+/// The credential with its stored counter, or `None` if it cannot be opened.
+fn open_passkey(sealer: &OfflineSealer, passkey: &Passkey) -> Option<Credential> {
+    let plain = Zeroizing::new(sealer.unseal(&passkey.blob).ok()?);
+    passkey::decode(&plain, passkey.counter)
+}
+
+fn put_limiter(out: &mut Vec<u8>, limiter: &Limiter) {
+    out.push(flag(limiter.not_before.is_some(), HAS_NOT_BEFORE) | flag(limiter.locked, LOCKED));
+    out.extend_from_slice(&limiter.failures.to_le_bytes());
+    out.extend_from_slice(&limiter.lockouts.to_le_bytes());
+    if let Some(t) = limiter.not_before {
+        put_time(out, t);
     }
 }
 
@@ -680,6 +868,8 @@ impl<'a> Reader<'a> {
 #[allow(clippy::unwrap_used)]
 mod tests {
     use super::*;
+    use crate::test_key::{CHALLENGE, TestKey};
+    use tuna_auth_passkey::MAX_CREDENTIAL_ID_LEN;
 
     const TINY: Floor = Floor {
         m_kib: 8,
@@ -872,7 +1062,10 @@ mod tests {
         r.pin = Some(vec![2; MAX_STORED_BLOB]);
         r.password_limiter.not_before = Some(t0());
         r.pin_limiter.not_before = Some(t0());
-        assert_eq!(r.to_bytes().len(), MAX_RECORD);
+        assert_eq!(
+            r.to_bytes().len(),
+            1 + TIME_LEN + 1 + 2 * (4 + MAX_STORED_BLOB) + 2 * (1 + 4 + 4 + TIME_LEN)
+        );
         assert_eq!(reload(&r), r);
     }
 
@@ -1039,7 +1232,9 @@ mod tests {
         };
         assert_eq!(edit(&|b| b.push(0)), Some(RecordError::TrailingBytes));
         assert_eq!(edit(&|b| b[0] = 0), Some(RecordError::UnknownVersion));
-        assert_eq!(edit(&|b| b[0] = 2), Some(RecordError::UnknownVersion));
+        assert_eq!(edit(&|b| b[0] = 3), Some(RecordError::UnknownVersion));
+        // Version 2 is only for a record with a passkey.
+        assert_eq!(edit(&|b| b[0] = 2), Some(RecordError::UnknownFlags));
         assert_eq!(edit(&|b| b[FLAGS] |= 4), Some(RecordError::UnknownFlags));
         // Times: unknown sign, seconds out of range, nanoseconds >= 1e9, and
         // a second encoding of the epoch.
@@ -1129,5 +1324,156 @@ mod tests {
         );
         assert_eq!(r.pin_limiter.failures, 1);
         assert_eq!(r.password_limiter, Limiter::new());
+    }
+
+    /// A version 1 record as the previous release wrote it: a password blob
+    /// and a locked-out password limiter.
+    fn version_1_bytes(blob: &[u8]) -> Vec<u8> {
+        let mut b = vec![1];
+        put_time(&mut b, t0());
+        b.push(HAS_PASSWORD);
+        b.extend_from_slice(&(blob.len() as u32).to_le_bytes());
+        b.extend_from_slice(blob);
+        b.push(HAS_NOT_BEFORE | LOCKED);
+        b.extend_from_slice(&[0, 0, 0, 0, 1, 0, 0, 0]);
+        put_time(&mut b, t0() + 2 * DAY);
+        b.extend_from_slice(&[0; 9]);
+        b
+    }
+
+    fn with_passkey() -> (OfflineRecord, TestKey) {
+        let key = TestKey::new();
+        let mut r = enrolled();
+        r.enroll_passkey(&soft(), &key.credential(5)).unwrap();
+        (r, key)
+    }
+
+    fn request(r: &mut OfflineRecord) -> Result<Vec<u8>, CheckOutcome> {
+        r.passkey_credential_id(&soft(), ProviderStatus::Unreachable, 14, t0() + DAY)
+    }
+
+    #[test]
+    fn version_1_record_keeps_password_and_limiter_state() {
+        let blob = enrolled().password.unwrap();
+        let bytes = version_1_bytes(&blob);
+        let mut r = OfflineRecord::from_bytes(&bytes).unwrap();
+        assert!(r.has_password() && !r.has_passkey());
+        assert_eq!(r.last_verified_online(), t0());
+        assert_eq!(r.password_limiter.lockouts, 1);
+        assert_eq!(check(&mut r, b"local pw"), CheckOutcome::Locked(Some(DAY)));
+        // Without a passkey it is written back as version 1, byte for byte.
+        assert_eq!(r.to_bytes(), bytes);
+        r.enroll_passkey(&soft(), &TestKey::new().credential(0))
+            .unwrap();
+        let back = reload(&r);
+        assert_eq!(back.to_bytes()[0], 2);
+        assert_eq!(back.password, Some(blob));
+        assert_eq!(back.password_limiter, r.password_limiter);
+    }
+
+    #[test]
+    fn version_2_round_trips_and_is_strict() {
+        let (mut r, key) = with_passkey();
+        r.passkey.as_mut().unwrap().limiter.not_before = Some(t0());
+        let good = r.to_bytes();
+        assert_eq!(good[0], 2);
+        let mut back = reload(&r);
+        assert_eq!(back, r);
+        assert_eq!(request(&mut back), Ok(key.id.clone()));
+        for n in 0..good.len() {
+            assert_eq!(
+                OfflineRecord::from_bytes(&good[..n]),
+                Err(RecordError::Truncated),
+                "truncated at {n}"
+            );
+        }
+        let mut long = good.clone();
+        long.push(0);
+        assert_eq!(
+            OfflineRecord::from_bytes(&long),
+            Err(RecordError::TrailingBytes)
+        );
+        for i in 0..good.len() {
+            for bit in 0..8 {
+                let mut b = good.clone();
+                b[i] ^= 1 << bit;
+                if let Ok(r) = OfflineRecord::from_bytes(&b) {
+                    assert_eq!(r.to_bytes(), b);
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn longest_version_2_record_has_the_maximum_length() {
+        let (mut r, _) = with_passkey();
+        r.password = Some(vec![1; MAX_STORED_BLOB]);
+        r.pin = Some(vec![2; MAX_STORED_BLOB]);
+        r.password_limiter.not_before = Some(t0());
+        r.pin_limiter.not_before = Some(t0());
+        let passkey = r.passkey.as_mut().unwrap();
+        passkey.blob = vec![3; MAX_STORED_BLOB];
+        passkey.limiter.not_before = Some(t0());
+        assert_eq!(r.to_bytes().len(), MAX_RECORD);
+        assert_eq!(reload(&r), r);
+    }
+
+    #[test]
+    fn longest_credential_id_is_sealed_and_returned() {
+        let key = TestKey::new();
+        let mut credential = key.credential(0);
+        credential.id = vec![9; MAX_CREDENTIAL_ID_LEN];
+        let mut r = enrolled();
+        r.enroll_passkey(&soft(), &credential).unwrap();
+        assert_eq!(request(&mut reload(&r)), Ok(credential.id.clone()));
+        for id in [vec![], vec![9; MAX_CREDENTIAL_ID_LEN + 1]] {
+            credential.id = id;
+            let mut r = enrolled();
+            assert_eq!(
+                r.enroll_passkey(&soft(), &credential),
+                Err(EnrollError::CredentialId)
+            );
+            assert!(!r.has_passkey());
+        }
+    }
+
+    #[test]
+    fn passkey_needs_a_password_and_is_never_replaced() {
+        let mut r = OfflineRecord::new(t0());
+        assert_eq!(
+            r.enroll_passkey(&soft(), &TestKey::new().credential(0)),
+            Err(EnrollError::NoPassword)
+        );
+        assert_eq!(r, OfflineRecord::new(t0()));
+        let (mut r, _) = with_passkey();
+        let before = r.clone();
+        assert_eq!(
+            r.enroll_passkey(&soft(), &TestKey::new().credential(0)),
+            Err(EnrollError::PasskeyEnrolled)
+        );
+        assert_eq!(r, before);
+    }
+
+    #[test]
+    fn unopenable_passkey_is_unavailable_and_not_a_guess() {
+        let (mut r, key) = with_passkey();
+        // A password verifier is not a passkey blob, and neither is damage.
+        let password = r.password.clone().unwrap();
+        let mut damaged = r.passkey.as_ref().unwrap().blob.clone();
+        *damaged.last_mut().unwrap() ^= 1;
+        for blob in [password, damaged] {
+            r.passkey.as_mut().unwrap().blob = blob;
+            assert_eq!(request(&mut r), Err(CheckOutcome::Unavailable));
+            let signed = key.sign(&CHALLENGE, 6);
+            let attempt = PasskeyAttempt::Assertion {
+                challenge: &CHALLENGE,
+                assertion: signed.assertion(),
+            };
+            assert_eq!(
+                r.check_passkey(&soft(), attempt, ProviderStatus::Unreachable, 14, t0()),
+                PasskeyOutcome::Checked(CheckOutcome::Unavailable)
+            );
+            assert_eq!(r.passkey.as_ref().unwrap().limiter, Limiter::new());
+        }
     }
 }

@@ -1219,8 +1219,10 @@ dependencies = [
  "argon2",
  "chacha20poly1305",
  "getrandom 0.3.4",
+ "ring",
  "tss-esapi",
  "tuna-auth-lockout",
+ "tuna-auth-passkey",
  "zeroize",
 ]
 

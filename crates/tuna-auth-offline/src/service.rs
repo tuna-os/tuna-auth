@@ -6,9 +6,11 @@ use std::fmt;
 use std::path::Path;
 use std::time::SystemTime;
 
+use tuna_auth_passkey::Credential;
+
 use crate::{
-    CheckOutcome, Enrolled, Factor, HsmType, OfflineSealer, OfflineStore, ProviderStatus,
-    SealerError, StoreError,
+    CheckOutcome, Enrolled, Factor, HsmType, OfflineSealer, OfflineStore, PasskeyAttempt,
+    PasskeyOutcome, ProviderStatus, SealerError, StoreError,
 };
 
 /// Why an [`OfflineAuth`] operation failed. Never carries secrets.
@@ -80,6 +82,7 @@ impl OfflineAuth {
         Ok(Enrolled {
             password: stored.password,
             pin: stored.pin && self.sealer.supports_pin(),
+            passkey: stored.passkey,
         })
     }
 
@@ -100,10 +103,7 @@ impl OfflineAuth {
         now: SystemTime,
     ) -> CheckOutcome {
         if provider == ProviderStatus::Disabled {
-            return match self.store.invalidate(uid) {
-                Ok(()) => CheckOutcome::DeniedAndInvalidated,
-                Err(_) => CheckOutcome::Unavailable,
-            };
+            return self.refuse_disabled(uid);
         }
         let (store, sealer) = (&self.store, &self.sealer);
         match factor {
@@ -111,6 +111,46 @@ impl OfflineAuth {
                 store.check_password(uid, sealer, secret, provider, offline_max_days, now)
             }
             Factor::Pin => store.check_pin(uid, sealer, secret, provider, offline_max_days, now),
+        }
+    }
+
+    /// [`OfflineStore::passkey_credential_id`]: ask before the key is
+    /// touched. A disabled account is handled as in [`OfflineAuth::check`].
+    pub fn passkey_credential_id(
+        &self,
+        uid: u32,
+        provider: ProviderStatus,
+        offline_max_days: u32,
+        now: SystemTime,
+    ) -> Result<Vec<u8>, CheckOutcome> {
+        if provider == ProviderStatus::Disabled {
+            return Err(self.refuse_disabled(uid));
+        }
+        self.store
+            .passkey_credential_id(uid, &self.sealer, provider, offline_max_days, now)
+    }
+
+    /// [`OfflineStore::check_passkey`]. A disabled account is handled as in
+    /// [`OfflineAuth::check`].
+    pub fn check_passkey(
+        &self,
+        uid: u32,
+        attempt: PasskeyAttempt<'_>,
+        provider: ProviderStatus,
+        offline_max_days: u32,
+        now: SystemTime,
+    ) -> PasskeyOutcome {
+        if provider == ProviderStatus::Disabled {
+            return PasskeyOutcome::Checked(self.refuse_disabled(uid));
+        }
+        self.store
+            .check_passkey(uid, &self.sealer, attempt, provider, offline_max_days, now)
+    }
+
+    fn refuse_disabled(&self, uid: u32) -> CheckOutcome {
+        match self.store.invalidate(uid) {
+            Ok(()) => CheckOutcome::DeniedAndInvalidated,
+            Err(_) => CheckOutcome::Unavailable,
         }
     }
 
@@ -129,6 +169,15 @@ impl OfflineAuth {
         Ok(self.store.enroll_pin(uid, &self.sealer, pin)?)
     }
 
+    /// [`OfflineStore::enroll_passkey`].
+    pub fn enroll_passkey(
+        &self,
+        uid: u32,
+        credential: &Credential,
+    ) -> Result<(), OfflineAuthError> {
+        Ok(self.store.enroll_passkey(uid, &self.sealer, credential)?)
+    }
+
     /// [`OfflineStore::invalidate`].
     pub fn invalidate(&self, uid: u32) -> Result<(), OfflineAuthError> {
         Ok(self.store.invalidate(uid)?)
@@ -145,6 +194,7 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
+    use crate::test_key::TestKey;
     use crate::{EnrollError, OfflineRecord, RecordError};
 
     const UID: u32 = 60_001;
@@ -192,7 +242,11 @@ mod tests {
     }
 
     fn enrolled(password: bool, pin: bool) -> Result<Enrolled, OfflineAuthError> {
-        Ok(Enrolled { password, pin })
+        Ok(Enrolled {
+            password,
+            pin,
+            passkey: false,
+        })
     }
 
     #[test]
@@ -273,6 +327,32 @@ mod tests {
         chmod(&dir.0.join("store.lock"), 0o644);
         assert_eq!(check(Factor::Password), CheckOutcome::Unavailable);
         assert!(dir.record().exists());
+    }
+
+    #[test]
+    fn disabled_account_loses_its_passkey() {
+        let dir = TestDir::new();
+        let auth = dir.soft();
+        let key = TestKey::new();
+        auth.record_online(UID, t0()).unwrap();
+        auth.enroll_password(UID, b"local pw").unwrap();
+        auth.enroll_passkey(UID, &key.credential(0)).unwrap();
+        assert!(auth.enrolled(UID).unwrap().passkey);
+        assert_eq!(
+            auth.passkey_credential_id(UID, OFFLINE, 14, t0()),
+            Ok(key.id.clone())
+        );
+        let disabled = ProviderStatus::Disabled;
+        assert_eq!(
+            auth.check_passkey(UID, PasskeyAttempt::WrongPin, disabled, 14, t0()),
+            PasskeyOutcome::Checked(CheckOutcome::DeniedAndInvalidated)
+        );
+        assert!(!dir.record().exists());
+        assert_eq!(
+            auth.passkey_credential_id(UID, disabled, 14, t0()),
+            Err(CheckOutcome::DeniedAndInvalidated)
+        );
+        assert_eq!(auth.enrolled(UID), enrolled(false, false));
     }
 
     #[test]

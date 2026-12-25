@@ -18,7 +18,11 @@ chacha20poly1305 = { version = "0.10", default-features = false, features = ["al
 getrandom = "0.3"
 tss-esapi = { version = "7.6", default-features = false, optional = true }
 tuna-auth-lockout = { path = "../tuna-auth-lockout", version = "0.1.0" }
+tuna-auth-passkey = { path = "../tuna-auth-passkey", version = "0.1.0" }
 zeroize.workspace = true
+
+[dev-dependencies]
+ring = "0.17"
 
 [lints]
 workspace = true
