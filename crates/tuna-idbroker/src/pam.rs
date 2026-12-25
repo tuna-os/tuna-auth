@@ -9,7 +9,6 @@ use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
-use ring::digest::{SHA256, digest};
 use ring::rand::{SecureRandom, SystemRandom};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
@@ -688,12 +687,10 @@ impl Broker {
             warn(&"no randomness");
             return Ok(Check::HelperFailed);
         }
-        let mut client_data_hash = [0; 32];
-        client_data_hash.copy_from_slice(digest(&SHA256, &challenge).as_ref());
         let request = Request::GetAssertion {
             pin,
             credential_id,
-            client_data_hash,
+            challenge,
         };
         let reply = idfido::call(
             &self.idfido_socket,
@@ -885,15 +882,15 @@ impl Broker {
             return Ok(());
         }
         let random = SystemRandom::new();
-        let (mut client_data_hash, mut user_handle) = ([0; 32], vec![0; 32]);
-        if random.fill(&mut client_data_hash).is_err() || random.fill(&mut user_handle).is_err() {
+        let (mut challenge, mut user_handle) = ([0; 32], vec![0; 32]);
+        if random.fill(&mut challenge).is_err() || random.fill(&mut user_handle).is_err() {
             warn(&"no randomness");
             return conv.info(NO_PASSKEY);
         }
         let request = Request::MakeCredential {
             pin,
             user_handle,
-            client_data_hash,
+            challenge,
         };
         let message = match call(&request, idfido::TOUCH_WAIT, conv) {
             Ok(KeyReply::Made { authenticator_data }) => {

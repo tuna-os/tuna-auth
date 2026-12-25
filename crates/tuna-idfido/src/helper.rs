@@ -32,13 +32,13 @@ pub trait Key: Sync {
         &self,
         pin: &Secret,
         user_handle: &[u8],
-        client_data_hash: &[u8; 32],
+        challenge: &[u8; 32],
     ) -> Result<Vec<u8>, Failure>;
     fn get_assertion(
         &self,
         pin: &Secret,
         credential_id: &[u8],
-        client_data_hash: &[u8; 32],
+        challenge: &[u8; 32],
     ) -> Result<Assertion, Failure>;
     /// Send `CTAPHID_CANCEL`. Called from another thread. It stays in force: an
     /// operation started afterwards must fail at once.
@@ -125,17 +125,17 @@ pub fn handle(backend: Backend<'_>, cancelled: &AtomicBool, request: &Request) -
         Request::MakeCredential {
             pin,
             user_handle,
-            client_data_hash,
+            challenge,
         } => with_pin(backend, cancelled, None, |key| {
-            key.make_credential(pin, user_handle, client_data_hash)
+            key.make_credential(pin, user_handle, challenge)
         })
         .map(|authenticator_data| Reply::Made { authenticator_data }),
         Request::GetAssertion {
             pin,
             credential_id,
-            client_data_hash,
+            challenge,
         } => with_pin(backend, cancelled, Some(credential_id), |key| {
-            key.get_assertion(pin, credential_id, client_data_hash)
+            key.get_assertion(pin, credential_id, challenge)
         })
         .map(Reply::Assertion),
     };

@@ -4,10 +4,13 @@
 //! returns.
 //!
 //! This crate has the wire [`protocol`], the PIN-attempt rules ([`helper`]) and
-//! the one-connection server ([`serve`]). **There is no CTAP backend yet**:
-//! [`Key`] is implemented only by a test fake, and the binary answers every
-//! request with [`Failure::Other`]. Nothing is installed or enabled.
+//! the one-connection server ([`serve`]). The CTAP backend is the `ctap`
+//! module, behind the non-default feature of that name. Without it the binary
+//! answers every request with [`Failure::Other`]. Nothing is installed or
+//! enabled.
 
+#[cfg(feature = "ctap")]
+pub mod ctap;
 pub mod helper;
 pub mod protocol;
 pub mod serve;

@@ -890,6 +890,8 @@ mod passkey {
         counter: u32,
         /// Sign with a key that is not the enrolled one.
         forge: bool,
+        /// Sign over the challenge itself, not its SHA-256.
+        unhashed: bool,
         /// Wait for a touch that never comes.
         no_touch: bool,
         /// The key has no client PIN.
@@ -901,7 +903,7 @@ mod passkey {
         cancelled: AtomicBool,
         /// The user handle of every credential made.
         handles: Mutex<Vec<Vec<u8>>>,
-        /// `clientDataHash` of every PIN tried.
+        /// The challenge of every PIN tried.
         tried: Mutex<Vec<[u8; 32]>>,
     }
 
@@ -935,14 +937,14 @@ mod passkey {
             &self,
             pin: &Secret,
             user_handle: &[u8],
-            hash: &[u8; 32],
+            challenge: &[u8; 32],
         ) -> Result<Vec<u8>, Failure> {
             self.state
                 .handles
                 .lock()
                 .unwrap()
                 .push(user_handle.to_vec());
-            self.try_pin(pin, hash)?;
+            self.try_pin(pin, challenge)?;
             // UP, UV (unless not) and attested credential data.
             let mut data = self.auth_data(if self.state.unverified { 0x41 } else { 0x45 }, 5);
             data.extend_from_slice(&[0; 16]);
@@ -957,16 +959,23 @@ mod passkey {
             &self,
             pin: &Secret,
             id: &[u8],
-            hash: &[u8; 32],
+            challenge: &[u8; 32],
         ) -> Result<Assertion, Failure> {
-            self.try_pin(pin, hash)?;
+            self.try_pin(pin, challenge)?;
             let data = self.auth_data(0x05, self.state.counter);
             let pair = if self.state.forge {
                 &self.other
             } else {
                 &self.pair
             };
-            let signature = pair.sign(&[&data[..], hash].concat()).as_ref().to_vec();
+            // The key gets SHA-256 of the challenge, as `ctap-hid-fido2` sends it.
+            let hash = digest(&SHA256, challenge);
+            let signed = if self.state.unhashed {
+                &challenge[..]
+            } else {
+                hash.as_ref()
+            };
+            let signature = pair.sign(&[&data[..], signed].concat()).as_ref().to_vec();
             Ok(Assertion {
                 credential_id: id.to_vec(),
                 authenticator_data: data,
@@ -980,8 +989,8 @@ mod passkey {
 
     impl FakeKey {
         /// Take the PIN and wait for the touch.
-        fn try_pin(&self, pin: &Secret, hash: &[u8; 32]) -> Result<(), Failure> {
-            self.state.tried.lock().unwrap().push(*hash);
+        fn try_pin(&self, pin: &Secret, challenge: &[u8; 32]) -> Result<(), Failure> {
+            self.state.tried.lock().unwrap().push(*challenge);
             if pin.expose() != PIN.as_bytes() {
                 return Err(Failure::WrongPin);
             }
@@ -1142,6 +1151,8 @@ mod passkey {
     #[test]
     fn a_bad_assertion_or_a_counter_that_is_not_greater_is_refused() {
         let (verdict, _, helper) = unlock(|s| s.forge = true, PIN);
+        assert_eq!((verdict, helper.tried()), (Some(Verdict::AuthErr), 1));
+        let (verdict, _, helper) = unlock(|s| s.unhashed = true, PIN);
         assert_eq!((verdict, helper.tried()), (Some(Verdict::AuthErr), 1));
         let (verdict, _, helper) = unlock(|s| s.counter = 5, PIN);
         assert_eq!((verdict, helper.tried()), (Some(Verdict::AuthErr), 1));

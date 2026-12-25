@@ -256,12 +256,18 @@ For each reviewer in the gate above. Each item names where to look.
       unless a provider sets `offline_passkey`: probe, a fresh challenge per
       attempt, the limiter asked before the PIN is sent, verification through
       `OfflineAuth::check_passkey`, and the helper connection closed when the
-      shim hangs up. The helper has no CTAP backend yet, so no real key works.
+      shim hangs up.
+- [ ] The helper's CTAP backend (`crates/tuna-idfido/src/ctap.rs`, feature
+      `ctap`, off by default): one hidraw node, no PIN under 4 code points,
+      cancel through a second handle and process exit. Not run against a real
+      key, and no units install it. Reply channel IDs are not checked, so
+      another local program using the key can corrupt a reply, including the
+      `pinRetries` count.
 - [ ] Passkey enrolment (`crates/tuna-idbroker/src/pam.rs`), off unless a
       provider sets `offline_passkey`: only after an admitted online sign-in
       at the greeter, beside a local password, while no passkey is enrolled.
       The probe applies the PIN-attempt floor before a PIN is asked for; a
-      fresh `clientDataHash` and user handle; `check_enrolment` before the
+      fresh challenge and user handle; `check_enrolment` before the
       credential is stored. Attestation is not verified: whoever completes the
       sign-in enrols the key. No result of the key changes the login verdict.
 - [ ] Local-password and PIN enrolment (`crates/tuna-idbroker/src/pam.rs`): only after

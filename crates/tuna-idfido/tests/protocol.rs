@@ -17,12 +17,12 @@ fn requests() -> Vec<Request> {
         Request::MakeCredential {
             pin: "1234".into(),
             user_handle: vec![9; 64],
-            client_data_hash: [3; 32],
+            challenge: [3; 32],
         },
         Request::GetAssertion {
             pin: Secret::new(vec![b'p'; MAX_PIN_LEN]),
             credential_id: vec![5; MAX_CREDENTIAL_ID_LEN],
-            client_data_hash: [3; 32],
+            challenge: [3; 32],
         },
     ]
 }
@@ -95,7 +95,7 @@ fn bad_fields_are_refused() {
     let get = |pin: &str, id: usize| Request::GetAssertion {
         pin: pin.into(),
         credential_id: vec![5; id],
-        client_data_hash: [3; 32],
+        challenge: [3; 32],
     };
     let long_pin = "p".repeat(MAX_PIN_LEN + 1);
     for request in [
@@ -194,7 +194,7 @@ fn encoding_refuses_an_empty_or_oversized_user_handle() {
         let request = Request::MakeCredential {
             pin: "1234".into(),
             user_handle: vec![9; len],
-            client_data_hash: [3; 32],
+            challenge: [3; 32],
         };
         assert!(request.encode().is_err(), "{len}");
     }
