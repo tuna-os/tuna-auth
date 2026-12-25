@@ -20,6 +20,7 @@ use std::sync::Arc;
 use tuna_idbroker::config::Config;
 use tuna_idbroker::http::Client;
 use tuna_idbroker::logind::LogindLock;
+use tuna_idbroker::offline::Offline;
 use tuna_idbroker::pam::Broker;
 use tuna_idbroker::registration::Registrar;
 use tuna_idbroker::session::Sessions;
@@ -84,13 +85,22 @@ fn pam_listener(args: &Args) -> Result<UnixListener, String> {
 
 /// Refresh and revoke tokens on a thread of their own. `None` without a
 /// state directory: nobody is then signed in.
-fn start_sessions() -> Result<Option<Arc<Sessions>>, String> {
+fn start_sessions(config: &Config) -> Result<Option<Arc<Sessions>>, String> {
     let Some(registrar) = Registrar::from_env(Client::new()) else {
         log::warn("no STATE_DIRECTORY: online sign-in is unavailable");
         return Ok(None);
     };
     let lock = LogindLock::system().map_err(|e| format!("cannot start a thread: {e}"))?;
-    let sessions = Sessions::new(Client::new(), registrar).with_screen_lock(Box::new(lock));
+    let mut sessions = Sessions::new(Client::new(), registrar).with_screen_lock(Box::new(lock));
+    if config.providers.iter().any(|p| p.hsm_type.is_some())
+        && let Some(dir) = std::env::var_os("STATE_DIRECTORY")
+    {
+        // Without it, people still sign in online, at the lock screen too.
+        match Offline::open(dir.as_ref()) {
+            Ok(offline) => sessions = sessions.with_offline(Arc::new(offline)),
+            Err(e) => log::error(&format!("local-password unlock is unavailable: {e}")),
+        }
+    }
     let sessions = Arc::new(sessions);
     let ticking = sessions.clone();
     std::thread::Builder::new()
@@ -120,8 +130,9 @@ fn run() -> Result<(), String> {
         env!("CARGO_PKG_VERSION"),
         config.providers.len()
     ));
+    let sessions = start_sessions(&config)?;
     let mut broker = Broker::new(config);
-    if let Some(sessions) = start_sessions()? {
+    if let Some(sessions) = sessions {
         broker = broker.with_oidc(sessions);
     }
     let broker = Arc::new(broker);

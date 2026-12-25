@@ -12,10 +12,12 @@ publish.workspace = true
 tuna-auth-conversation = { path = "../tuna-auth-conversation", version = "0.1.0" }
 tuna-auth-deviceflow = { path = "../tuna-auth-deviceflow", version = "0.1.0" }
 tuna-auth-idtoken = { path = "../tuna-auth-idtoken", version = "0.1.0" }
+tuna-auth-offline = { path = "../tuna-auth-offline", version = "0.1.0" }
 tuna-auth-policy = { path = "../tuna-auth-policy", version = "0.1.0" }
 tuna-auth-proto.workspace = true
 tuna-auth-selection = { path = "../tuna-auth-selection", version = "0.1.0" }
 tuna-auth-session = { path = "../tuna-auth-session", version = "0.1.0" }
+tuna-userdb = { path = "../tuna-userdb", version = "0.1.0" }
 zeroize.workspace = true
 # Already what rustls uses: ID-token signatures.
 ring = "0.17"

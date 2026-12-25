@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +28,7 @@ use crate::config::Provider;
 use crate::discovery;
 use crate::http::{self, Client, Response};
 use crate::log;
+use crate::offline::Offline;
 use crate::registration::{self, OAuthClient, Registrar};
 
 /// How often [`Sessions::run`] looks at the sessions.
@@ -242,6 +243,7 @@ pub struct Sessions {
     registrar: Registrar,
     credentials_dir: Option<PathBuf>,
     screen_lock: Box<dyn ScreenLock>,
+    offline: Option<Arc<Offline>>,
     inner: Mutex<Inner>,
 }
 
@@ -263,6 +265,7 @@ impl Sessions {
             registrar,
             credentials_dir: std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from),
             screen_lock: Box::new(LogOnly),
+            offline: None,
             inner: Mutex::default(),
         }
     }
@@ -275,6 +278,17 @@ impl Sessions {
     pub fn with_screen_lock(mut self, screen_lock: Box<dyn ScreenLock>) -> Self {
         self.screen_lock = screen_lock;
         self
+    }
+
+    /// Keep the offline records of providers with `hsm_type` current.
+    pub fn with_offline(mut self, offline: Arc<Offline>) -> Self {
+        self.offline = Some(offline);
+        self
+    }
+
+    /// The offline cache, if `provider` uses it.
+    pub(crate) fn offline(&self, provider: &Provider) -> Option<&Offline> {
+        provider.hsm_type.and(self.offline.as_deref())
     }
 
     /// The transport, registrar and client secrets, shared with sign-in.
@@ -446,8 +460,14 @@ impl Sessions {
             match d.decision {
                 Decision::LockSession => self.screen_lock.lock_session(&entry.login),
                 Decision::RevokeAndForget => {
+                    let (provider, login) = (entry.provider.clone(), entry.login.clone());
                     if let Some(revocation) = inner.forget(&d.key, now) {
                         inner.revocations.push(revocation);
+                    }
+                    // Disk work, and a check may hold the store: unlocked.
+                    drop(inner);
+                    if let Some(offline) = self.offline(&provider) {
+                        offline.invalidate(&provider, &login);
                     }
                 }
                 Decision::Allow | Decision::AllowOffline | Decision::Deny(_) => {}
@@ -509,6 +529,8 @@ impl Sessions {
             }
             return;
         };
+        // What to tell the offline cache, once the users are unlocked.
+        let mut vouched = None;
         match reply {
             Refreshed::Tokens(tokens) => {
                 if let Some(rotated) = tokens.refresh_token {
@@ -518,9 +540,13 @@ impl Sessions {
                 entry.last_verified_online = now;
                 entry.failures = 0;
                 entry.retry_at = SystemTime::UNIX_EPOCH;
+                vouched = Some((entry.login.clone(), true));
             }
             Refreshed::InvalidGrant => {
                 entry.status = IdpStatus::Disabled;
+                // Once: a later tick must not delete what a new sign-in
+                // enrols while this entry is still here.
+                vouched = Some((entry.login.clone(), false));
                 log::warn(&format!(
                     "provider {}: refresh grant of {:?} is no longer valid",
                     provider.id, entry.login
@@ -533,6 +559,14 @@ impl Sessions {
                     entry.retry_at = now + Connectivity::backoff(entry.failures);
                 }
                 log::warn(&format!("provider {}: refresh: {}", provider.id, s.what));
+            }
+        }
+        drop(inner);
+        if let (Some(offline), Some((login, ok))) = (self.offline(&provider), vouched) {
+            if ok {
+                offline.verified_online(&provider, &login, now);
+            } else {
+                offline.invalidate(&provider, &login);
             }
         }
     }

@@ -11,6 +11,7 @@
 //! allow = ["domain:example.org"]      # who may log in
 //! admin = ["user:alice@example.org"]  # mapped to wheel
 //! offline_max_days = 30
+//! hsm_type = "soft"                   # optional: local-password unlock
 //! ```
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,
@@ -29,6 +30,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use tuna_auth_idtoken::Claims;
+use tuna_auth_offline::HsmType;
 use tuna_auth_policy::{DomainConflict, Rule};
 
 use crate::http::{UrlError, check_url};
@@ -56,6 +58,7 @@ struct RawProvider {
     #[serde(default)]
     admin: Vec<String>,
     offline_max_days: Option<u32>,
+    hsm_type: Option<String>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -77,6 +80,8 @@ pub struct Provider {
     pub allow: Vec<Rule>,
     pub admin: Vec<Rule>,
     pub offline_max_days: u32,
+    /// `None`: no local password is kept or checked.
+    pub hsm_type: Option<HsmType>,
 }
 
 impl Provider {
@@ -244,6 +249,13 @@ impl Config {
                         "offline_max_days above {MAX_OFFLINE_MAX_DAYS}"
                     )));
                 }
+                // Only the software sealer so far. A TPM must never be
+                // replaced by it, so `tpm` is refused like any other value.
+                let hsm_type = match p.hsm_type.as_deref() {
+                    None => None,
+                    Some("soft") => Some(HsmType::Soft),
+                    Some(_) => return Err(err("hsm_type must be \"soft\", or absent".into())),
+                };
                 providers.push(Provider {
                     id: p.id,
                     kind: p.kind,
@@ -254,6 +266,7 @@ impl Config {
                     allow,
                     admin,
                     offline_max_days: days,
+                    hsm_type,
                 });
             }
         }

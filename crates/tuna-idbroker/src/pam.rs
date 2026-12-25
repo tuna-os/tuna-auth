@@ -10,12 +10,20 @@ use std::time::{Duration, Instant, SystemTime};
 
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
+use tuna_auth_conversation as driver;
 use tuna_auth_idtoken::Claims;
+use tuna_auth_offline::{CheckOutcome, ProviderStatus};
 use tuna_auth_proto::{self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Verdict};
+use tuna_auth_selection::{
+    Answer, Context, Mechanism, SWITCHABLE_SERVICE, UserKind, build_request, parse_reply,
+};
+use tuna_auth_session::IdpStatus;
 use zeroize::Zeroizing;
 
 use crate::config::{Config, Kind, Provider};
 use crate::log;
+use crate::logind::{Logind, OnDemand};
+use crate::offline::Offline;
 use crate::oidc::Oidc;
 use crate::session::{Sessions, SignIn};
 
@@ -209,6 +217,39 @@ impl Backend for Unavailable {
     }
 }
 
+/// Send an `authSelection` request. `None` if the answer is not JSON.
+fn ask_json(conv: &mut Conversation<'_>, json: String) -> io::Result<Option<proto::Secret>> {
+    let reply = conv.ask(Prompt::CustomJson {
+        protocol: "auth-mechanisms".into(),
+        version: 1,
+        json,
+    })?;
+    Ok(match reply {
+        Reply::Json(reply) => Some(reply),
+        _ => None,
+    })
+}
+
+/// Ask for a new password. `None` if it is empty or the answer is unusable.
+fn ask_password(conv: &mut Conversation<'_>, text: &str) -> io::Result<Option<proto::Secret>> {
+    let json = build_request(&[Mechanism::Password {
+        name: "Local password".into(),
+        prompt: text.into(),
+    }]);
+    let Some(reply) = ask_json(conv, json)? else {
+        return Ok(None);
+    };
+    let reply = std::str::from_utf8(reply.expose()).ok();
+    let answer = reply
+        .and_then(|r| parse_reply(r).ok())
+        .filter(|r| r.status == "Ok")
+        .and_then(|r| r.answer);
+    Ok(match answer {
+        Some(Answer::Password(p)) if !p.expose().is_empty() => Some(p),
+        _ => None,
+    })
+}
+
 /// The first frame of a connection, which must be `Begin`.
 pub fn read_begin<S: Read>(stream: &mut S) -> io::Result<Begin> {
     match ClientMsg::decode(&proto::read_frame(stream)?)? {
@@ -228,6 +269,8 @@ pub struct Broker {
     pub admissions: Box<dyn Admissions>,
     /// Where admitted sign-ins are recorded, for refresh and revocation.
     pub sessions: Option<Arc<Sessions>>,
+    /// Tells an unlock from a login, for providers with `hsm_type`.
+    pub logind: Box<dyn Logind + Send + Sync>,
 }
 
 impl std::fmt::Debug for Broker {
@@ -247,6 +290,7 @@ impl Broker {
             owner: None,
             admissions: Box::new(Unrecorded),
             sessions: None,
+            logind: Box::new(OnDemand),
         }
     }
 
@@ -265,6 +309,14 @@ impl Broker {
         };
         match begin.op {
             PamOp::Authenticate => {
+                let offline = self.sessions.as_ref().and_then(|s| s.offline(provider));
+                let offline = offline.filter(|_| provider.kind == Kind::Oidc && conv.json);
+                let unlock = offline.is_some() && self.is_unlock(begin);
+                if let Some(offline) = offline.filter(|_| unlock)
+                    && let Some(verdict) = self.unlock(offline, provider, begin, conv)?
+                {
+                    return Ok(verdict);
+                }
                 let backend = match provider.kind {
                     Kind::Oidc => &self.oidc,
                     Kind::Matrix => &self.matrix,
@@ -273,7 +325,9 @@ impl Broker {
                     Outcome::Verified(who) => {
                         // Record nothing for a login that nobody waits for.
                         conv.idle(Duration::ZERO)?;
-                        self.admit(provider, begin, &who)
+                        // Nothing is enrolled from a lock screen.
+                        let enrol = offline.filter(|_| !unlock);
+                        self.admit(provider, begin, &who, enrol, conv)?
                     }
                     Outcome::Failed(f) => f.into(),
                 })
@@ -287,17 +341,170 @@ impl Broker {
         }
     }
 
+    /// Whether this is the lock screen: the switchable service, and a session
+    /// of this user on a seat.
+    fn is_unlock(&self, begin: &Begin) -> bool {
+        if begin.service != SWITCHABLE_SERVICE {
+            return false;
+        }
+        match self.logind.sessions() {
+            Ok(sessions) => {
+                let user = begin.user.to_lowercase();
+                sessions
+                    .iter()
+                    .any(|s| !s.seat.is_empty() && s.user.to_lowercase() == user)
+            }
+            Err(e) => {
+                log::warn(&format!("cannot list sessions, assuming a login: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Check the local password, without the network. `None`: none is
+    /// enrolled, so sign in online rather than leave the screen locked.
+    fn unlock(
+        &self,
+        offline: &Offline,
+        provider: &Provider,
+        begin: &Begin,
+        conv: &mut Conversation<'_>,
+    ) -> io::Result<Option<Verdict>> {
+        let enrolled = offline
+            .uid_of(provider, &begin.user)
+            .map_err(|e| e.to_string())
+            .and_then(|uid| {
+                let Some(uid) = uid else { return Ok(None) };
+                let enrolled = offline.auth().enrolled(uid).map_err(|e| e.to_string())?;
+                Ok(enrolled.password.then_some(uid))
+            });
+        let uid = match enrolled {
+            Ok(Some(uid)) => uid,
+            Ok(None) => return Ok(None),
+            Err(e) => {
+                log::warn(&format!("provider {}: unlock: {e}", provider.id));
+                return Ok(Some(Verdict::AuthInfoUnavail));
+            }
+        };
+        let mut driver = driver::Conversation::new(driver::Config {
+            service: begin.service.clone(),
+            context: Context::Unlock,
+            user_kind: UserKind::Idp,
+            password: true,
+            pin: false,
+            device: None,
+        });
+        let driver::Outcome::Prompt(json) = driver.start(SystemTime::now()) else {
+            return Ok(Some(Verdict::AuthInfoUnavail));
+        };
+        let Some(reply) = ask_json(conv, json)? else {
+            return Ok(Some(Verdict::AuthErr));
+        };
+        let Ok(reply) = std::str::from_utf8(reply.expose()) else {
+            return Ok(Some(Verdict::AuthErr));
+        };
+        let driver::Outcome::CheckSecret(secret) = driver.on_reply(reply) else {
+            return Ok(Some(Verdict::AuthErr));
+        };
+        let outcome = driver.on_secret(|factor| {
+            // Looked up now: it may have changed while the person typed.
+            let user = self.sessions.as_ref().and_then(|s| s.user(&begin.user));
+            // Not `Active`, which would mean "sign in online" and could never
+            // unlock: the cached password counts for `offline_max_days`.
+            let status = match user {
+                Some(u) if u.status != IdpStatus::Active => ProviderStatus::Disabled,
+                _ => ProviderStatus::Unreachable,
+            };
+            let days = provider.offline_max_days;
+            let now = SystemTime::now();
+            let outcome = offline
+                .auth()
+                .check(uid, factor, secret.expose(), status, days, now);
+            if outcome == CheckOutcome::Unavailable {
+                log::warn(&format!("provider {}: unlock: unavailable", provider.id));
+            }
+            outcome
+        });
+        Ok(Some(outcome.verdict().unwrap_or(Verdict::AuthErr)))
+    }
+
+    /// After an online login: note it, and offer to set a local password if
+    /// there is none. Nothing here fails the login, except a shim that is
+    /// gone.
+    fn enrol(
+        &self,
+        offline: &Offline,
+        provider: &Provider,
+        who: &Identity,
+        conv: &mut Conversation<'_>,
+    ) -> io::Result<()> {
+        let failed = |e: &dyn fmt::Display| {
+            log::warn(&format!("provider {}: enrolment: {e}", provider.id));
+        };
+        let claims = &who.claims;
+        let uid = match offline.remember(provider, &who.login, &claims.iss, &claims.sub) {
+            Ok(uid) => uid,
+            Err(e) => {
+                failed(&e);
+                return Ok(());
+            }
+        };
+        let auth = offline.auth();
+        let enrolled = auth
+            .record_online(uid, SystemTime::now())
+            .and_then(|()| auth.enrolled(uid));
+        match enrolled {
+            Ok(e) if !e.password => {}
+            Ok(_) => return Ok(()),
+            Err(e) => {
+                failed(&e);
+                return Ok(());
+            }
+        }
+        let Some(first) = ask_password(
+            conv,
+            "Set a local password to unlock this screen (empty to skip)",
+        )?
+        else {
+            return Ok(());
+        };
+        let Some(second) = ask_password(conv, "Type the new local password again")? else {
+            return Ok(());
+        };
+        if first.expose() == second.expose()
+            && let Err(e) = auth.enroll_password(uid, first.expose())
+        {
+            failed(&e);
+        }
+        Ok(())
+    }
+
     /// The provider's rules, applied to a verified identity at every login.
-    fn admit(&self, provider: &Provider, begin: &Begin, who: &Identity) -> Verdict {
+    fn admit(
+        &self,
+        provider: &Provider,
+        begin: &Begin,
+        who: &Identity,
+        enrol: Option<&Offline>,
+        conv: &mut Conversation<'_>,
+    ) -> io::Result<Verdict> {
         let owner = self.owner.as_deref();
         // A token for one person must not sign in another.
         if who.login.to_lowercase() != begin.user.to_lowercase()
             || !provider.allows(&who.login, &who.claims, owner)
         {
-            return Verdict::PermDenied;
+            // A refused login keeps no local password.
+            if let Some(offline) = self.sessions.as_ref().and_then(|s| s.offline(provider)) {
+                offline.invalidate(provider, &begin.user);
+            }
+            return Ok(Verdict::PermDenied);
         }
         let admin = provider.is_admin(&who.login, &who.claims, owner);
         self.admissions.admitted(&who.login, admin);
+        if let Some(offline) = enrol {
+            self.enrol(offline, provider, who, conv)?;
+            conv.idle(Duration::ZERO)?;
+        }
         if let Some(sessions) = &self.sessions {
             let now = SystemTime::now();
             match &who.tokens {
@@ -312,7 +519,7 @@ impl Broker {
                 None => sessions.record_untracked_sign_in(provider, &who.login, now),
             }
         }
-        Verdict::Success
+        Ok(Verdict::Success)
     }
 
     /// Serve one connection: `Begin`, the backend's prompts, one verdict.

@@ -10,3 +10,6 @@ domains = ["example.org"]
 allow = ["domain:example.org"]
 admin = ["user:alice@example.org"]
 offline_max_days = 30
+# Optional: after an online sign-in, set a local password that unlocks the
+# screen without the provider. Only "soft" (a software key) so far.
+# hsm_type = "soft"

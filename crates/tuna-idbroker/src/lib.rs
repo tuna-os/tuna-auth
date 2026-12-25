@@ -12,6 +12,7 @@ pub mod http;
 pub mod jwks;
 pub mod log;
 pub mod logind;
+pub mod offline;
 pub mod oidc;
 pub mod pam;
 pub mod registration;

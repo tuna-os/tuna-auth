@@ -173,3 +173,24 @@ fn a_secret_needs_a_client_id() {
     let err = one(&text).unwrap_err();
     assert!(err.contains("without client_id"), "{err}");
 }
+
+#[test]
+fn only_the_soft_hsm_type_is_accepted() {
+    let parse = |line: &str| {
+        let toml = format!(
+            "[[provider]]\nid = \"home\"\nkind = \"oidc\"\nissuer = \"https://idp.example/\"\n\
+             domains = [\"example.org\"]\nallow = [\"anyone\"]\n{line}"
+        );
+        tuna_idbroker::config::Config::from_sources([("t.toml", toml.as_str())])
+    };
+    assert_eq!(parse("").unwrap().providers[0].hsm_type, None);
+    let soft = parse("hsm_type = \"soft\"").unwrap();
+    assert_eq!(
+        soft.providers[0].hsm_type,
+        Some(tuna_auth_offline::HsmType::Soft)
+    );
+    for value in ["tpm", "Soft", "none", ""] {
+        let error = parse(&format!("hsm_type = \"{value}\"")).unwrap_err();
+        assert!(error.to_string().contains("hsm_type"), "{error}");
+    }
+}

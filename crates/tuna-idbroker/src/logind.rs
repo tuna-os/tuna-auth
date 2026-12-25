@@ -31,6 +31,8 @@ const MANAGER: &str = "org.freedesktop.login1.Manager";
 pub struct Session {
     pub id: String,
     pub user: String,
+    /// Empty for a session without a seat, such as one over SSH.
+    pub seat: String,
 }
 
 /// What is asked of logind.
@@ -80,7 +82,7 @@ impl Logind for SystemBus {
             .map_err(|e| e.to_string())?;
         Ok(listed
             .into_iter()
-            .map(|(id, _, user, _, _)| Session { id, user })
+            .map(|(id, _, user, seat, _)| Session { id, user, seat })
             .collect())
     }
 
@@ -95,6 +97,20 @@ impl Logind for SystemBus {
             }
             Err(e) => Err(e.to_string()),
         }
+    }
+}
+
+/// logind on the system bus, connected anew for each call.
+#[derive(Debug)]
+pub struct OnDemand;
+
+impl Logind for OnDemand {
+    fn sessions(&self) -> Result<Vec<Session>, String> {
+        SystemBus::connect()?.sessions()
+    }
+
+    fn lock(&self, id: &str) -> Result<(), String> {
+        SystemBus::connect()?.lock(id)
     }
 }
 
@@ -211,6 +227,7 @@ mod tests {
             let session = |id: &str, user: &str| Session {
                 id: id.into(),
                 user: user.into(),
+                seat: String::new(),
             };
             Ok(vec![
                 session("1", "alice@example.org"),
