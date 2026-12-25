@@ -19,9 +19,10 @@ use tuna_auth_offline::{HsmType, OfflineAuth};
 use tuna_auth_proto::{
     self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Secret, Verdict, caps,
 };
+use tuna_auth_session::IdpStatus;
 use tuna_idbroker::config::Config;
 use tuna_idbroker::http::Client;
-use tuna_idbroker::logind::{Logind, Session};
+use tuna_idbroker::logind::{Logind, Properties, Session};
 use tuna_idbroker::offline::Offline;
 use tuna_idbroker::pam::Broker;
 use tuna_idbroker::registration::Registrar;
@@ -205,6 +206,36 @@ impl Logind for Seat {
         }])
     }
 
+    fn properties(&self, _: &str) -> Result<Properties, String> {
+        Ok(properties("active", "user", "wayland"))
+    }
+
+    fn lock(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn properties(state: &str, class: &str, kind: &str) -> Properties {
+    Properties {
+        state: state.into(),
+        class: class.into(),
+        kind: kind.into(),
+    }
+}
+
+/// [`LOCKED`], but the session has these properties, or none that answer.
+struct Seated(Option<[&'static str; 3]>);
+
+impl Logind for Seated {
+    fn sessions(&self) -> Result<Vec<Session>, String> {
+        LOCKED.sessions()
+    }
+
+    fn properties(&self, _: &str) -> Result<Properties, String> {
+        let [state, class, kind] = self.0.ok_or("session gone")?;
+        Ok(properties(state, class, kind))
+    }
+
     fn lock(&self, _: &str) -> Result<(), String> {
         Ok(())
     }
@@ -238,7 +269,7 @@ const SOFT: &str = "allow = [\"anyone\"]\nhsm_type = \"soft\"\n";
 
 /// One transaction. `replies` answer the CustomJSON prompts in turn; when
 /// they run out the shim hangs up. `before_reply` runs before each answer.
-/// Gives the verdict and the prompts.
+/// Gives the verdict and the prompts, with error messages as `error: ...`.
 fn run(
     f: &Fixture,
     replies: &[&str],
@@ -260,15 +291,22 @@ fn run(
             let begin = ClientMsg::Begin(begin).encode().unwrap();
             proto::write_frame(&mut b, &begin).unwrap();
             let mut prompts = Vec::new();
+            let mut asked = 0;
             loop {
                 match BrokerMsg::decode(&proto::read_frame(&mut b).unwrap()).unwrap() {
                     BrokerMsg::Prompt(Prompt::CustomJson { json, .. }) => {
                         prompts.push(json);
-                        before_reply(prompts.len());
-                        let Some(reply) = replies.get(prompts.len() - 1) else {
+                        asked += 1;
+                        before_reply(asked);
+                        let Some(reply) = replies.get(asked - 1) else {
                             return (None, prompts);
                         };
                         let reply = ClientMsg::Reply(Reply::Json(Secret::from(*reply)));
+                        proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+                    }
+                    BrokerMsg::Prompt(Prompt::Error(text)) => {
+                        prompts.push(format!("error: {text}"));
+                        let reply = ClientMsg::Reply(Reply::None);
                         proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
                     }
                     BrokerMsg::Verdict(v) => return (Some(v), prompts),
@@ -343,7 +381,11 @@ fn a_skipped_enrolment_still_logs_in() {
         let greeter = fixture(&idp, &dir, SOFT, AWAY);
         let (verdict, prompts) = talk(&greeter, &replies);
         assert_eq!(verdict, Some(Verdict::Success));
-        assert_eq!(prompts.len(), replies.len());
+        // Whoever did not skip on purpose is told that nothing was set.
+        let skipped = replies.last() == Some(&empty.as_str());
+        let told = prompts.iter().filter(|p| p.starts_with("error: ")).count();
+        assert_eq!(told, usize::from(!skipped), "{prompts:?}");
+        assert_eq!(prompts.len(), replies.len() + told);
         assert!(greeter.sessions.user(USER).is_some());
         assert!(!dir.auth().enrolled(dir.uid()).unwrap().password);
         // Nobody is stranded at the lock screen.
@@ -497,5 +539,114 @@ fn damaged_state_authenticates_nobody() {
         let locked = fixture(&idp, &dir, SOFT, LOCKED);
         let got = talk(&locked, &[&password(PW)]);
         assert_eq!(got, (Some(Verdict::AuthInfoUnavail), vec![]), "{damaged}");
+    }
+}
+
+#[test]
+fn only_a_graphical_session_that_is_not_closing_is_a_lock_screen() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let mut f = fixture(&idp, &dir, SOFT, AWAY);
+    for other in [
+        // Logged out, with a process left behind.
+        Some(["closing", "user", "wayland"]),
+        Some(["active", "greeter", "wayland"]),
+        Some(["active", "manager", "unspecified"]),
+        // A console login: nothing there to unlock.
+        Some(["active", "user", "tty"]),
+        None,
+    ] {
+        f.broker.logind = Box::new(Seated(other));
+        let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success), "{other:?}");
+        assert!(prompts[0].contains("eidp"), "{other:?}");
+    }
+    for locked in [["online", "user", "x11"], ["active", "user", "wayland"]] {
+        f.broker.logind = Box::new(Seated(Some(locked)));
+        let (verdict, prompts) = talk(&f, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success), "{locked:?}");
+        assert!(!prompts[0].contains("eidp"), "{locked:?}");
+    }
+}
+
+#[test]
+fn a_short_password_is_asked_for_again() {
+    let (idp, dir) = (idp(), Dir::new());
+    let greeter = fixture(&idp, &dir, SOFT, AWAY);
+    let (short, pw) = (password("seven77"), password(PW));
+    let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &short, &pw, &pw]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert!(prompts[1].contains("8 characters"), "{}", prompts[1]);
+    assert!(prompts[2].contains("Too short"), "{}", prompts[2]);
+    assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+}
+
+#[test]
+fn short_passwords_alone_enrol_nothing() {
+    let (idp, dir) = (idp(), Dir::new());
+    let greeter = fixture(&idp, &dir, SOFT, AWAY);
+    // Seven characters in more than eight bytes.
+    let (one, wide) = (
+        password("a"),
+        password("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+    );
+    let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &one, &wide, &one]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert!(
+        prompts.last().unwrap().starts_with("error: "),
+        "{prompts:?}"
+    );
+    assert_eq!(prompts.len(), 5);
+    assert!(!dir.auth().enrolled(dir.uid()).unwrap().password);
+}
+
+/// A second sign-in, whose enrolment is open while the first one's refresh
+/// grant turns out to be dead.
+fn refused_refresh_during_enrolment(idp: &Idp, dir: &Dir, replies: &[&str]) -> Fixture {
+    let f = fixture(idp, dir, SOFT, AWAY);
+    talk(&f, &[PICK_EIDP, &password("")]);
+    let sessions = f.sessions.clone();
+    let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+    run(&f, replies, |prompt| {
+        if prompt == 2 {
+            idp.disabled.store(true, Ordering::SeqCst);
+            sessions.tick(later);
+        }
+    });
+    f
+}
+
+#[test]
+fn an_old_refresh_grant_does_not_discard_the_new_password() {
+    let (idp, dir) = (idp(), Dir::new());
+    let pw = password(PW);
+    let f = refused_refresh_during_enrolment(&idp, &dir, &[PICK_EIDP, &pw, &pw]);
+    assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+    assert_eq!(f.sessions.user(USER).unwrap().status, IdpStatus::Active);
+}
+
+/// Without a new session, the refusal still stands.
+#[test]
+fn a_refused_refresh_counts_once_an_enrolment_is_given_up() {
+    let (idp, dir) = (idp(), Dir::new());
+    let pw = password(PW);
+    let f = refused_refresh_during_enrolment(&idp, &dir, &[PICK_EIDP, &pw]);
+    assert_eq!(f.sessions.user(USER).unwrap().status, IdpStatus::Disabled);
+    assert!(!dir.record().exists());
+}
+
+#[test]
+fn removing_a_user_removes_the_local_password() {
+    for restarted in [false, true] {
+        let (idp, dir) = (idp(), Dir::new());
+        let mut f = fixture(&idp, &dir, SOFT, AWAY);
+        let pw = password(PW);
+        talk(&f, &[PICK_EIDP, &pw, &pw]);
+        if restarted {
+            f = fixture(&idp, &dir, SOFT, AWAY);
+        }
+        f.sessions
+            .remove_user("Alice@Example.org", SystemTime::now());
+        assert!(!dir.record().exists(), "restarted: {restarted}");
     }
 }

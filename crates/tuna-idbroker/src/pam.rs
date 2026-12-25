@@ -31,6 +31,11 @@ use crate::session::{Sessions, SignIn};
 /// under it keeps "too many prompts" a shim-side protocol error only.
 pub const MAX_PROMPTS: usize = 48;
 
+/// The shortest local password, in characters (NIST SP 800-63B §5.1.1).
+pub const MIN_PASSWORD_CHARS: usize = 8;
+/// How often a password that is too short is asked for before giving up.
+const PASSWORD_ATTEMPTS: usize = 3;
+
 /// Only root may speak to the PAM socket. The socket's mode already says
 /// so; this is the second check, on the connected peer's credentials.
 pub fn peer_allowed(uid: u32) -> bool {
@@ -230,7 +235,8 @@ fn ask_json(conv: &mut Conversation<'_>, json: String) -> io::Result<Option<prot
     })
 }
 
-/// Ask for a new password. `None` if it is empty or the answer is unusable.
+/// Ask for a new password, which may be empty. `None` if the answer is
+/// unusable.
 fn ask_password(conv: &mut Conversation<'_>, text: &str) -> io::Result<Option<proto::Secret>> {
     let json = build_request(&[Mechanism::Password {
         name: "Local password".into(),
@@ -245,9 +251,37 @@ fn ask_password(conv: &mut Conversation<'_>, text: &str) -> io::Result<Option<pr
         .filter(|r| r.status == "Ok")
         .and_then(|r| r.answer);
     Ok(match answer {
-        Some(Answer::Password(p)) if !p.expose().is_empty() => Some(p),
+        Some(Answer::Password(p)) => Some(p),
         _ => None,
     })
+}
+
+/// Have the person choose a local password, typed twice. Empty skips; any
+/// other way of ending without one is said, so that nobody thinks it is set.
+fn set_password(conv: &mut Conversation<'_>, store: impl FnOnce(&[u8]) -> bool) -> io::Result<()> {
+    let min = MIN_PASSWORD_CHARS;
+    let mut text = format!(
+        "Set a local password of at least {min} characters to unlock this screen (empty to skip)"
+    );
+    for _ in 0..PASSWORD_ATTEMPTS {
+        let Some(first) = ask_password(conv, &text)? else {
+            break;
+        };
+        if first.expose().is_empty() {
+            return Ok(());
+        }
+        let chars = std::str::from_utf8(first.expose()).map_or(0, |p| p.chars().count());
+        if chars < min {
+            text = format!("Too short: use at least {min} characters (empty to skip)");
+            continue;
+        }
+        let second = ask_password(conv, "Type the new local password again")?;
+        if second.is_some_and(|s| s.expose() == first.expose()) && store(first.expose()) {
+            return Ok(());
+        }
+        break;
+    }
+    conv.error("No local password was set.")
 }
 
 /// The first frame of a connection, which must be `Begin`.
@@ -358,10 +392,27 @@ impl Broker {
                 let user = begin.user.to_lowercase();
                 sessions
                     .iter()
-                    .any(|s| !s.seat.is_empty() && s.user.to_lowercase() == user)
+                    .filter(|s| !s.seat.is_empty() && s.user.to_lowercase() == user)
+                    .any(|s| self.has_screen(&s.id))
             }
             Err(e) => {
                 log::warn(&format!("cannot list sessions, assuming a login: {e}"));
+                false
+            }
+        }
+    }
+
+    /// Whether a session has a screen to unlock: not a console login, nor
+    /// one that was logged out and only has processes left.
+    fn has_screen(&self, id: &str) -> bool {
+        match self.logind.properties(id) {
+            Ok(p) => {
+                matches!(p.state.as_str(), "online" | "active")
+                    && p.class == "user"
+                    && matches!(p.kind.as_str(), "wayland" | "x11")
+            }
+            Err(e) => {
+                log::warn(&format!("cannot inspect session {id:?}: {e}"));
                 false
             }
         }
@@ -467,22 +518,11 @@ impl Broker {
                 return Ok(());
             }
         }
-        let Some(first) = ask_password(
-            conv,
-            "Set a local password to unlock this screen (empty to skip)",
-        )?
-        else {
-            return Ok(());
-        };
-        let Some(second) = ask_password(conv, "Type the new local password again")? else {
-            return Ok(());
-        };
-        if first.expose() == second.expose()
-            && let Err(e) = auth.enroll_password(uid, first.expose())
-        {
-            failed(&e);
-        }
-        Ok(())
+        set_password(conv, |password| {
+            auth.enroll_password(uid, password)
+                .map_err(|e| failed(&e))
+                .is_ok()
+        })
     }
 
     /// The provider's rules, applied to a verified identity at every login.
@@ -505,6 +545,10 @@ impl Broker {
         conv.idle(Duration::ZERO)?;
         let admin = provider.is_admin(&who.login, &who.claims, owner);
         self.admissions.admitted(&who.login, admin);
+        // Until the new session is recorded, or given up.
+        let _hold = enrol
+            .and(self.sessions.as_ref())
+            .map(|sessions| sessions.hold(&who.login));
         if let Some(offline) = enrol {
             self.enrol(offline, provider, who, conv)?;
             conv.idle(Duration::ZERO)?;

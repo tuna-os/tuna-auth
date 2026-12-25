@@ -147,6 +147,23 @@ impl Offline {
         self.update(provider, login, |uid| self.auth.invalidate(uid));
     }
 
+    /// The account is gone: drop its local password, at whichever provider.
+    pub fn remove(&self, login: &str) {
+        let uid = {
+            let _uids = self.uids();
+            self.load()
+                .map(|mut logins| logins.remove(&login.to_lowercase()))
+        };
+        let done = match uid {
+            Ok(Some((_, uid))) => self.auth.invalidate(uid).map_err(|e| e.to_string()),
+            Ok(None) => Ok(()),
+            Err(e) => Err(e.to_string()),
+        };
+        if let Err(e) = done {
+            log::warn(&format!("offline record of removed {login:?}: {e}"));
+        }
+    }
+
     fn update<E: std::fmt::Display>(
         &self,
         provider: &Provider,

@@ -140,11 +140,17 @@ stops enrolment until an administrator removes it.
 
 - **Enrolment** happens only after an online sign-in at the greeter that the
   provider's rules admit, when no password is enrolled. The broker asks for a
-  local password twice. An empty, unequal or unreadable answer skips it, and the
-  login still succeeds. No PIN is asked for.
+  local password of at least 8 characters, twice. A shorter one is asked for
+  again, up to three times. An empty answer skips it. An unequal or unreadable
+  answer, or a failure to store it, ends it too, and the person is told that no
+  password was set. The login succeeds in every case. No PIN is asked for.
+  While this is open, a refused refresh of an earlier sign-in leaves the record
+  alone; if the new sign-in is then not recorded, the record is removed.
 - **Unlock detection:** the service is `gdm-switchable-auth` and logind lists a
-  session of that login with a seat. If logind cannot be asked, the request is
-  treated as a login, and the failure is logged.
+  session of that login with a seat, of class `user`, type `wayland` or `x11`,
+  and state `active` or `online`. A console login, or a logged-out session that
+  is `closing` because processes are left, is not a lock screen. If logind
+  cannot be asked, the request is treated as a login, and the failure is logged.
 - **At an unlock** with an enrolled password, only that password is offered and
   nothing is sent over the network. The broker passes `Unreachable` to the
   policy, so that the cached password counts for `offline_max_days`: `Active`
@@ -153,7 +159,9 @@ stops enrolment until an administrator removes it.
 - **With nothing enrolled**, the lock screen keeps offering web login, so that
   nobody is stranded.
 - **Keeping it current:** a successful token refresh counts as an online check.
-  A refused refresh grant, a removed account, or an online sign-in that the
+  A refused refresh grant, removing the account from the broker
+  (`Sessions::remove_user`, which nothing in the daemon calls yet; no provider
+  report of a removal is read either), or an online sign-in that the
   broker answers with `PermDenied` removes that login's local password. That
   covers a login the provider's rules here refuse, an ID token without a
   verified email, and a device grant answered `access_denied`, also when the

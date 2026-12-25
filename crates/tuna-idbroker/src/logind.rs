@@ -7,13 +7,14 @@
 //!
 //! The broker's user needs the polkit rule in `dist/polkit-1`.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeSet, HashMap};
 use std::io;
 use std::panic::{self, AssertUnwindSafe};
 use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
+use zbus::OwnedVariant;
 use zbus::{Connection, OwnedObjectPath, block_on};
 use zruntime::SharedRuntime;
 
@@ -35,9 +36,21 @@ pub struct Session {
     pub seat: String,
 }
 
+/// What `ListSessions` does not tell about a session.
+#[derive(Debug)]
+pub struct Properties {
+    /// `online`, `active` or `closing`.
+    pub state: String,
+    /// `user`, `greeter`, `manager` and so on.
+    pub class: String,
+    /// The `Type` property: `wayland`, `x11`, `tty` and so on.
+    pub kind: String,
+}
+
 /// What is asked of logind.
 pub trait Logind {
     fn sessions(&self) -> Result<Vec<Session>, String>;
+    fn properties(&self, id: &str) -> Result<Properties, String>;
     fn lock(&self, id: &str) -> Result<(), String>;
 }
 
@@ -86,6 +99,32 @@ impl Logind for SystemBus {
             .collect())
     }
 
+    fn properties(&self, id: &str) -> Result<Properties, String> {
+        let path: OwnedObjectPath = self
+            .call("GetSession", &id)
+            .and_then(|reply| reply.body().deserialize())
+            .map_err(|e| e.to_string())?;
+        let mut all: HashMap<String, OwnedVariant> = block_on(self.0.call_method(
+            Some(LOGIND),
+            path.as_str(),
+            Some("org.freedesktop.DBus.Properties"),
+            "GetAll",
+            &"org.freedesktop.login1.Session",
+        ))
+        .and_then(|reply| reply.body().deserialize())
+        .map_err(|e| e.to_string())?;
+        let mut text = |name: &str| {
+            all.remove(name)
+                .and_then(|value| String::try_from(value).ok())
+                .ok_or_else(|| format!("session without {name}"))
+        };
+        Ok(Properties {
+            state: text("State")?,
+            class: text("Class")?,
+            kind: text("Type")?,
+        })
+    }
+
     fn lock(&self, id: &str) -> Result<(), String> {
         match self.call("LockSession", &id) {
             Ok(_) => Ok(()),
@@ -107,6 +146,10 @@ pub struct OnDemand;
 impl Logind for OnDemand {
     fn sessions(&self) -> Result<Vec<Session>, String> {
         SystemBus::connect()?.sessions()
+    }
+
+    fn properties(&self, id: &str) -> Result<Properties, String> {
+        SystemBus::connect()?.properties(id)
     }
 
     fn lock(&self, id: &str) -> Result<(), String> {
@@ -237,6 +280,10 @@ mod tests {
                 session("4", "carol"),
                 session("5", "alice@example.org.evil"),
             ])
+        }
+
+        fn properties(&self, _: &str) -> Result<Properties, String> {
+            Err("locking asks for none".into())
         }
 
         fn lock(&self, id: &str) -> Result<(), String> {

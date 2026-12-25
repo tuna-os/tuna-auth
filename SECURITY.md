@@ -241,14 +241,14 @@ For each reviewer in the gate above. Each item names where to look.
       policy, the lockout and the sealer to the stored record.
 - [ ] Local-password enrolment (`crates/tuna-idbroker/src/pam.rs`): only after
       an admitted online sign-in at the greeter; whoever completes that sign-in
-      chooses the password. Every online sign-in answered `PermDenied` removes it,
+      chooses the password, of at least 8 characters. Every online sign-in answered `PermDenied` removes it,
       so anyone at the greeter who can approve or deny a device code with an
       account of their own can remove another login's. No sign-in replaces a
       forgotten one. The login index and UIDs
       (`crates/tuna-idbroker/src/offline.rs`).
 - [ ] Unlock detection: `gdm-switchable-auth` and a logind session of that
-      login with a seat. A failed lookup is treated as a login, which offers web
-      login. A greeter request for a user who already has a seated session
+      login with a seat, class `user`, type `wayland` or `x11`, not `closing`. A failed lookup is treated as a login, which offers web
+      login. A greeter request for a user who already has such a session
       counts as an unlock.
 - [ ] `Unreachable` at unlock: the provider is not asked, so an account
       disabled there unlocks until a refresh notices, or until
