@@ -14,10 +14,8 @@ use std::sync::{Arc, Condvar, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::Duration;
 
-use async_io::Timer;
-use futures_lite::FutureExt;
-use zbus::blocking::Connection;
-use zbus::zvariant::OwnedObjectPath;
+use zbus::{Connection, OwnedObjectPath, block_on};
+use zruntime::SharedRuntime;
 
 use crate::log;
 use crate::session::ScreenLock;
@@ -47,18 +45,28 @@ pub struct SystemBus(Connection);
 
 impl SystemBus {
     pub fn connect() -> Result<Self, String> {
-        let connect = async {
-            zbus::connection::Builder::system()?
-                .method_timeout(TIMEOUT)
-                .build()
+        let connect = zbus::connection::Builder::system()
+            .method_timeout(TIMEOUT)
+            .build();
+        block_on(async {
+            SharedRuntime::current()?
+                .timeout(TIMEOUT, connect)
                 .await
-        };
-        let too_slow = async {
-            Timer::after(TIMEOUT).await;
-            Err(io::Error::from(io::ErrorKind::TimedOut).into())
-        };
-        let connection = zbus::block_on(connect.or(too_slow)).map_err(|e| e.to_string())?;
-        Ok(SystemBus(connection.into()))
+                .map_err(io::Error::from)?
+        })
+        .map(SystemBus)
+        .map_err(|e| e.to_string())
+    }
+
+    /// Call a method of logind's manager, and wait for the reply.
+    fn call<B>(&self, method: &str, body: &B) -> zbus::Result<zbus::Message>
+    where
+        B: serde::Serialize + zbus::DynamicType,
+    {
+        block_on(
+            self.0
+                .call_method(Some(LOGIND), PATH, Some(MANAGER), method, body),
+        )
     }
 }
 
@@ -67,8 +75,7 @@ impl Logind for SystemBus {
         // Id, UID, user name, seat and object path.
         type Listed = Vec<(String, u32, String, String, OwnedObjectPath)>;
         let listed: Listed = self
-            .0
-            .call_method(Some(LOGIND), PATH, Some(MANAGER), "ListSessions", &())
+            .call("ListSessions", &())
             .and_then(|reply| reply.body().deserialize())
             .map_err(|e| e.to_string())?;
         Ok(listed
@@ -78,10 +85,7 @@ impl Logind for SystemBus {
     }
 
     fn lock(&self, id: &str) -> Result<(), String> {
-        match self
-            .0
-            .call_method(Some(LOGIND), PATH, Some(MANAGER), "LockSession", &id)
-        {
+        match self.call("LockSession", &id) {
             Ok(_) => Ok(()),
             // A session without a screen, such as that of `user@.service`.
             Err(zbus::Error::MethodError(name, _, _))

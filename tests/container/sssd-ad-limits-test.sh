@@ -13,7 +13,7 @@ unset GITHUB_ACTIONS
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/target/debug/examples"
-touch "$tmp/target/debug/libpam_tuna.so" "$tmp/target/debug/tuna-idbroker" "$tmp/target/debug/examples/scripted_broker"
+touch "$tmp/target/debug/libpam_tuna.so" "$tmp/target/debug/tuna-idbroker" "$tmp/target/debug/examples/scripted_broker" "$tmp/target/debug/examples/lock_session"
 printf '#!/usr/bin/bash\n' >"$tmp/bin/cargo"
 cat >"$tmp/bin/podman" <<'STUB'
 #!/usr/bin/bash
@@ -148,7 +148,7 @@ refused() { # NAME MESSAGE CLIENT KVM: before anything is built or started
 # would: the files are the ones named by its -serial options.
 mkdir -p "$tmp/vm-bin" "$tmp/t/dist"
 cp tests/container/sssd-vm.sh "$tmp/t/" || exit 1
-touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,sssd-vm-guest.sh,console-login.py,gdm-keyboard.py,admin.pw,aduser.pw,ipauser.pw,ipadenied.pw,client.keytab,ca.crt}
+touch "$tmp/t/"{pam_tuna.so,tuna-idbroker,lock_session,sssd-vm-guest.sh,console-login.py,gdm-keyboard.py,admin.pw,aduser.pw,ipauser.pw,ipadenied.pw,client.keytab,ca.crt}
 for tool in dnf qemu-img; do printf '#!/usr/bin/bash\n' >"$tmp/vm-bin/$tool"; done
 # shellcheck disable=SC2016 # for the stub to expand
 printf '#!/usr/bin/bash\necho image >"${@: -2:1}"\n' >"$tmp/vm-bin/curl"

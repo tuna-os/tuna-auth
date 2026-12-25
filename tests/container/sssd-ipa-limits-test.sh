@@ -13,7 +13,7 @@ unset GITHUB_ACTIONS
 tmp=$(mktemp -d)
 trap 'rm -rf "$tmp"' EXIT
 mkdir -p "$tmp/bin" "$tmp/target/debug/examples"
-touch "$tmp/target/debug/libpam_tuna.so" "$tmp/target/debug/tuna-idbroker" "$tmp/target/debug/examples/scripted_broker"
+touch "$tmp/target/debug/libpam_tuna.so" "$tmp/target/debug/tuna-idbroker" "$tmp/target/debug/examples/scripted_broker" "$tmp/target/debug/examples/lock_session"
 printf '#!/usr/bin/bash\n' >"$tmp/bin/cargo"
 cat >"$tmp/bin/podman" <<'STUB'
 #!/usr/bin/bash
