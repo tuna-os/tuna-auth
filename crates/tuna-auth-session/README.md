@@ -30,6 +30,10 @@ dependencies. The caller injects time (`SystemTime`).
    `offline_max_days` since the last successful online check (the boundary
    itself is allowed). `force_access_check_with_provider` refuses offline
    login. A user last seen as disabled is never allowed offline.
+3. The same `offline_max_days` limit applies while the IdP is reachable: errors
+   from it are not a successful check, so they do not extend the limit. The
+   broker refreshes before the limit is reached, and a later successful refresh
+   starts it again.
 
 A removed user yields `RevokeAndForget`; the broker then forgets the user and
 does the RFC 7009 revocation.

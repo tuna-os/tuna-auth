@@ -152,12 +152,18 @@ pub struct Input {
 
 /// Decides what to do for a user. Disabled users are never allowed, online or
 /// offline; a refresh tick turns any refusal into `LockSession`.
+///
+/// `offline_max_days` also limits an online state: a provider that can be
+/// reached but only answers with errors has not verified the user.
 pub fn decide(i: &Input) -> Decision {
     let denial = match i.status {
         IdpStatus::Removed => return Decision::RevokeAndForget,
         IdpStatus::Disabled => DenyReason::UserDisabled,
         IdpStatus::Active => match i.state {
-            State::Online => return Decision::Allow,
+            State::Online => match i.last_verified_online.map(|_| age_check(i)) {
+                None | Some(Ok(())) => return Decision::Allow,
+                Some(Err(r)) => r,
+            },
             State::Offline { .. } | State::CheckingOnline => match offline_check(i) {
                 Ok(()) => return Decision::AllowOffline,
                 Err(r) => r,
@@ -174,6 +180,11 @@ fn offline_check(i: &Input) -> Result<(), DenyReason> {
     if i.force_access_check_with_provider {
         return Err(DenyReason::ProviderCheckRequired);
     }
+    age_check(i)
+}
+
+/// Whether the last successful online check is recent enough.
+fn age_check(i: &Input) -> Result<(), DenyReason> {
     let last = i.last_verified_online.ok_or(DenyReason::NeverVerified)?;
     let age = i
         .now
@@ -326,6 +337,22 @@ mod tests {
         assert_eq!(decide(&i), Decision::Deny(DenyReason::OfflineExpired));
         i.event = Event::RefreshTick;
         assert_eq!(decide(&i), Decision::LockSession);
+    }
+
+    /// A provider that answers only with errors leaves the broker online.
+    #[test]
+    fn offline_max_days_boundary_applies_online_too() {
+        let mut i = input(State::Online, IdpStatus::Active, Event::Login);
+        let max = 7 * 86_400;
+        i.now = t(1_000_000 + max);
+        assert_eq!(decide(&i), Decision::Allow);
+        i.now = t(1_000_000 + max + 1);
+        assert_eq!(decide(&i), Decision::Deny(DenyReason::OfflineExpired));
+        i.event = Event::RefreshTick;
+        assert_eq!(decide(&i), Decision::LockSession);
+        // A later successful check starts the limit again.
+        i.last_verified_online = Some(i.now);
+        assert_eq!(decide(&i), Decision::Allow);
     }
 
     #[test]

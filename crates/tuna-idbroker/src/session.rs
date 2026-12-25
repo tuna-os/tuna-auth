@@ -100,14 +100,23 @@ struct Entry {
 }
 
 impl Entry {
-    /// Whether the access token is to be refreshed now.
+    /// Whether to refresh now: the access token is about to expire, or the
+    /// last successful check is about to pass `offline_max_days`.
     fn is_due(&self, now: SystemTime) -> bool {
         self.status == IdpStatus::Active
             && self.retry_at <= now
-            && !matches!(
+            && (!matches!(
                 token_schedule(self.expires_at, now, REFRESH_SKEW),
                 TokenRefresh::At(_)
-            )
+            ) || self.verification_is_due(now))
+    }
+
+    fn verification_is_due(&self, now: SystemTime) -> bool {
+        let days = u64::from(self.provider.offline_max_days);
+        let limit = Duration::from_secs(days * 24 * 60 * 60);
+        // A check from the future of `now` is not trusted either.
+        now.duration_since(self.last_verified_online)
+            .map_or(true, |age| age >= limit.saturating_sub(REFRESH_SKEW))
     }
 }
 

@@ -326,6 +326,46 @@ fn other_errors_leave_the_user_unchanged() {
 }
 
 #[test]
+fn errors_do_not_extend_offline_max_days_and_a_refresh_recovers() {
+    let (idp, dir) = (Idp::new(), Dir::new("errors"));
+    let (s, locks) = sessions(&dir);
+    sign_in(&s, &public(&idp.base));
+    for _ in 0..3 {
+        idp.token(401, error("invalid_client"));
+    }
+    s.tick(t(100));
+    // The default limit is 30 days; the boundary itself is allowed.
+    s.tick(t(30 * DAY));
+    assert_eq!(locked(&locks), 0);
+    s.tick(t(30 * DAY + 1));
+    assert_eq!(s.connectivity("home"), State::Online);
+    assert_eq!(locked(&locks), 1);
+
+    // The errors stop.
+    idp.answers.lock().unwrap().token.clear();
+    s.tick(t(31 * DAY));
+    assert_eq!(s.user(USER).unwrap().last_verified_online, t(31 * DAY));
+    assert_eq!(locked(&locks), 1);
+}
+
+#[test]
+fn a_long_lived_access_token_is_refreshed_before_offline_max_days() {
+    let (idp, dir) = (Idp::new(), Dir::new("long"));
+    let (s, locks) = sessions(&dir);
+    let sign_in = SignIn {
+        login: USER.into(),
+        refresh_token: Zeroizing::new(RT1.into()),
+        expires_at: Some(t(90 * DAY)),
+    };
+    s.record_sign_in(&public(&idp.base), sign_in, t(0));
+    s.tick(t(30 * DAY - 61));
+    assert!(idp.posts("/token").is_empty());
+    s.tick(t(30 * DAY - 60));
+    assert_eq!(idp.posts("/token").len(), 1);
+    assert_eq!(locked(&locks), 0);
+}
+
+#[test]
 fn an_error_is_not_retried_at_once() {
     let (idp, dir) = (Idp::new(), Dir::new("pace"));
     let (s, _) = sessions(&dir);
