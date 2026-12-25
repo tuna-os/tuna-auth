@@ -13,13 +13,14 @@ NAME="tuna-auth-sd-$$"
 
 cargo build -p pam_tuna --lib
 cargo build -p tuna-idbroker --bins
+cargo build -p tuna-idfido --bins
 "$ENGINE" build -q -t "$IMAGE" -f tests/container/Containerfile.systemd tests/container >/dev/null
 
 work=$(mktemp -d)
 cleanup() { "$ENGINE" rm -f -t 2 "$NAME" >/dev/null 2>&1 || true; rm -rf "$work"; }
 trap cleanup EXIT
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
-cp "$TARGET/debug/tuna-idbroker" "$work/"
+cp "$TARGET/debug/tuna-idbroker" "$TARGET/debug/tuna-idfido" "$work/"
 cp -r dist "$work/dist"
 cp tests/container/systemd-inner.sh "$work/"
 
