@@ -857,3 +857,341 @@ mod tpm {
         assert!(!dir.0.join("offline-tpm/soft.key").exists());
     }
 }
+
+/// Passkey unlock against the real `tuna-idfido` server with a fake key, which
+/// signs in software.
+mod passkey {
+    use std::os::unix::net::UnixListener;
+
+    use ring::digest::{SHA256, digest};
+    use tuna_auth_conversation::{
+        PASSKEY_BLOCKED_MESSAGE, PASSKEY_FLOOR_MESSAGE, PASSKEY_MULTIPLE_KEYS_MESSAGE,
+    };
+    use tuna_auth_passkey::{Credential, PublicKey, RP_ID};
+    use tuna_idfido::{Assertion, Backend, Failure, Key};
+
+    use super::*;
+
+    const PIN: &str = "1234";
+    const ID: [u8; 32] = [0xc1; 32];
+    const ON: &str = "allow = [\"anyone\"]\nhsm_type = \"soft\"\noffline_passkey = true\n";
+
+    #[derive(Default)]
+    struct State {
+        /// `pinRetries` at the probe, and from then on.
+        retries: (u8, u8),
+        keys: usize,
+        counter: u32,
+        /// Sign with a key that is not the enrolled one.
+        forge: bool,
+        /// Wait for a touch that never comes.
+        no_touch: bool,
+        asked_retries: AtomicUsize,
+        connections: AtomicUsize,
+        cancelled: AtomicBool,
+        /// `clientDataHash` of every PIN tried.
+        tried: Mutex<Vec<[u8; 32]>>,
+    }
+
+    struct FakeKey {
+        state: State,
+        pair: Ed25519KeyPair,
+        other: Ed25519KeyPair,
+    }
+
+    fn pair() -> Ed25519KeyPair {
+        let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+        Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap()
+    }
+
+    impl Key for FakeKey {
+        fn connected(&self) -> Result<usize, Failure> {
+            Ok(self.state.keys)
+        }
+        fn pin_set(&self) -> Result<bool, Failure> {
+            Ok(true)
+        }
+        fn pin_retries(&self) -> Result<u8, Failure> {
+            let (first, then) = self.state.retries;
+            let asked = self.state.asked_retries.fetch_add(1, Ordering::SeqCst);
+            Ok(if asked == 0 { first } else { then })
+        }
+        fn has_credential(&self, id: &[u8]) -> Result<bool, Failure> {
+            Ok(id == ID)
+        }
+        fn make_credential(&self, _: &Secret, _: &[u8], _: &[u8; 32]) -> Result<Vec<u8>, Failure> {
+            Err(Failure::Other)
+        }
+        fn get_assertion(
+            &self,
+            pin: &Secret,
+            id: &[u8],
+            hash: &[u8; 32],
+        ) -> Result<Assertion, Failure> {
+            self.state.tried.lock().unwrap().push(*hash);
+            if pin.expose() != PIN.as_bytes() {
+                return Err(Failure::WrongPin);
+            }
+            if self.state.no_touch {
+                for _ in 0..1000 {
+                    if self.state.cancelled.load(Ordering::SeqCst) {
+                        return Err(Failure::Cancelled);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                return Err(Failure::TouchTimeout);
+            }
+            let mut data = digest(&SHA256, RP_ID.as_bytes()).as_ref().to_vec();
+            data.push(0x05);
+            data.extend_from_slice(&self.state.counter.to_be_bytes());
+            let pair = if self.state.forge {
+                &self.other
+            } else {
+                &self.pair
+            };
+            let signature = pair.sign(&[&data[..], hash].concat()).as_ref().to_vec();
+            Ok(Assertion {
+                credential_id: id.to_vec(),
+                authenticator_data: data,
+                signature,
+            })
+        }
+        fn cancel(&self) {
+            self.state.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    struct Helper {
+        key: Arc<FakeKey>,
+        socket: PathBuf,
+        _dir: Dir,
+    }
+
+    impl Helper {
+        fn new(change: impl FnOnce(&mut State)) -> Self {
+            let mut state = State {
+                retries: (8, 8),
+                keys: 1,
+                counter: 6,
+                ..State::default()
+            };
+            change(&mut state);
+            let key = Arc::new(FakeKey {
+                state,
+                pair: pair(),
+                other: pair(),
+            });
+            // A short path: a socket's is limited to 107 bytes.
+            static NEXT: AtomicUsize = AtomicUsize::new(0);
+            let n = NEXT.fetch_add(1, Ordering::SeqCst);
+            let dir = Dir(std::env::temp_dir().join(format!("pk-{}-{n}", std::process::id())));
+            fs::create_dir(&dir.0).unwrap();
+            let socket = dir.0.join("socket");
+            let listener = UnixListener::bind(&socket).unwrap();
+            let lock = dir.0.join("lock");
+            let served = key.clone();
+            thread::spawn(move || {
+                let me = rustix::process::geteuid().as_raw();
+                for stream in listener.incoming() {
+                    served.state.connections.fetch_add(1, Ordering::SeqCst);
+                    let backend = Backend {
+                        key: &*served,
+                        lock: &lock,
+                    };
+                    let _ = tuna_idfido::serve(stream.unwrap(), me, Some(backend));
+                }
+            });
+            Helper {
+                key,
+                socket,
+                _dir: dir,
+            }
+        }
+
+        fn tried(&self) -> usize {
+            self.key.state.tried.lock().unwrap().len()
+        }
+
+        /// A password, and this key's passkey with counter 5.
+        fn enrol(&self, idp: &Idp, dir: &Dir) {
+            enrol(idp, dir);
+            let public = self.key.pair.public_key().as_ref().try_into().unwrap();
+            let credential = Credential {
+                id: ID.to_vec(),
+                public_key: PublicKey::EdDsa(public),
+                counter: 5,
+            };
+            dir.auth().enroll_passkey(dir.uid(), &credential).unwrap();
+        }
+
+        fn locked(&self, idp: &Idp, dir: &Dir, extra: &str) -> Fixture {
+            let mut f = fixture(idp, dir, extra, LOCKED);
+            f.broker.idfido_socket = self.socket.clone();
+            f
+        }
+    }
+
+    fn pin(pin: &str) -> String {
+        json!({"authSelection": {"status": "Ok",
+            "passkey": {"pin": pin, "kerberos": false, "cryptoChallenge": ""}}})
+        .to_string()
+    }
+
+    /// One unlock with the key's `typed` PIN, against a helper set up by
+    /// `change`.
+    fn unlock(
+        change: impl FnOnce(&mut State),
+        typed: &str,
+    ) -> (Option<Verdict>, Vec<String>, Helper) {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(change);
+        helper.enrol(&idp, &dir);
+        let locked = helper.locked(&idp, &dir, ON);
+        let (verdict, prompts) = talk(&locked, &[&pin(typed)]);
+        (verdict, prompts, helper)
+    }
+
+    #[test]
+    fn a_passkey_unlocks_without_the_provider_and_the_challenge_is_fresh() {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|_| {});
+        helper.enrol(&idp, &dir);
+        let asked = idp.requests.lock().unwrap().len();
+        let locked = helper.locked(&idp, &dir, ON);
+        let (verdict, prompts) = talk(&locked, &[&pin(PIN)]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("passkey"), "{}", prompts[0]);
+        // The new counter was stored: the same one is refused.
+        let (verdict, _) = talk(&locked, &[&pin(PIN)]);
+        assert_eq!(verdict, Some(Verdict::AuthErr));
+        let tried = helper.key.state.tried.lock().unwrap().clone();
+        assert_eq!(tried.len(), 2);
+        assert_ne!(tried[0], tried[1]);
+        assert_eq!(idp.requests.lock().unwrap().len(), asked);
+        let (verdict, _) = talk(&locked, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success));
+    }
+
+    #[test]
+    fn a_wrong_pin_counts_in_the_limiter() {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|_| {});
+        helper.enrol(&idp, &dir);
+        let locked = helper.locked(&idp, &dir, ON);
+        let mut tried = 0;
+        for _ in 0..8 {
+            let (verdict, _) = talk(&locked, &[&pin("9999")]);
+            assert_ne!(verdict, Some(Verdict::Success));
+            tried = helper.tried();
+        }
+        // The limiter stopped the guesses before they ran out.
+        assert!((1..8).contains(&tried), "{tried}");
+        let (verdict, _) = talk(&locked, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success));
+    }
+
+    #[test]
+    fn a_bad_assertion_or_a_counter_that_is_not_greater_is_refused() {
+        let (verdict, _, helper) = unlock(|s| s.forge = true, PIN);
+        assert_eq!((verdict, helper.tried()), (Some(Verdict::AuthErr), 1));
+        let (verdict, _, helper) = unlock(|s| s.counter = 5, PIN);
+        assert_eq!((verdict, helper.tried()), (Some(Verdict::AuthErr), 1));
+    }
+
+    #[test]
+    fn a_probe_that_forbids_a_pin_asks_for_none() {
+        for (retries, keys, text) in [
+            (3, 1, PASSKEY_FLOOR_MESSAGE),
+            (0, 1, PASSKEY_BLOCKED_MESSAGE),
+            (8, 2, PASSKEY_MULTIPLE_KEYS_MESSAGE),
+        ] {
+            let change = |s: &mut State| {
+                s.retries = (retries, retries);
+                s.keys = keys;
+            };
+            let (verdict, prompts, helper) = unlock(change, PIN);
+            assert_eq!(verdict, Some(Verdict::AuthErr));
+            let asked: serde_json::Value = serde_json::from_str(&prompts[0]).unwrap();
+            let offered = &asked["authSelection"]["mechanisms"]["passkey"];
+            assert_eq!(offered["keyConnected"], false, "{asked}");
+            assert_eq!(offered["initInstruction"], text);
+            assert_eq!(helper.tried(), 0);
+        }
+    }
+
+    #[test]
+    fn a_floor_found_after_the_pin_was_typed_is_max_tries() {
+        for (then, text) in [(3, PASSKEY_FLOOR_MESSAGE), (0, PASSKEY_BLOCKED_MESSAGE)] {
+            let (verdict, prompts, helper) = unlock(|s| s.retries = (8, then), PIN);
+            assert_eq!(verdict, Some(Verdict::MaxTries));
+            assert_eq!(prompts[1], format!("error: {text}"));
+            assert_eq!(helper.tried(), 0);
+        }
+    }
+
+    #[test]
+    fn without_a_helper_the_password_still_unlocks() {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|_| {});
+        helper.enrol(&idp, &dir);
+        let mut locked = helper.locked(&idp, &dir, ON);
+        locked.broker.idfido_socket = dir.0.join("no-helper");
+        let (verdict, prompts) = talk(&locked, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert!(!prompts[0].contains("passkey"), "{}", prompts[0]);
+    }
+
+    #[test]
+    fn with_offline_passkey_off_the_key_is_not_probed() {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|_| {});
+        helper.enrol(&idp, &dir);
+        let locked = helper.locked(&idp, &dir, SOFT);
+        let (verdict, prompts) = talk(&locked, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert!(!prompts[0].contains("passkey"), "{}", prompts[0]);
+        assert_eq!(helper.key.state.connections.load(Ordering::SeqCst), 0);
+    }
+
+    #[test]
+    fn a_shim_that_hangs_up_cancels_the_key() {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|s| s.no_touch = true);
+        helper.enrol(&idp, &dir);
+        let locked = helper.locked(&idp, &dir, ON);
+        let (mut a, mut b) = UnixStream::pair().unwrap();
+        thread::scope(|s| {
+            let helper = &helper;
+            s.spawn(move || {
+                let begin = Begin {
+                    op: PamOp::Authenticate,
+                    flags: 0,
+                    caps: caps::GDM_CUSTOM_JSON,
+                    service: "gdm-switchable-auth".into(),
+                    user: USER.into(),
+                    rhost: String::new(),
+                    ruser: String::new(),
+                    tty: String::new(),
+                };
+                let begin = ClientMsg::Begin(begin).encode().unwrap();
+                proto::write_frame(&mut b, &begin).unwrap();
+                proto::read_frame(&mut b).unwrap();
+                let reply = ClientMsg::Reply(Reply::Json(Secret::from(pin(PIN).as_str())));
+                proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+                while helper.tried() == 0 {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                drop(b);
+            });
+            assert!(locked.broker.serve(&mut a).is_err());
+        });
+        for _ in 0..500 {
+            if helper.key.state.cancelled.load(Ordering::SeqCst) {
+                return;
+            }
+            thread::sleep(Duration::from_millis(10));
+        }
+        panic!("the key was not cancelled");
+    }
+}

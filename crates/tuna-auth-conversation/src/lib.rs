@@ -9,8 +9,7 @@
 //!
 //! Passkey (`docs/passkey-sign-in.md`) is offered only at an unlock, beside an
 //! enrolled password, when the caller says what its probe found
-//! ([`Config::passkey`]). Assertions are not verified here. This is only the
-//! driver part of that design: `tuna-idbroker` does not offer passkey yet.
+//! ([`Config::passkey`]). Assertions are not verified here.
 //!
 //! Flow:
 //! 1. [`Conversation::start`] returns [`Outcome::Prompt`] (the JSON for

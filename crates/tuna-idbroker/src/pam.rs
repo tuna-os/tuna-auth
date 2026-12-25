@@ -4,23 +4,28 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 use std::os::unix::net::UnixStream;
+use std::path::PathBuf;
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
+use ring::digest::{SHA256, digest};
+use ring::rand::{SecureRandom, SystemRandom};
 use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use tuna_auth_conversation as driver;
 use tuna_auth_idtoken::Claims;
-use tuna_auth_offline::{CheckOutcome, HsmType, ProviderStatus};
+use tuna_auth_offline::{CheckOutcome, HsmType, PasskeyAttempt, PasskeyOutcome, ProviderStatus};
 use tuna_auth_proto::{self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Verdict};
 use tuna_auth_selection::{
     Answer, Context, Mechanism, SWITCHABLE_SERVICE, UserKind, build_request, parse_reply,
 };
 use tuna_auth_session::IdpStatus;
+use tuna_idfido::{Failure as KeyFailure, MIN_PIN_RETRIES, Reply as KeyReply, Request};
 use zeroize::Zeroizing;
 
 use crate::config::{Config, Kind, Provider};
+use crate::idfido::{self, CallError};
 use crate::log;
 use crate::logind::{Logind, OnDemand};
 use crate::offline::Offline;
@@ -36,6 +41,9 @@ pub const MIN_PASSWORD_CHARS: usize = 8;
 /// How often a password that is too short, or a PIN of the wrong shape, is
 /// asked for before giving up.
 const ATTEMPTS: usize = 3;
+
+/// What is said when the key refuses until it is reinserted.
+const REPLUG_MESSAGE: &str = "Remove the security key and insert it again, or use your password.";
 
 /// Only root may speak to the PAM socket. The socket's mode already says
 /// so; this is the second check, on the connected peer's credentials.
@@ -341,6 +349,9 @@ pub struct Broker {
     pub sessions: Option<Arc<Sessions>>,
     /// Tells an unlock from a login, for providers with `hsm_type`.
     pub logind: Box<dyn Logind + Send + Sync>,
+    /// The security-key helper's socket, for providers with
+    /// `offline_passkey`.
+    pub idfido_socket: PathBuf,
 }
 
 impl std::fmt::Debug for Broker {
@@ -361,6 +372,7 @@ impl Broker {
             admissions: Box::new(Unrecorded),
             sessions: None,
             logind: Box::new(OnDemand),
+            idfido_socket: idfido::SOCKET.into(),
         }
     }
 
@@ -454,7 +466,7 @@ impl Broker {
         }
     }
 
-    /// Check the local password or PIN, without the network. `None`: neither is
+    /// Check the local password, PIN or passkey, without the network. `None`: none is
     /// enrolled, so sign in online rather than leave the screen locked.
     fn unlock(
         &self,
@@ -479,13 +491,18 @@ impl Broker {
                 return Ok(Some(Verdict::AuthInfoUnavail));
             }
         };
+        let passkey = if provider.offline_passkey && enrolled.password && enrolled.passkey {
+            self.probe_passkey(offline, provider, uid, &begin.user, conv)?
+        } else {
+            None
+        };
         let mut driver = driver::Conversation::new(driver::Config {
             service: begin.service.clone(),
             context: Context::Unlock,
             user_kind: UserKind::Idp,
             password: enrolled.password,
             pin: enrolled.pin,
-            passkey: None,
+            passkey,
             device: None,
         });
         let driver::Outcome::Prompt(json) = driver.start(SystemTime::now()) else {
@@ -497,29 +514,202 @@ impl Broker {
         let Ok(reply) = std::str::from_utf8(reply.expose()) else {
             return Ok(Some(Verdict::AuthErr));
         };
-        let driver::Outcome::CheckSecret(secret) = driver.on_reply(reply) else {
-            return Ok(Some(Verdict::AuthErr));
+        let outcome = match driver.on_reply(reply) {
+            driver::Outcome::CheckSecret(secret) => driver.on_secret(|factor| {
+                // Looked up now: it may have changed while the person typed.
+                let status = self.offline_status(&begin.user);
+                let days = provider.offline_max_days;
+                let now = SystemTime::now();
+                let outcome = offline
+                    .auth()
+                    .check(uid, factor, secret.expose(), status, days, now);
+                if outcome == CheckOutcome::Unavailable {
+                    log::warn(&format!("provider {}: unlock: unavailable", provider.id));
+                }
+                outcome
+            }),
+            driver::Outcome::CheckPasskey(pin) => {
+                let check = self.check_passkey(offline, provider, uid, &begin.user, pin, conv)?;
+                match check {
+                    driver::PasskeyCheck::PinFloor => conv.error(driver::PASSKEY_FLOOR_MESSAGE)?,
+                    driver::PasskeyCheck::Blocked => conv.error(driver::PASSKEY_BLOCKED_MESSAGE)?,
+                    driver::PasskeyCheck::ReplugNeeded => conv.error(REPLUG_MESSAGE)?,
+                    _ => {}
+                }
+                driver.on_passkey(|| check)
+            }
+            _ => return Ok(Some(Verdict::AuthErr)),
         };
-        let outcome = driver.on_secret(|factor| {
-            // Looked up now: it may have changed while the person typed.
-            let user = self.sessions.as_ref().and_then(|s| s.user(&begin.user));
-            // Not `Active`, which would mean "sign in online" and could never
-            // unlock: the cached password counts for `offline_max_days`.
-            let status = match user {
-                Some(u) if u.status != IdpStatus::Active => ProviderStatus::Disabled,
-                _ => ProviderStatus::Unreachable,
-            };
-            let days = provider.offline_max_days;
+        Ok(Some(outcome.verdict().unwrap_or(Verdict::AuthErr)))
+    }
+
+    /// The provider's status for an offline check. Never `Active`, which would
+    /// mean "sign in online" and could never unlock: the cached factor counts
+    /// for `offline_max_days`.
+    fn offline_status(&self, login: &str) -> ProviderStatus {
+        match self.sessions.as_ref().and_then(|s| s.user(login)) {
+            Some(u) if u.status != IdpStatus::Active => ProviderStatus::Disabled,
+            _ => ProviderStatus::Unreachable,
+        }
+    }
+
+    /// What to offer for the enrolled passkey. `None`: nothing, and the other
+    /// factors work as if there were no passkey.
+    fn probe_passkey(
+        &self,
+        offline: &Offline,
+        provider: &Provider,
+        uid: u32,
+        login: &str,
+        conv: &mut Conversation<'_>,
+    ) -> io::Result<Option<driver::PasskeyOffer>> {
+        let skipped = |why: &dyn fmt::Display| {
+            log::warn(&format!("provider {}: passkey probe: {why}", provider.id));
+            Ok(None)
+        };
+        let status = self.offline_status(login);
+        // Left to the password check, which also removes the record.
+        if status == ProviderStatus::Disabled {
+            return Ok(None);
+        }
+        let days = provider.offline_max_days;
+        let id = offline
+            .auth()
+            .passkey_credential_id(uid, status, days, SystemTime::now());
+        let id = match id {
+            Ok(id) => id,
+            Err(refused) => return skipped(&format_args!("{refused:?}")),
+        };
+        let request = Request::Probe {
+            credential_id: Some(id),
+        };
+        let reply = idfido::call(
+            &self.idfido_socket,
+            &request,
+            idfido::PROBE_WAIT,
+            &mut || conv.idle(Duration::ZERO),
+        );
+        Ok(Some(match reply {
+            Ok(KeyReply::Probed { pin_retries: 0 }) => driver::PasskeyOffer::Blocked,
+            Ok(KeyReply::Probed { pin_retries }) if pin_retries < MIN_PIN_RETRIES => {
+                driver::PasskeyOffer::PinFloor
+            }
+            Ok(KeyReply::Probed { pin_retries }) => driver::PasskeyOffer::Usable {
+                pin_attempts: pin_retries,
+            },
+            Ok(KeyReply::Failed(failure)) => match failure {
+                KeyFailure::NoKey => driver::PasskeyOffer::NoKey,
+                KeyFailure::PinFloor => driver::PasskeyOffer::PinFloor,
+                KeyFailure::Blocked => driver::PasskeyOffer::Blocked,
+                KeyFailure::MultipleKeys => driver::PasskeyOffer::MultipleKeys,
+                KeyFailure::NoPin
+                | KeyFailure::ReplugNeeded
+                | KeyFailure::WrongPin
+                | KeyFailure::TouchTimeout
+                | KeyFailure::Busy
+                | KeyFailure::Cancelled
+                | KeyFailure::Other => return skipped(&format_args!("{failure:?}")),
+            },
+            Ok(KeyReply::Made { .. } | KeyReply::Assertion(_)) => {
+                return skipped(&"unexpected reply");
+            }
+            Err(CallError::Shim(e)) => return Err(e),
+            Err(CallError::Connect(e) | CallError::Helper(e)) => return skipped(&e),
+        }))
+    }
+
+    /// Have the key sign a fresh challenge with `pin`, and check the answer
+    /// against the record. Fails only when the shim is gone.
+    fn check_passkey(
+        &self,
+        offline: &Offline,
+        provider: &Provider,
+        uid: u32,
+        login: &str,
+        pin: proto::Secret,
+        conv: &mut Conversation<'_>,
+    ) -> io::Result<driver::PasskeyCheck> {
+        use driver::PasskeyCheck as Check;
+        let warn = |what: &dyn fmt::Display| {
+            log::warn(&format!("provider {}: passkey unlock: {what}", provider.id));
+        };
+        let days = provider.offline_max_days;
+        // The policy and the limiter are asked again, before the PIN is tried:
+        // either may have changed while the person typed.
+        let status = self.offline_status(login);
+        let now = SystemTime::now();
+        let credential_id = match offline.auth().passkey_credential_id(uid, status, days, now) {
+            Ok(id) => id,
+            Err(refused) => return Ok(Check::Checked(PasskeyOutcome::Checked(refused))),
+        };
+        let mut challenge = [0; 32];
+        if SystemRandom::new().fill(&mut challenge).is_err() {
+            warn(&"no randomness");
+            return Ok(Check::HelperFailed);
+        }
+        let mut client_data_hash = [0; 32];
+        client_data_hash.copy_from_slice(digest(&SHA256, &challenge).as_ref());
+        let request = Request::GetAssertion {
+            pin,
+            credential_id,
+            client_data_hash,
+        };
+        let reply = idfido::call(
+            &self.idfido_socket,
+            &request,
+            idfido::TOUCH_WAIT,
+            &mut || conv.idle(Duration::ZERO),
+        );
+        let check = |attempt| {
+            // Looked up now: it may have changed while the key waited.
+            let status = self.offline_status(login);
             let now = SystemTime::now();
             let outcome = offline
                 .auth()
-                .check(uid, factor, secret.expose(), status, days, now);
-            if outcome == CheckOutcome::Unavailable {
-                log::warn(&format!("provider {}: unlock: unavailable", provider.id));
+                .check_passkey(uid, attempt, status, days, now);
+            match outcome {
+                PasskeyOutcome::PossibleClone => warn(&"the key may have been cloned"),
+                PasskeyOutcome::Checked(CheckOutcome::Unavailable) => warn(&"unavailable"),
+                PasskeyOutcome::Checked(_) => {}
             }
-            outcome
-        });
-        Ok(Some(outcome.verdict().unwrap_or(Verdict::AuthErr)))
+            Check::Checked(outcome)
+        };
+        Ok(match reply {
+            Ok(KeyReply::Assertion(a)) => check(PasskeyAttempt::Assertion {
+                challenge: &challenge,
+                assertion: tuna_auth_passkey::Assertion {
+                    credential_id: &a.credential_id,
+                    authenticator_data: &a.authenticator_data,
+                    signature: &a.signature,
+                },
+            }),
+            Ok(KeyReply::Failed(failure)) => match failure {
+                KeyFailure::WrongPin => check(PasskeyAttempt::WrongPin),
+                KeyFailure::PinFloor => Check::PinFloor,
+                KeyFailure::Blocked => Check::Blocked,
+                KeyFailure::NoKey | KeyFailure::MultipleKeys => Check::KeyGone,
+                KeyFailure::Busy => Check::Busy,
+                KeyFailure::TouchTimeout => Check::TouchTimeout,
+                KeyFailure::ReplugNeeded => Check::ReplugNeeded,
+                KeyFailure::NoPin | KeyFailure::Cancelled | KeyFailure::Other => {
+                    warn(&format_args!("{failure:?}"));
+                    Check::HelperFailed
+                }
+            },
+            Ok(KeyReply::Probed { .. } | KeyReply::Made { .. }) => {
+                warn(&"unexpected reply");
+                Check::HelperFailed
+            }
+            Err(CallError::Shim(e)) => return Err(e),
+            Err(CallError::Connect(e)) => {
+                warn(&e);
+                Check::NoHelper
+            }
+            Err(CallError::Helper(e)) => {
+                warn(&e);
+                Check::HelperFailed
+            }
+        })
     }
 
     /// After an online login: note it, and offer to set a local password if

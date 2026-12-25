@@ -250,3 +250,16 @@ fn tpm_without_the_feature_is_an_error_and_creates_no_key() {
     }
     std::fs::remove_dir_all(dir).unwrap();
 }
+
+#[test]
+fn offline_passkey_is_off_by_default_and_needs_hsm_type() {
+    let passkey = |lines: &str| hsm(lines).map(|c| c.providers[0].offline_passkey);
+    assert_eq!(passkey("hsm_type = \"soft\""), Ok(false));
+    assert_eq!(
+        passkey("hsm_type = \"soft\"\noffline_passkey = true"),
+        Ok(true)
+    );
+    assert_eq!(passkey("offline_passkey = false"), Ok(false));
+    let error = passkey("offline_passkey = true").unwrap_err().to_string();
+    assert!(error.contains("offline_passkey needs hsm_type"), "{error}");
+}

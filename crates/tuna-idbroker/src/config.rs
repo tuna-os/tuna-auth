@@ -13,6 +13,8 @@
 //! offline_max_days = 30
 //! hsm_type = "soft"                   # optional: local-password unlock;
 //!                                     # or "tpm" (the `tpm` feature)
+//! offline_passkey = false             # optional: security-key unlock beside
+//!                                     # the password; needs `hsm_type`
 //! ```
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,
@@ -60,6 +62,8 @@ struct RawProvider {
     admin: Vec<String>,
     offline_max_days: Option<u32>,
     hsm_type: Option<String>,
+    #[serde(default)]
+    offline_passkey: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -83,6 +87,8 @@ pub struct Provider {
     pub offline_max_days: u32,
     /// `None`: no local password is kept or checked.
     pub hsm_type: Option<HsmType>,
+    /// Whether an enrolled passkey is offered at an unlock.
+    pub offline_passkey: bool,
 }
 
 impl Provider {
@@ -271,6 +277,9 @@ impl Config {
                 if hsm_type == Some(HsmType::Tpm) && !cfg!(feature = "tpm") {
                     return Err(err(SealerError::TpmNotBuilt.to_string()));
                 }
+                if p.offline_passkey && hsm_type.is_none() {
+                    return Err(err("offline_passkey needs hsm_type".into()));
+                }
                 providers.push(Provider {
                     id: p.id,
                     kind: p.kind,
@@ -282,6 +291,7 @@ impl Config {
                     admin,
                     offline_max_days: days,
                     hsm_type,
+                    offline_passkey: p.offline_passkey,
                 });
             }
         }

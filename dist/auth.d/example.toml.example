@@ -16,3 +16,6 @@ offline_max_days = 30
 # dist/systemd/tuna-idbroker.service.d/tpm.conf.example). All providers that
 # set it must use the same value.
 # hsm_type = "soft"
+# Optional, needs hsm_type: also offer an enrolled security key at an unlock.
+# Nothing enrols one yet.
+# offline_passkey = false
