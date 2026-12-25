@@ -207,6 +207,7 @@ impl Oidc {
             user_kind: UserKind::Idp,
             password: false,
             pin: false,
+            passkey: None,
             device: Some(device),
         });
         let driver::Outcome::Prompt(json) = driver.start(SystemTime::now()) else {

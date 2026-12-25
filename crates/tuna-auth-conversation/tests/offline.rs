@@ -62,6 +62,7 @@ impl StateDir {
             user_kind: UserKind::Idp,
             password: enrolled.password,
             pin: enrolled.pin,
+            passkey: None,
             device: None,
         });
         assert!(matches!(c.start(now), Outcome::Prompt(_)));
