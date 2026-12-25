@@ -7,11 +7,15 @@
 //! - A connect timeout, a total timeout that includes reading the body, and
 //!   a limit on the body size.
 //! - Errors carry no text from the request, the response or the URL.
+//! - A provider that sent anything is never reported as unreachable, nor is
+//!   one that reset the connection or did not take the whole request: it may
+//!   have answered first.
 //!
 //! Secrets: the response body and the caller's buffers can be wiped. ureq
 //! and rustls also copy headers and bodies into their own buffers, which
 //! are freed without being wiped.
 
+use std::cell::Cell;
 use std::fmt;
 use std::io::{self, Read};
 use std::net::Ipv6Addr;
@@ -22,7 +26,9 @@ use ureq::config::Config;
 use ureq::http::{HeaderValue, Response as HttpResponse, Uri, header};
 use ureq::tls::{RootCerts, TlsConfig};
 use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
-use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
+use ureq::unversioned::transport::{
+    Buffers, ConnectionDetails, Connector, DefaultConnector, NextTimeout, Transport,
+};
 use ureq::{Agent, Body};
 use zeroize::Zeroizing;
 
@@ -61,6 +67,9 @@ pub enum Error {
     /// The handshake or the certificate check failed.
     Tls,
     Timeout,
+    /// The exchange failed after the provider had begun to answer, or in a
+    /// way that may have lost an answer. Its status, if it sent one, is lost.
+    CutShort,
     /// The answer was not acceptable HTTP.
     BadResponse,
     /// The body is over [`MAX_RESPONSE_BYTES`].
@@ -84,6 +93,7 @@ impl fmt::Display for Error {
             Self::Connect => "connection to the provider failed",
             Self::Tls => "TLS with the provider failed",
             Self::Timeout => "provider timed out",
+            Self::CutShort => "the exchange with the provider broke off",
             Self::BadResponse => "bad response from the provider",
             Self::TooLarge => "response from the provider is too large",
         })
@@ -167,6 +177,77 @@ impl Resolver for Lookup {
     }
 }
 
+thread_local! {
+    /// Whether the provider may have answered this thread's current request.
+    /// The blocking client sends and reads on the caller's thread.
+    static REACHED: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Wraps the transport, above TLS, to set [`REACHED`]: ureq's errors do not
+/// say whether any of the answer had arrived, or could have.
+///
+/// A provider may answer and close without reading the request. Sending then
+/// fails and the answer is never read; over TLS, rustls keeps the failed
+/// write to itself and reports it from the next read, again instead of the
+/// answer. So only a connection that stays silent until it times out or ends
+/// leaves the provider unreached.
+#[derive(Debug)]
+struct Listen;
+
+impl<In: Transport> Connector<In> for Listen {
+    type Out = Listening<In>;
+
+    fn connect(
+        &self,
+        _: &ConnectionDetails,
+        chained: Option<In>,
+    ) -> Result<Option<Self::Out>, ureq::Error> {
+        Ok(chained.map(Listening))
+    }
+}
+
+#[derive(Debug)]
+struct Listening<T>(T);
+
+impl<T: Transport> Transport for Listening<T> {
+    fn buffers(&mut self) -> &mut dyn Buffers {
+        self.0.buffers()
+    }
+
+    fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
+        let sent = self.0.transmit_output(amount, timeout);
+        if sent.is_err() {
+            REACHED.set(true);
+        }
+        sent
+    }
+
+    fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
+        let got = self.0.await_input(timeout);
+        match &got {
+            Ok(false) => {}
+            Err(e) if is_silence(e) => {}
+            Ok(true) | Err(_) => REACHED.set(true),
+        }
+        got
+    }
+
+    fn is_open(&mut self) -> bool {
+        self.0.is_open()
+    }
+
+    fn is_tls(&self) -> bool {
+        self.0.is_tls()
+    }
+}
+
+/// Nothing came: the time ran out, or the connection ended (over TLS, without
+/// saying so first).
+fn is_silence(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(io) if io.kind() == io::ErrorKind::UnexpectedEof)
+        || classify(e) == Error::Timeout
+}
+
 /// Keeps no connection open between requests.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -205,7 +286,8 @@ impl Client {
             .user_agent(concat!("tuna-idbroker/", env!("CARGO_PKG_VERSION")))
             .accept("application/json")
             .build();
-        let agent = Agent::with_parts(config, DefaultConnector::new(), Lookup::default());
+        let connector = DefaultConnector::new().chain(Listen);
+        let agent = Agent::with_parts(config, connector, Lookup::default());
         Client { agent }
     }
 
@@ -216,7 +298,7 @@ impl Client {
         if let Some(auth) = auth {
             request = request.header(header::AUTHORIZATION, auth);
         }
-        receive(request.call())
+        exchange(|| request.call())
     }
 
     /// POST an already encoded `application/x-www-form-urlencoded` body.
@@ -255,7 +337,7 @@ impl Client {
         if let Some(auth) = auth {
             request = request.header(header::AUTHORIZATION, auth);
         }
-        receive(request.send(body))
+        exchange(|| request.send(body))
     }
 }
 
@@ -272,6 +354,20 @@ fn prepare(url: &str, authorization: Option<&str>) -> Result<Option<HeaderValue>
             Ok(v)
         })
         .transpose()
+}
+
+/// Send a request and read the answer, on this thread.
+fn exchange(
+    send: impl FnOnce() -> Result<HttpResponse<Body>, ureq::Error>,
+) -> Result<Response, Error> {
+    REACHED.set(false);
+    receive(send()).map_err(|e| {
+        if e.is_unreachable() && REACHED.get() {
+            Error::CutShort
+        } else {
+            e
+        }
+    })
 }
 
 fn receive(sent: Result<HttpResponse<Body>, ureq::Error>) -> Result<Response, Error> {

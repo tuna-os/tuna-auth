@@ -19,10 +19,12 @@ use tuna_auth_session::refresh::ClientAuth;
 use zeroize::Zeroizing;
 
 use crate::config::Provider;
+use crate::discovery;
 use crate::http::Response;
 use crate::jwks;
 use crate::log;
 use crate::pam::{Backend, Conversation, Failure, Identity, Outcome, Tokens};
+use crate::registration;
 use crate::session::Sessions;
 
 const SCOPE: &str = "openid email profile offline_access";
@@ -61,6 +63,25 @@ struct Expected<'a> {
 fn unavailable(provider: &Provider, why: &str) -> Failure {
     log::warn(&format!("provider {}: sign-in: {why}", provider.id));
     Failure::AuthInfoUnavail
+}
+
+/// [`unavailable`], told apart when there was no connection to the provider.
+fn setback(provider: &Provider, why: &str, unreachable: bool) -> Outcome {
+    let failure = unavailable(provider, why);
+    if unreachable {
+        Outcome::Unreachable
+    } else {
+        Outcome::Failed(failure)
+    }
+}
+
+/// No connection, as opposed to any answer of the provider's.
+fn is_unreachable(e: &registration::Error) -> bool {
+    use registration::Error as E;
+    match e {
+        E::Http(e) | E::Discovery(discovery::Error::Http(e)) => e.is_unreachable(),
+        _ => false,
+    }
 }
 
 fn rejected(provider: &Provider, why: &str) -> Failure {
@@ -103,29 +124,31 @@ impl Oidc {
         self.sessions.http().post_form(url, body, authorization)
     }
 
-    /// `Ok(Err(_))` is a refusal; `Err(_)` is a broken PAM connection.
+    /// `Ok(Err(_))` is the [`Outcome`] of a sign-in that verified nobody;
+    /// `Err(_)` is a broken PAM connection.
     fn sign_in(
         &self,
         provider: &Provider,
         begin: &Begin,
         conv: &mut Conversation<'_>,
-    ) -> io::Result<Result<Identity, Failure>> {
+    ) -> io::Result<Result<Identity, Outcome>> {
         // Web login can only be shown with the extension.
         if !conv.json {
-            return Ok(Err(Failure::AuthInfoUnavail));
+            return Ok(Err(Outcome::Failed(Failure::AuthInfoUnavail)));
         }
         let setup = match self.sessions.registrar().setup(provider) {
             Ok(s) => s,
-            Err(e) => return Ok(Err(unavailable(provider, &e.to_string()))),
+            Err(e) => return Ok(Err(setback(provider, &e.to_string(), is_unreachable(&e)))),
         };
         let metadata = &setup.metadata;
         // Without keys, no token could be trusted: do not ask for one.
         let Some(jwks_uri) = &metadata.jwks_uri else {
-            return Ok(Err(unavailable(provider, "provider has no jwks_uri")));
+            let failure = unavailable(provider, "provider has no jwks_uri");
+            return Ok(Err(Outcome::Failed(failure)));
         };
         let client = match self.sessions.client_auth(&setup.client) {
             Ok(c) => c,
-            Err(s) => return Ok(Err(unavailable(provider, s.what))),
+            Err(s) => return Ok(Err(Outcome::Failed(unavailable(provider, s.what)))),
         };
         let (ClientAuth::Public { client_id } | ClientAuth::Basic { client_id, .. }) = &client;
 
@@ -139,12 +162,18 @@ impl Oidc {
             request.authorization_header(),
         ) {
             Ok(r) if r.status == 200 => r,
-            Ok(_) => return Ok(Err(unavailable(provider, "device authorization refused"))),
-            Err(e) => return Ok(Err(unavailable(provider, &e.to_string()))),
+            Ok(_) => {
+                let failure = unavailable(provider, "device authorization refused");
+                return Ok(Err(Outcome::Failed(failure)));
+            }
+            Err(e) => return Ok(Err(setback(provider, &e.to_string(), e.is_unreachable()))),
         };
         let device = match parse_device_authorization(&response.body) {
             Ok(d) => d,
-            Err(e) => return Ok(Err(unavailable(provider, &e.to_string()))),
+            Err(e) => {
+                let failure = unavailable(provider, &e.to_string());
+                return Ok(Err(Outcome::Failed(failure)));
+            }
         };
 
         let poll = DeviceTokenRequest {
@@ -160,7 +189,7 @@ impl Oidc {
             poll,
         )? {
             Ok(g) => g,
-            Err(f) => return Ok(Err(f)),
+            Err(f) => return Ok(Err(Outcome::Failed(f))),
         };
         let expected = Expected {
             issuer: &metadata.issuer,
@@ -169,7 +198,7 @@ impl Oidc {
         };
         let claims = match self.validate(provider, &granted.id_token, &expected) {
             Ok(c) => c,
-            Err(f) => return Ok(Err(f)),
+            Err(f) => return Ok(Err(Outcome::Failed(f))),
         };
         // The login name is the verified address, never a name that the
         // person may choose at the provider.
@@ -178,7 +207,7 @@ impl Oidc {
                 "provider {}: sign-in: no verified email",
                 provider.id
             ));
-            return Ok(Err(Failure::PermDenied));
+            return Ok(Err(Outcome::Failed(Failure::PermDenied)));
         };
         Ok(Ok(Identity {
             login,
@@ -314,7 +343,7 @@ impl Backend for Oidc {
     ) -> io::Result<Outcome> {
         Ok(match self.sign_in(provider, begin, conv)? {
             Ok(who) => Outcome::Verified(who),
-            Err(f) => Outcome::Failed(f),
+            Err(outcome) => outcome,
         })
     }
 }
