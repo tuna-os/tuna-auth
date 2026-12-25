@@ -79,6 +79,49 @@
 (allow tuna_idbroker_t self (capability (dac_read_search)))
 
 
+; Online sign-in: HTTPS to the identity providers. 443 and the usual alternatives
+; are http_port_t or http_cache_port_t; a provider on another unreserved port has
+; unreserved_port_t. The kernel picks the local port.
+(allow tuna_idbroker_t self (tcp_socket (create connect getattr getopt setopt read write shutdown)))
+(allow tuna_idbroker_t http_port_t (tcp_socket (name_connect)))
+(allow tuna_idbroker_t http_cache_port_t (tcp_socket (name_connect)))
+(allow tuna_idbroker_t unreserved_port_t (tcp_socket (name_connect)))
+
+; Name resolution, as glibc does it: its files in /etc, systemd-resolved over its
+; socket, or DNS over UDP and, for long answers, TCP. getaddrinfo() also lists
+; the machine's addresses through netlink.
+(allow tuna_idbroker_t net_conf_t (dir (getattr search open read)))
+(allow tuna_idbroker_t net_conf_t (file (getattr open read map)))
+(allow tuna_idbroker_t net_conf_t (lnk_file (getattr read)))
+(allow tuna_idbroker_t self (udp_socket (create connect bind getattr getopt setopt read write)))
+(allow tuna_idbroker_t dns_port_t (tcp_socket (name_connect)))
+(allow tuna_idbroker_t self (netlink_route_socket (create bind getattr getopt setopt read write nlmsg_read)))
+(allow tuna_idbroker_t init_var_run_t (dir (getattr search)))
+(allow tuna_idbroker_t systemd_resolved_var_run_t (dir (getattr search open read)))
+(allow tuna_idbroker_t systemd_resolved_var_run_t (file (getattr open read)))
+(allow tuna_idbroker_t systemd_resolved_var_run_t (sock_file (getattr write)))
+(allow tuna_idbroker_t systemd_resolved_t (unix_stream_socket (connectto)))
+
+; The system trust store, against which the providers' certificates are checked.
+(allow tuna_idbroker_t cert_t (dir (getattr search open read)))
+(allow tuna_idbroker_t cert_t (file (getattr open read map)))
+(allow tuna_idbroker_t cert_t (lnk_file (getattr read)))
+
+; The unit's StateDirectory, which holds the registered OAuth clients. The broker
+; writes a new file and renames it into place. systemd creates the directory,
+; sets its owner and mode, and mounts it into the unit's namespace.
+(type tuna_idbroker_var_lib_t)
+(roletype object_r tuna_idbroker_var_lib_t)
+(typeattributeset file_type (tuna_idbroker_var_lib_t))
+(typeattributeset non_security_file_type (tuna_idbroker_var_lib_t))
+(typeattributeset non_auth_file_type (tuna_idbroker_var_lib_t))
+(filecon "/var/lib/tuna-idbroker(/.*)?" any (system_u object_r tuna_idbroker_var_lib_t ((s0) (s0))))
+(allow init_t tuna_idbroker_var_lib_t (dir (getattr setattr search open read write add_name remove_name create relabelfrom relabelto mounton)))
+(allow init_t tuna_idbroker_var_lib_t (file (getattr setattr relabelfrom relabelto)))
+(allow tuna_idbroker_t var_lib_t (dir (getattr search)))
+(allow tuna_idbroker_t tuna_idbroker_var_lib_t (dir (getattr search open read write add_name remove_name lock ioctl)))
+(allow tuna_idbroker_t tuna_idbroker_var_lib_t (file (create getattr setattr open read write append rename unlink lock ioctl)))
+
 ; LockSession of a user whom the provider disabled: connect to the system bus,
 ; through the /var/run symlink, send to logind and receive the replies of the
 ; bus and of logind. Which action the broker's user may take there is polkit's

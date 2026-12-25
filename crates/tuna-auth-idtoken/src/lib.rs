@@ -102,7 +102,7 @@ pub fn split(token: &str) -> Result<Parts<'_>, Error> {
 
 /// Unpadded base64url (RFC 4648 §5) decoding; padding and other characters
 /// are rejected.
-fn b64url_decode(s: &str) -> Result<Vec<u8>, Error> {
+pub fn b64url_decode(s: &str) -> Result<Vec<u8>, Error> {
     let mut out = Vec::with_capacity(s.len() * 3 / 4);
     let (mut acc, mut bits) = (0u32, 0u32);
     for c in s.bytes() {

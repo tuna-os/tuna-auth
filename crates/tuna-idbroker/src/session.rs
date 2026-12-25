@@ -173,11 +173,11 @@ impl Inner {
 }
 
 /// Why no usable answer came.
-struct Setback {
+pub(crate) struct Setback {
     /// The provider answered, and not with "try again later".
     online: bool,
     /// For the log: the kind only, nothing the provider said.
-    what: &'static str,
+    pub(crate) what: &'static str,
 }
 
 impl Setback {
@@ -277,6 +277,15 @@ impl Sessions {
         self
     }
 
+    /// The transport, registrar and client secrets, shared with sign-in.
+    pub(crate) fn http(&self) -> &Client {
+        &self.http
+    }
+
+    pub(crate) fn registrar(&self) -> &Registrar {
+        &self.registrar
+    }
+
     fn inner(&self) -> MutexGuard<'_, Inner> {
         self.inner.lock().unwrap_or_else(PoisonError::into_inner)
     }
@@ -305,6 +314,18 @@ impl Sessions {
         if let Some(old) = inner.users.insert(entry.login.to_lowercase(), entry)
             && old.refresh_token != token
         {
+            log_replaced(&old.provider.id, &old.login);
+        }
+    }
+
+    /// As [`record_sign_in`](Self::record_sign_in), for a sign-in that came
+    /// with no refresh token: nothing can be checked later, and an earlier
+    /// sign-in of the login no longer speaks for it. Its token is not
+    /// revoked, for the same reason.
+    pub fn record_untracked_sign_in(&self, provider: &Provider, login: &str, now: SystemTime) {
+        let mut inner = self.inner();
+        inner.mark(&provider.id, true, now);
+        if let Some(old) = inner.users.remove(&login.to_lowercase()) {
             log_replaced(&old.provider.id, &old.login);
         }
     }
@@ -634,7 +655,7 @@ impl Sessions {
     }
 
     /// How this machine authenticates as `client`.
-    fn client_auth(&self, client: &OAuthClient) -> Result<ClientAuth, Setback> {
+    pub(crate) fn client_auth(&self, client: &OAuthClient) -> Result<ClientAuth, Setback> {
         Ok(match client {
             OAuthClient::Registered(r) => r.client_auth(),
             OAuthClient::Configured {

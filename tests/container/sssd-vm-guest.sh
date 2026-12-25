@@ -328,6 +328,22 @@ for permission in accept getattr getopt setopt read write shutdown; do
 done
 if may tuna_idbroker_t system_u:object_r:sssd_conf_t:s0 lnk_file read; then ok "SELinux: the broker may follow links in /etc/sssd"
 else bad "SELinux: the broker may follow links in /etc/sssd" "refused"; fi
+# Online sign-in. No login here reaches a provider, so ask the policy.
+context=$(stat -c %C /var/lib/tuna-idbroker 2>&1)
+if [[ $context == *:tuna_idbroker_var_lib_t:* ]]; then ok "SELinux: the state directory has the module's type"
+else bad "SELinux: the state directory has the module's type" "$context"; fi
+while read -r target class permission; do
+  if may tuna_idbroker_t "$target" "$class" "$permission"; then ok "SELinux: the broker may $permission $class $target"
+  else bad "SELinux: the broker may $permission $class $target" "refused"; fi
+done <<'ACCESS'
+system_u:object_r:http_port_t:s0 tcp_socket name_connect
+system_u:system_r:tuna_idbroker_t:s0 tcp_socket connect
+system_u:system_r:tuna_idbroker_t:s0 udp_socket connect
+system_u:object_r:net_conf_t:s0 file read
+system_u:object_r:cert_t:s0 file read
+system_u:object_r:tuna_idbroker_var_lib_t:s0 file create
+system_u:object_r:tuna_idbroker_var_lib_t:s0 file rename
+ACCESS
 resolves "C5: $NAME still resolves beside the broker"
 
 # ---- C1: ssh, through the packaged unit, sshd_config and PAM file.

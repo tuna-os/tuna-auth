@@ -193,10 +193,20 @@ For each reviewer in the gate above. Each item names where to look.
 - [ ] ID-token validation: signature against the provider's JWKS (with
       rotation), `iss`, `aud`, `exp`, `iat`, `nonce` where a nonce was
       sent, `azp` with several audiences; no `alg: none`; algorithm
-      allowlist.
+      allowlist. Signatures: `crates/tuna-idbroker/src/jwks.rs` (RS256,
+      ES256, EdDSA; keys fetched at each sign-in). Claims:
+      `crates/tuna-auth-idtoken`, called only after the signature verifies
+      (`crates/tuna-idbroker/src/oidc.rs`). The device grant sends no nonce.
+      The login name is the `email` claim, only with `email_verified`.
 - [ ] Device flow: polling interval and `slow_down` honoured; the device
-      code expires; the verification URI shown is the provider's.
+      code expires; the verification URI shown is the provider's. Parser and
+      poller: `crates/tuna-auth-deviceflow`; requests and the 600 s cap:
+      `crates/tuna-idbroker/src/oidc.rs`. The greeter's countdown ends before
+      the broker gives up, and a shim that hangs up ends the polling and its
+      transaction, with no session recorded.
 - [ ] The allowlist is checked at every online login, not only the first.
+      (`Broker::admit`; a session, and with it the refresh token, is recorded
+      only after it succeeds.)
 - [ ] userdb: records only inside the broker's UID range; `NoRecordFound`
       for everything else; no record can claim a UID or name that already
       exists elsewhere (local, homed, SSSD).

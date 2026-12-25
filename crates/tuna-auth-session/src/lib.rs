@@ -7,6 +7,7 @@
 //! makes the refresh and revocation calls and drives `Connectivity` and
 //! `decide()`; its `logind` module sends `LockSession` to logind.
 
+pub mod device;
 mod json;
 mod oauth;
 pub mod refresh;

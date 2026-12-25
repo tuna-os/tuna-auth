@@ -9,7 +9,9 @@ use std::sync::{Arc, Mutex};
 use tuna_auth_idtoken::Claims;
 use tuna_auth_proto::{Begin, PamOp, Verdict};
 use tuna_idbroker::config::{Config, Provider};
-use tuna_idbroker::pam::{Admissions, Backend, Broker, Conversation, Failure, Identity, Outcome};
+use tuna_idbroker::pam::{
+    Admissions, Backend, Broker, Conversation, Failure, Identity, Outcome, ReadWrite,
+};
 
 const USER: &str = "alice@example.org";
 
@@ -55,6 +57,8 @@ impl Write for Sink {
     }
 }
 
+impl ReadWrite for Sink {}
+
 fn identity(login: &str, email_verified: bool, groups: &[&str]) -> Outcome {
     Outcome::Verified(Identity {
         login: login.into(),
@@ -69,6 +73,7 @@ fn identity(login: &str, email_verified: bool, groups: &[&str]) -> Outcome {
             hd: None,
             groups: groups.iter().map(|&g| g.to_owned()).collect(),
         },
+        tokens: None,
     })
 }
 

@@ -74,6 +74,10 @@ pub enum Outcome {
         access_token: Zeroizing<String>,
         /// Raw ID token, if sent.
         id_token: Option<Zeroizing<String>>,
+        /// Raw refresh token, if sent.
+        refresh_token: Option<Zeroizing<String>>,
+        /// Lifetime of the access token in seconds, if sent.
+        expires_in: Option<u64>,
     },
     /// Final answer for PAM.
     Done(Verdict),
@@ -259,9 +263,13 @@ impl Conversation {
             PollOutcome::Token {
                 access_token,
                 id_token,
+                refresh_token,
+                expires_in,
             } => self.finish(Outcome::NeedsIdTokenValidation {
                 access_token,
                 id_token,
+                refresh_token,
+                expires_in,
             }),
             PollOutcome::Denied => self.finish(Outcome::Done(Verdict::PermDenied)),
             PollOutcome::Expired => self.finish(Outcome::Done(Verdict::AuthErr)),

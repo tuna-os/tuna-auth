@@ -194,7 +194,9 @@ fn eidp_flow() {
         o,
         Outcome::NeedsIdTokenValidation {
             access_token: zeroize::Zeroizing::new("a".into()),
-            id_token: Some(zeroize::Zeroizing::new("i".into()))
+            id_token: Some(zeroize::Zeroizing::new("i".into())),
+            refresh_token: None,
+            expires_in: None,
         }
     );
     assert_eq!(o.verdict(), None);
