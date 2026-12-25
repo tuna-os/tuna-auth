@@ -52,7 +52,8 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// The provider. Refresh grants fail once `disabled` is set. `denied` answers
+/// The provider. With `status` set, it answers everything with that error.
+/// Refresh grants fail once `disabled` is set. `denied` answers
 /// the device grant with `access_denied`, `unverified` leaves the email
 /// unverified, and a stream in `hang_up` is shut down at the token request.
 struct Idp {
@@ -62,6 +63,7 @@ struct Idp {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
     disabled: Arc<AtomicBool>,
+    status: Arc<AtomicUsize>,
 }
 
 fn read_request(s: &mut TcpStream) -> String {
@@ -96,6 +98,8 @@ fn idp() -> Idp {
     let unverified = Arc::new(AtomicBool::new(false));
     let hang_up = Arc::new(Mutex::new(None::<UnixStream>));
     let (deny, unverify, hang) = (denied.clone(), unverified.clone(), hang_up.clone());
+    let status_override = Arc::new(AtomicUsize::new(0));
+    let failing = status_override.clone();
     let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
     thread::spawn(move || {
@@ -140,6 +144,10 @@ fn idp() -> Idp {
                     "jwks_uri": format!("{b}/jwks")});
                 (200, body)
             };
+            let (status, body) = match failing.load(Ordering::SeqCst) {
+                0 => (status, body),
+                error => (error, json!({"error": "invalid_client"})),
+            };
             let body = body.to_string();
             let _ = write!(
                 s,
@@ -155,6 +163,7 @@ fn idp() -> Idp {
         denied,
         unverified,
         hang_up,
+        status: status_override,
     }
 }
 
@@ -544,6 +553,87 @@ fn a_refusal_removes_the_record_although_the_shim_is_gone() {
     });
     assert!(idp.hang_up.lock().unwrap().is_none());
     assert!(!dir.record().exists());
+}
+
+/// The same provider, with nothing listening where it was.
+fn unreachable(idp: Idp) -> Idp {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", port.local_addr().unwrap());
+    Idp { base, ..idp }
+}
+
+#[test]
+fn greeter_login_with_the_local_password_while_the_provider_is_unreachable() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let greeter = fixture(&unreachable(idp), &dir, SOFT, AWAY);
+    let record = fs::read(dir.record()).unwrap();
+    let (verdict, prompts) = talk(&greeter, &[&password(PW)]);
+    assert_eq!(verdict, Some(Verdict::Success), "{prompts:?}");
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("password"), "{}", prompts[0]);
+    assert!(!prompts[0].contains("eidp"), "{}", prompts[0]);
+    // Not an online check: the offline period is not renewed.
+    assert_eq!(fs::read(dir.record()).unwrap()[..14], record[..14]);
+    assert_eq!(greeter.sessions.user(USER), None);
+
+    // Wrong guesses are limited.
+    let (verdict, _) = talk(&greeter, &[&password("wrong password")]);
+    assert_eq!(verdict, Some(Verdict::AuthErr));
+    assert_ne!(fs::read(dir.record()).unwrap(), record);
+}
+
+#[test]
+fn an_expired_offline_period_denies_a_greeter_login_and_keeps_the_record() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    dir.auth().record_online(dir.uid(), UNIX_EPOCH).unwrap();
+    let greeter = fixture(&unreachable(idp), &dir, SOFT, AWAY);
+    let (verdict, _) = talk(&greeter, &[&password(PW)]);
+    assert_eq!(verdict, Some(Verdict::PermDenied));
+    assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+}
+
+#[test]
+fn a_known_disabled_account_gets_no_offline_greeter_login() {
+    let (idp, dir) = (idp(), Dir::new());
+    let mut f = fixture(&idp, &dir, SOFT, AWAY);
+    let pw = password(PW);
+    talk(&f, &[PICK_EIDP, &pw, &pw]);
+    let (sessions, record) = (f.sessions.clone(), dir.record());
+    let disabled = idp.disabled.clone();
+    // New sign-ins cannot reach the provider; the session's refresh can, and
+    // is refused while the greeter is asking.
+    f.broker.config = fixture(&unreachable(idp), &dir, SOFT, AWAY).broker.config;
+    let (verdict, _) = run(&f, &[&pw], |_| {
+        disabled.store(true, Ordering::SeqCst);
+        sessions.tick(SystemTime::now() + Duration::from_secs(2 * 3600));
+    });
+    assert_eq!(verdict, Some(Verdict::PermDenied));
+    assert!(!record.exists());
+}
+
+#[test]
+fn an_unreachable_provider_without_a_local_password_is_unavailable() {
+    for extra in [SOFT, "allow = [\"anyone\"]\n"] {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = fixture(&unreachable(idp), &dir, extra, AWAY);
+        let got = talk(&greeter, &[]);
+        assert_eq!(got, (Some(Verdict::AuthInfoUnavail), vec![]), "{extra}");
+    }
+}
+
+/// An answer, whatever it says, is not an unreachable provider.
+#[test]
+fn a_provider_that_answers_with_an_error_never_falls_back_to_the_cache() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let greeter = fixture(&idp, &dir, SOFT, AWAY);
+    for status in [400, 401, 403, 404, 429, 500, 503] {
+        idp.status.store(status, Ordering::SeqCst);
+        let got = talk(&greeter, &[&password(PW)]);
+        assert_eq!(got, (Some(Verdict::AuthInfoUnavail), vec![]), "{status}");
+    }
 }
 
 /// The administrator's step for a forgotten password, in

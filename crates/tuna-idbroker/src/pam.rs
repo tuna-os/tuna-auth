@@ -228,6 +228,10 @@ impl From<Failure> for Verdict {
 pub enum Outcome {
     Verified(Identity),
     Failed(Failure),
+    /// No connection to the provider, before the person was asked anything:
+    /// the one case where a login may use the offline cache. Never for a
+    /// provider that answered, whatever it said.
+    Unreachable,
 }
 
 /// Told about everyone the broker admits, at every login. The userdb slice
@@ -435,7 +439,8 @@ impl Broker {
                 let offline = offline.filter(|_| provider.kind == Kind::Oidc && conv.json);
                 let unlock = offline.is_some() && self.is_unlock(begin);
                 if let Some(offline) = offline.filter(|_| unlock)
-                    && let Some(verdict) = self.unlock(offline, provider, begin, conv)?
+                    && let Some(verdict) =
+                        self.local(offline, provider, begin, Context::Unlock, conv)?
                 {
                     return Ok(verdict);
                 }
@@ -450,6 +455,18 @@ impl Broker {
                         self.admit(provider, begin, &who, enrol, conv)?
                     }
                     Outcome::Failed(f) => f.into(),
+                    Outcome::Unreachable => {
+                        // At the greeter only: an unlock has used the cache
+                        // already, if there was anything in it.
+                        if let Some(offline) =
+                            offline.filter(|_| !unlock && begin.service == SWITCHABLE_SERVICE)
+                            && let Some(verdict) =
+                                self.local(offline, provider, begin, Context::Greeter, conv)?
+                        {
+                            return Ok(verdict);
+                        }
+                        Verdict::AuthInfoUnavail
+                    }
                 };
                 // A refused online sign-in keeps no local password, whether
                 // the provider refused it or the provider's rules here did.
@@ -506,13 +523,16 @@ impl Broker {
         }
     }
 
-    /// Check the local password, PIN or passkey, without the network. `None`: none is
-    /// enrolled, so sign in online rather than leave the screen locked.
-    fn unlock(
+    /// Check a local factor, without the network: the password, PIN or passkey
+    /// at an unlock, only the password at a greeter login. `None`: no password
+    /// or PIN is enrolled (at the greeter: no password). At an unlock, sign in
+    /// online then rather than leave the screen locked.
+    fn local(
         &self,
         offline: &Offline,
         provider: &Provider,
         begin: &Begin,
+        context: Context,
         conv: &mut Conversation<'_>,
     ) -> io::Result<Option<Verdict>> {
         let enrolled = offline
@@ -520,14 +540,18 @@ impl Broker {
             .map_err(|e| e.to_string())
             .and_then(|uid| {
                 let Some(uid) = uid else { return Ok(None) };
-                let enrolled = offline.auth().enrolled(uid).map_err(|e| e.to_string())?;
+                let mut enrolled = offline.auth().enrolled(uid).map_err(|e| e.to_string())?;
+                if context == Context::Greeter {
+                    enrolled.pin = false;
+                    enrolled.passkey = false;
+                }
                 Ok((enrolled.password || enrolled.pin).then_some((uid, enrolled)))
             });
         let (uid, enrolled) = match enrolled {
             Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(e) => {
-                log::warn(&format!("provider {}: unlock: {e}", provider.id));
+                log::warn(&format!("provider {}: offline check: {e}", provider.id));
                 return Ok(Some(Verdict::AuthInfoUnavail));
             }
         };
@@ -538,7 +562,7 @@ impl Broker {
         };
         let mut driver = driver::Conversation::new(driver::Config {
             service: begin.service.clone(),
-            context: Context::Unlock,
+            context,
             user_kind: UserKind::Idp,
             password: enrolled.password,
             pin: enrolled.pin,
@@ -564,7 +588,10 @@ impl Broker {
                     .auth()
                     .check(uid, factor, secret.expose(), status, days, now);
                 if outcome == CheckOutcome::Unavailable {
-                    log::warn(&format!("provider {}: unlock: unavailable", provider.id));
+                    log::warn(&format!(
+                        "provider {}: offline check: unavailable",
+                        provider.id
+                    ));
                 }
                 outcome
             }),

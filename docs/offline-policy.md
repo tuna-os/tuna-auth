@@ -4,10 +4,11 @@
 until the external security review in
 [tuna-os/tuna-desktop#1695](https://github.com/tuna-os/tuna-desktop/issues/1695)
 passes. This policy, and the layer the broker calls to apply it, are
-implemented in `crates/tuna-auth-offline`. `tuna-idbroker` uses it for one
-thing so far: unlocking the screen with a local password, for providers with
-`hsm_type = "soft"` or `"tpm"` (the latter needs the `tpm` build feature), and
-with `"tpm"` also with a PIN.
+implemented in `crates/tuna-auth-offline`. `tuna-idbroker` uses it for providers
+with `hsm_type = "soft"` or `"tpm"` (the latter needs the `tpm` build feature):
+unlocking the screen with a local password, with `"tpm"` also with a PIN, and
+signing in at the greeter with the local password while the provider is
+unreachable.
 
 ## Decisions
 
@@ -211,6 +212,35 @@ same `hsm_type` again brings them back.
   person who approved or denied it used another account. An `allow` change
   takes effect on the local password only at the next online sign-in.
 
+## Offline login at the greeter
+
+An enrolled user can sign in at the greeter with the local password while the
+provider is unreachable.
+
+- **When:** the service is `gdm-switchable-auth`, the request is not an unlock,
+  the provider sets `hsm_type`, a password is enrolled, and the online sign-in
+  found no connection **before anything was shown**: the name did not resolve,
+  the connection or the TLS handshake failed, or the request timed out, during
+  discovery, client registration or the device authorization request.
+- **Never after an answer.** A provider that answers is not unreachable, also
+  when it answers with an error (429 and 5xx included) or with something
+  unusable: the login is `AuthInfoUnavail` as before, and the cache is not
+  asked. A refusal (`PermDenied`) still removes the local password. A connection
+  lost after the code was shown does not fall back either.
+- **What is offered:** the local password only, neither the PIN nor the passkey.
+  With no password enrolled, the login is `AuthInfoUnavail`.
+- **Policy:** as at an unlock: `offline_max_days`, the password's limiter (shared
+  with the lock screen), and a refusal that removes the record when the broker
+  knows the account is disabled.
+- **What it does not do:** it is not an online check, so it does not renew
+  `offline_max_days`. It starts no session with the provider, so nothing is
+  refreshed until the next online sign-in, and a disabled account is noticed
+  only then (or by a session the broker still holds from an earlier sign-in). No
+  admin membership is reported.
+- **`allow` rules are not applied:** they need the claims of an ID token. Someone
+  removed from `allow` can still sign in offline until `offline_max_days` ends or
+  an online sign-in refuses them.
+
 Once a password is enrolled, a forgotten password or an expired
 `offline_max_days` cannot be repaired from that lock screen. Refreshes keep the
 record current only while the broker holds the session, which a restart of the
@@ -239,7 +269,6 @@ too. It does not reset the TPM's own dictionary-attack lockout.
 ## What remains
 
 - Replacing a forgotten password or PIN.
-- Offline login at the greeter when the provider is unreachable.
 - Passkey: design in [passkey-sign-in.md](passkey-sign-in.md). The broker's
   unlock is implemented (`offline_passkey`, off by default); enrolment and the
   helper's CTAP backend are not.

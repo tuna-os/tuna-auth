@@ -41,7 +41,7 @@ no success for a disabled one.
   the passkey first when its key is connected and can be tried
   ([PIN attempts](#pin-attempts)), otherwise the password first.
 - **Login at the greeter:** only while the provider is unreachable; otherwise
-  sign-in is online. This needs offline greeter login, which does not exist yet,
+  sign-in is online. Offline greeter login offers only the local password so far,
   and comes after it. A passkey login yields no password, so it unlocks no
   password-protected keyring.
 
@@ -289,7 +289,7 @@ This changes the broker's authentication path, so it reopens the
    enrolment probe no `passkey` mechanism is sent, with it found after the PIN
    was typed the PIN is not tried, and both show the message and end in
    `Success`.
-5. Greeter login, after offline greeter login exists.
+5. Greeter login, on top of offline greeter login.
 
 Before slice 4 ships, check by hand with real keys and GDM: the second prompt at
 enrolment, Cancel at the PIN prompt and during the touch, key removal, and the
