@@ -1,0 +1,57 @@
+[Unit]
+Description=TunaOS security-key helper
+Documentation=https://github.com/tuna-os/tuna-auth
+Requires=tuna-idfido.socket
+After=tuna-idfido.socket
+CollectMode=inactive-or-failed
+
+[Service]
+# The socket from systemd is the one accepted connection.
+ExecStart=/usr/libexec/tuna-idfido --peer-user tuna-idbroker
+# A backstop above the broker's 60 s wait for a touch.
+RuntimeMaxSec=90
+
+User=tuna-idfido
+Group=tuna-idfido
+# The PIN lock, shared by all instances: it must stay when one of them exits.
+RuntimeDirectory=tuna-idfido-lock
+RuntimeDirectoryMode=0700
+RuntimeDirectoryPreserve=yes
+UMask=0077
+
+# The security key, and no network. char-hidraw includes keyboards: what
+# narrows it is that the tuna-idfido group gets FIDO tokens only
+# (udev/71-tuna-idfido.rules). PrivateDevices= would hide the key.
+DevicePolicy=closed
+DeviceAllow=char-hidraw rw
+PrivateNetwork=yes
+IPAddressDeny=any
+RestrictAddressFamilies=AF_UNIX
+
+# PrivateUsers= would change the UID that SO_PEERCRED gives for the broker.
+NoNewPrivileges=yes
+CapabilityBoundingSet=
+AmbientCapabilities=
+ProtectSystem=strict
+ProtectHome=yes
+PrivateTmp=yes
+PrivateIPC=yes
+ProtectHostname=yes
+ProtectClock=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectKernelLogs=yes
+ProtectControlGroups=yes
+ProtectProc=invisible
+ProcSubset=pid
+RestrictNamespaces=yes
+RestrictRealtime=yes
+RestrictSUIDSGID=yes
+LockPersonality=yes
+MemoryDenyWriteExecute=yes
+RemoveIPC=yes
+KeyringMode=private
+SystemCallArchitectures=native
+SystemCallFilter=@system-service
+SystemCallFilter=~@privileged @resources @mount @swap @reboot @module @raw-io @debug @cpu-emulation @obsolete
+SystemCallErrorNumber=EPERM
