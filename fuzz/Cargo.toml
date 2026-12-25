@@ -13,6 +13,7 @@ libfuzzer-sys = "0.4"
 tuna-auth-idtoken = { path = "../crates/tuna-auth-idtoken" }
 tuna-auth-passkey = { path = "../crates/tuna-auth-passkey" }
 tuna-auth-proto = { path = "../crates/tuna-auth-proto" }
+tuna-auth-selection = { path = "../crates/tuna-auth-selection" }
 tuna-idfido = { path = "../crates/tuna-idfido" }
 tuna-userdb = { path = "../crates/tuna-userdb" }
 
@@ -59,6 +60,13 @@ bench = false
 [[bin]]
 name = "passkey_parse"
 path = "fuzz_targets/passkey_parse.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "selection_parse"
+path = "fuzz_targets/selection_parse.rs"
 test = false
 doc = false
 bench = false
