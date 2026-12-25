@@ -31,6 +31,8 @@ use serde::Deserialize;
 use tuna_auth_idtoken::Claims;
 use tuna_auth_policy::{DomainConflict, Rule};
 
+use crate::http::{UrlError, check_url};
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Kind {
@@ -149,29 +151,16 @@ fn normalize_domain(d: &str) -> Result<String, String> {
     }
 }
 
-/// Accept `https://` issuers, and `http://` only for loopback hosts (test
-/// providers in containers). No user info, query or fragment.
+/// An issuer is a URL the transport accepts ([`crate::http`]): `https://`, or
+/// `http://` on loopback (test providers in containers), with no query.
 fn check_issuer(issuer: &str) -> Result<(), String> {
-    let rest = if let Some(r) = issuer.strip_prefix("https://") {
-        r
-    } else if let Some(r) = issuer.strip_prefix("http://") {
-        let authority = r.split('/').next().unwrap_or("");
-        let loopback = authority.starts_with("[::1]")
-            || matches!(authority.split(':').next(), Some("127.0.0.1" | "localhost"));
-        if !loopback {
-            return Err(format!(
-                "issuer {issuer:?}: http is allowed only on loopback"
-            ));
-        }
-        r
-    } else {
-        return Err(format!("issuer {issuer:?}: must be https"));
+    let why = match check_url(issuer) {
+        Ok(()) if !issuer.contains('?') => return Ok(()),
+        Err(UrlError::Scheme) => "must be https",
+        Err(UrlError::NotLoopback) => "http is allowed only on loopback",
+        Ok(()) | Err(UrlError::Malformed) => "not a plain URL",
     };
-    let host = rest.split('/').next().unwrap_or("");
-    if host.is_empty() || host.contains('@') || issuer.contains(['?', '#']) {
-        return Err(format!("issuer {issuer:?}: not a plain URL"));
-    }
-    Ok(())
+    Err(format!("issuer {issuer:?}: {why}"))
 }
 
 fn valid_id(s: &str) -> bool {

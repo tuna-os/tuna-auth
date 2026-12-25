@@ -18,6 +18,8 @@ listenfd.workspace = true
 sd-notify.workspace = true
 serde.workspace = true
 toml.workspace = true
+ureq.workspace = true
+rustls.workspace = true
 
 [lints]
 workspace = true
