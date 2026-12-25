@@ -148,9 +148,8 @@ broker does not start. It never replaces `tpm` with `soft`. (A `soft` cache that
 fails to open is only logged: people still sign in online.)
 
 **A TPM password stops working when PCR 7 changes** (for example a Secure Boot
-key or `dbx` update) or the TPM is cleared. The lock screen still offers it, and
-no sign-in replaces it: an administrator removes the record, as for a forgotten
-password below.
+key or `dbx` update) or the TPM is cleared. The lock screen still offers it.
+Replace it as a forgotten password, below.
 
 State, under the broker's `StateDirectory`: `offline/` (0700, `soft` records and
 `soft.key`), `offline-tpm/` (0700, `tpm` records, no key file), `uids` (one UID
@@ -179,7 +178,7 @@ same `hsm_type` again brings them back.
   alone; if the new sign-in is then not recorded, the record is removed.
 - **PIN enrolment** happens only with `tpm`, after the same kind of sign-in
   (never at an unlock), when a password is enrolled, also one set just now, and
-  no PIN is. A PIN is exactly 6 or 7 ASCII digits; the password has at least 8
+  no PIN is. Replacing one is [below](#a-forgotten-password-or-pin). A PIN is exactly 6 or 7 ASCII digits; the password has at least 8
   characters, so the two never look alike. The broker asks for it twice. An
   empty answer skips it, and the next such sign-in asks again. Another shape is
   asked for again, up to three times. An unequal or unreadable answer, or a
@@ -216,11 +215,39 @@ Once a password is enrolled, a forgotten password or an expired
 record current only while the broker holds the session, which a restart of the
 broker ends.
 
-**No sign-in replaces a forgotten password.** An admitted online sign-in at the
-greeter renews the offline period but keeps the password, so every later lock
-screen still asks for the old one. Choosing a new one is left to a later slice.
-Until then an administrator removes the user's record. The `logins` file lists
-the lowercased login in hex, then the provider and the UID:
+### A forgotten password or PIN
+
+A provider opts in with `offline_reset = true`, which needs `hsm_type`. It is
+off by default, and no image enables it.
+
+- After an admitted online sign-in at the greeter, when a password is already
+  enrolled, the broker offers a new one, under the rules of enrolment: at least
+  8 characters, typed twice. With `tpm` and a PIN enrolled, it then offers a new
+  PIN, of 6 or 7 digits.
+- The broker cannot tell whether a secret was forgotten, so it asks at every
+  such sign-in. An empty answer keeps the current one. An unequal or unreadable
+  answer, three of the wrong shape, or a failure to store it keep it too, and
+  the person is told that it was not changed. The login succeeds in every case.
+- A replaced password or PIN starts with a clean limiter. The TPM's own
+  dictionary-attack lockout is not reset. An enrolled passkey is kept.
+- Nothing is replaced from a lock screen. The service must be
+  `gdm-switchable-auth` and logind must answer that the login has no graphical
+  session on a seat. If logind cannot be asked, nothing is replaced, although
+  the sign-in itself proceeds.
+- So a person whose screen is locked has to end that session first, for example
+  by restarting the computer, and then sign in at the greeter.
+
+Whoever can complete the online sign-in as that account can choose the new
+secret, the same authority that enrolled the first one. Once a password is
+enrolled, an expired `offline_max_days` still cannot be repaired from the lock
+screen. Refreshes keep the record current only while the broker holds the
+session, which a restart of the broker ends.
+
+**Without `offline_reset` no sign-in replaces a forgotten password or PIN.** An
+admitted online sign-in at the greeter renews the offline period but keeps them
+(the password still unlocks without the PIN). An administrator removes the
+user's record, which removes both. The `logins` file lists the lowercased login
+in hex, then the provider and the UID:
 
 ```sh
 printf %s 'alice@example.org' | od -An -v -tx1 | tr -d ' \n'; echo
@@ -230,15 +257,11 @@ sudo rm /var/lib/tuna-idbroker/offline-tpm/<uid>.offline  # hsm_type = "tpm"
 ```
 
 With the record gone, the lock screen offers web login again, and the next
-online sign-in at the greeter asks for a new local password.
-
-**Nothing replaces a forgotten PIN** either; the password still unlocks. The
-same removal of the record is the way to reset it, and it removes the password
-too. It does not reset the TPM's own dictionary-attack lockout.
+online sign-in at the greeter asks for a new local password. Removing the record
+does not reset the TPM's own dictionary-attack lockout.
 
 ## What remains
 
-- Replacing a forgotten password or PIN.
 - Offline login at the greeter when the provider is unreachable.
 - Passkey: design in [passkey-sign-in.md](passkey-sign-in.md). The broker's
   enrolment and unlock (`offline_passkey`, off by default) and the helper's CTAP

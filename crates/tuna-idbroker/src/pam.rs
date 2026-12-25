@@ -338,6 +338,20 @@ const PIN: Choice = Choice {
     fits: driver::is_pin,
 };
 
+const NEW_PASSWORD: Choice = Choice {
+    ask: "Set a new local password of at least 8 characters (empty to keep the current one)",
+    refused: "Too short: use at least 8 characters (empty to keep the current one)",
+    none: "The local password was not changed.",
+    ..PASSWORD
+};
+
+const NEW_PIN: Choice = Choice {
+    ask: "Set a new PIN of 6 or 7 digits (empty to keep the current one)",
+    refused: "Use 6 or 7 digits (empty to keep the current one)",
+    none: "The PIN was not changed.",
+    ..PIN
+};
+
 /// Have the person choose a secret, typed twice, and say whether it was
 /// stored. Empty skips; any other way of ending without one is said, so that
 /// nobody thinks it is set.
@@ -433,7 +447,8 @@ impl Broker {
             PamOp::Authenticate => {
                 let offline = self.sessions.as_ref().and_then(|s| s.offline(provider));
                 let offline = offline.filter(|_| provider.kind == Kind::Oidc && conv.json);
-                let unlock = offline.is_some() && self.is_unlock(begin);
+                let screen = offline.and_then(|_| self.screen(begin));
+                let unlock = screen == Some(true);
                 if let Some(offline) = offline.filter(|_| unlock)
                     && let Some(verdict) = self.unlock(offline, provider, begin, conv)?
                 {
@@ -447,7 +462,10 @@ impl Broker {
                     Outcome::Verified(who) => {
                         // Nothing is enrolled from a lock screen.
                         let enrol = offline.filter(|_| !unlock);
-                        self.admit(provider, begin, &who, enrol, conv)?
+                        // Replacing a secret takes logind saying that this
+                        // is not a lock screen, not merely failing to say.
+                        let greeter = begin.service == SWITCHABLE_SERVICE && screen == Some(false);
+                        self.admit(provider, begin, &who, enrol, greeter, conv)?
                     }
                     Outcome::Failed(f) => f.into(),
                 };
@@ -470,38 +488,46 @@ impl Broker {
     }
 
     /// Whether this is the lock screen: the switchable service, and a session
-    /// of this user on a seat.
-    fn is_unlock(&self, begin: &Begin) -> bool {
+    /// of this user on a seat. `None` if logind cannot say, which counts as a
+    /// login.
+    fn screen(&self, begin: &Begin) -> Option<bool> {
         if begin.service != SWITCHABLE_SERVICE {
-            return false;
+            return Some(false);
         }
-        match self.logind.sessions() {
-            Ok(sessions) => {
-                let user = begin.user.to_lowercase();
-                sessions
-                    .iter()
-                    .filter(|s| !s.seat.is_empty() && s.user.to_lowercase() == user)
-                    .any(|s| self.has_screen(&s.id))
-            }
+        let sessions = match self.logind.sessions() {
+            Ok(sessions) => sessions,
             Err(e) => {
                 log::warn(&format!("cannot list sessions, assuming a login: {e}"));
-                false
+                return None;
+            }
+        };
+        let user = begin.user.to_lowercase();
+        let mut answer = Some(false);
+        for session in sessions
+            .iter()
+            .filter(|s| !s.seat.is_empty() && s.user.to_lowercase() == user)
+        {
+            match self.has_screen(&session.id) {
+                Some(true) => return Some(true),
+                Some(false) => {}
+                None => answer = None,
             }
         }
+        answer
     }
 
     /// Whether a session has a screen to unlock: not a console login, nor
     /// one that was logged out and only has processes left.
-    fn has_screen(&self, id: &str) -> bool {
+    fn has_screen(&self, id: &str) -> Option<bool> {
         match self.logind.properties(id) {
-            Ok(p) => {
+            Ok(p) => Some(
                 matches!(p.state.as_str(), "online" | "active")
                     && p.class == "user"
-                    && matches!(p.kind.as_str(), "wayland" | "x11")
-            }
+                    && matches!(p.kind.as_str(), "wayland" | "x11"),
+            ),
             Err(e) => {
                 log::warn(&format!("cannot inspect session {id:?}: {e}"));
-                false
+                None
             }
         }
     }
@@ -752,14 +778,16 @@ impl Broker {
 
     /// After an online login: note it, and offer to set a local password if
     /// there is none, then, with `tpm`, a PIN if there is none, then, with
-    /// `offline_passkey` at the greeter, a passkey if there is none. Nothing
-    /// here fails the login, except a shim that is gone.
+    /// `offline_passkey` at the greeter, a passkey if there is none. With
+    /// `offline_reset` at the `greeter`, an enrolled password or PIN may be
+    /// replaced. Nothing here fails the login, except a shim that is gone.
     fn enrol(
         &self,
         offline: &Offline,
         provider: &Provider,
         begin: &Begin,
         who: &Identity,
+        greeter: bool,
         conv: &mut Conversation<'_>,
     ) -> io::Result<()> {
         let failed = |e: &dyn fmt::Display| {
@@ -784,17 +812,34 @@ impl Broker {
                 return Ok(());
             }
         };
-        let password = enrolled.password
-            || choose(conv, &PASSWORD, |password| {
+        let reset = greeter && provider.offline_reset;
+        let password = if enrolled.password {
+            if reset {
+                choose(conv, &NEW_PASSWORD, |password| {
+                    auth.replace_password(uid, password)
+                        .map_err(|e| failed(&e))
+                        .is_ok()
+                })?;
+            }
+            true
+        } else {
+            choose(conv, &PASSWORD, |password| {
                 auth.enroll_password(uid, password)
                     .map_err(|e| failed(&e))
                     .is_ok()
-            })?;
+            })?
+        };
         // A PIN is only as safe as the TPM's limit on guessing it.
-        if password && !enrolled.pin && provider.hsm_type == Some(HsmType::Tpm) {
-            choose(conv, &PIN, |pin| {
-                auth.enroll_pin(uid, pin).map_err(|e| failed(&e)).is_ok()
-            })?;
+        if password && provider.hsm_type == Some(HsmType::Tpm) {
+            if !enrolled.pin {
+                choose(conv, &PIN, |pin| {
+                    auth.enroll_pin(uid, pin).map_err(|e| failed(&e)).is_ok()
+                })?;
+            } else if reset {
+                choose(conv, &NEW_PIN, |pin| {
+                    auth.replace_pin(uid, pin).map_err(|e| failed(&e)).is_ok()
+                })?;
+            }
         }
         // Last, as Cancel or a replugged key ends the login from here on.
         if password
@@ -933,6 +978,7 @@ impl Broker {
         begin: &Begin,
         who: &Identity,
         enrol: Option<&Offline>,
+        greeter: bool,
         conv: &mut Conversation<'_>,
     ) -> io::Result<Verdict> {
         let owner = self.owner.as_deref();
@@ -951,7 +997,7 @@ impl Broker {
             .and(self.sessions.as_ref())
             .map(|sessions| sessions.hold(&who.login));
         if let Some(offline) = enrol {
-            self.enrol(offline, provider, begin, who, conv)?;
+            self.enrol(offline, provider, begin, who, greeter, conv)?;
             conv.idle(Duration::ZERO)?;
         }
         if let Some(sessions) = &self.sessions {

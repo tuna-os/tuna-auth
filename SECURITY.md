@@ -280,8 +280,11 @@ For each reviewer in the gate above. Each item names where to look.
       chooses the password, of at least 8 characters, and with `tpm` the PIN,
       also at a later sign-in while none is set. Every online sign-in answered `PermDenied` removes it,
       so anyone at the greeter who can approve or deny a device code with an
-      account of their own can remove another login's. No sign-in replaces a
-      forgotten one. The login index and UIDs
+      account of their own can remove another login's. No sign-in replaces one
+      unless a provider sets `offline_reset`: then only after such a sign-in at
+      `gdm-switchable-auth` while logind answers that the login has no screen,
+      never when it cannot say, and the new secret starts with a clean limiter.
+      The login index and UIDs
       (`crates/tuna-idbroker/src/offline.rs`).
 - [ ] Unlock detection: `gdm-switchable-auth` and a logind session of that
       login with a seat, class `user`, type `wayland` or `x11`, not `closing`. A failed lookup is treated as a login, which offers web
