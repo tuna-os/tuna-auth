@@ -3,9 +3,10 @@
 **Status: decided, opt-in only.** tuna-auth is enabled in no TunaOS image
 until the external security review in
 [tuna-os/tuna-desktop#1695](https://github.com/tuna-os/tuna-desktop/issues/1695)
-passes. This policy, and the layer the broker will call to apply it, are
-implemented in `crates/tuna-auth-offline`; `tuna-idbroker` does not call it
-yet.
+passes. This policy, and the layer the broker calls to apply it, are
+implemented in `crates/tuna-auth-offline`. `tuna-idbroker` uses it for one
+thing so far: unlocking the screen with a local password, for providers with
+`hsm_type = "soft"`.
 
 ## Decisions
 
@@ -125,8 +126,69 @@ attempts. The outcomes map to PAM as follows:
 | `Denied`, `DeniedAndInvalidated` | `PermDenied` |
 | `UseOnline`, `NotEnrolled`, `Unavailable` | `AuthErr` |
 
+## Local-password unlock in the broker
+
+A provider opts in with `hsm_type = "soft"`. Without it nothing is enrolled or
+checked. `tpm` and any other value are a configuration error for now; the
+broker never replaces `tpm` with `soft`.
+
+State, under the broker's `StateDirectory`: `offline/` (0700, records and
+`soft.key`), `uids` (one UID per issuer and subject, to be shared with userdb)
+and `logins` (lowercased login to provider and UID). A damaged `logins` file or
+record authenticates nobody (`AuthInfoUnavail`); a damaged `logins` file also
+stops enrolment until an administrator removes it.
+
+- **Enrolment** happens only after an online sign-in at the greeter that the
+  provider's rules admit, when no password is enrolled. The broker asks for a
+  local password of at least 8 characters, twice. A shorter one is asked for
+  again, up to three times. An empty answer skips it. An unequal or unreadable
+  answer, or a failure to store it, ends it too, and the person is told that no
+  password was set. The login succeeds in every case. No PIN is asked for.
+  While this is open, a refused refresh of an earlier sign-in leaves the record
+  alone; if the new sign-in is then not recorded, the record is removed.
+- **Unlock detection:** the service is `gdm-switchable-auth` and logind lists a
+  session of that login with a seat, of class `user`, type `wayland` or `x11`,
+  and state `active` or `online`. A console login, or a logged-out session that
+  is `closing` because processes are left, is not a lock screen. If logind
+  cannot be asked, the request is treated as a login, and the failure is logged.
+- **At an unlock** with an enrolled password, only that password is offered and
+  nothing is sent over the network. The broker passes `Unreachable` to the
+  policy, so that the cached password counts for `offline_max_days`: `Active`
+  would answer "sign in online", and the lock screen could never accept it. If
+  the broker knows the account is disabled, it passes `Disabled`.
+- **With nothing enrolled**, the lock screen keeps offering web login, so that
+  nobody is stranded.
+- **Keeping it current:** a successful token refresh counts as an online check.
+  A refused refresh grant, removing the account from the broker
+  (`Sessions::remove_user`, which nothing in the daemon calls yet; no provider
+  report of a removal is read either), or an online sign-in that the
+  broker answers with `PermDenied` removes that login's local password. That
+  covers a login the provider's rules here refuse, an ID token without a
+  verified email, and a device grant answered `access_denied`, also when the
+  person who approved or denied it used another account. An `allow` change
+  takes effect on the local password only at the next online sign-in.
+
+Once a password is enrolled, a forgotten password or an expired
+`offline_max_days` cannot be repaired from that lock screen. Refreshes keep the
+record current only while the broker holds the session, which a restart of the
+broker ends.
+
+**No sign-in replaces a forgotten password.** An admitted online sign-in at the
+greeter renews the offline period but keeps the password, so every later lock
+screen still asks for the old one. Choosing a new one is left to a later slice.
+Until then an administrator removes the user's record. The `logins` file lists
+the lowercased login in hex, then the provider and the UID:
+
+```sh
+printf %s 'alice@example.org' | od -An -v -tx1 | tr -d ' \n'; echo
+sudo cat /var/lib/tuna-idbroker/logins
+sudo rm /var/lib/tuna-idbroker/offline/<uid>.offline
+```
+
+With the record gone, the lock screen offers web login again, and the next
+online sign-in at the greeter asks for a new local password.
+
 ## What remains
 
-- Calling `OfflineAuth` and `Conversation` from `tuna-idbroker`.
-- The `hsm_type` configuration key.
-- `DeviceAllow` for `/dev/tpmrm0` in the broker's unit.
+- PIN and TPM, with `DeviceAllow` for `/dev/tpmrm0` in the broker's unit.
+- Offline login at the greeter when the provider is unreachable.

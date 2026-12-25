@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
-use std::sync::{Mutex, MutexGuard, PoisonError};
+use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::thread;
 use std::time::{Duration, SystemTime};
 
@@ -28,6 +28,7 @@ use crate::config::Provider;
 use crate::discovery;
 use crate::http::{self, Client, Response};
 use crate::log;
+use crate::offline::Offline;
 use crate::registration::{self, OAuthClient, Registrar};
 
 /// How often [`Sessions::run`] looks at the sessions.
@@ -143,6 +144,8 @@ struct Inner {
     /// Refreshes in flight, by login key and generation. Removing a user
     /// takes theirs out, which tells the reply that its token is unwanted.
     refreshing: HashSet<(String, u64)>,
+    /// Sign-ins that are enrolling, by login key: see [`Sessions::hold`].
+    held: HashMap<String, u32>,
 }
 
 impl Inner {
@@ -237,12 +240,47 @@ struct Decided {
     decision: Decision,
 }
 
+/// See [`Sessions::hold`].
+pub(crate) struct Hold<'a> {
+    sessions: &'a Sessions,
+    key: String,
+}
+
+impl Drop for Hold<'_> {
+    fn drop(&mut self) {
+        let dead = {
+            let mut inner = self.sessions.inner();
+            if let Some(holds) = inner.held.get_mut(&self.key) {
+                *holds -= 1;
+                if *holds > 0 {
+                    return;
+                }
+            }
+            inner.held.remove(&self.key);
+            // No new sign-in took the place of a refused one.
+            inner
+                .users
+                .get(&self.key)
+                .filter(|e| e.status != IdpStatus::Active)
+                .map(|e| (e.provider.clone(), e.login.clone()))
+        };
+        if let Some((provider, login)) = dead
+            && let Some(offline) = self.sessions.offline(&provider)
+        {
+            offline.invalidate(&provider, &login);
+        }
+    }
+}
+
 pub struct Sessions {
     http: Client,
     registrar: Registrar,
     credentials_dir: Option<PathBuf>,
     screen_lock: Box<dyn ScreenLock>,
+    offline: Option<Arc<Offline>>,
     inner: Mutex<Inner>,
+    /// Held while a refresh changes the offline cache, after `inner`.
+    upkeep: Mutex<()>,
 }
 
 impl fmt::Debug for Sessions {
@@ -263,7 +301,9 @@ impl Sessions {
             registrar,
             credentials_dir: std::env::var_os("CREDENTIALS_DIRECTORY").map(PathBuf::from),
             screen_lock: Box::new(LogOnly),
+            offline: None,
             inner: Mutex::default(),
+            upkeep: Mutex::default(),
         }
     }
 
@@ -275,6 +315,31 @@ impl Sessions {
     pub fn with_screen_lock(mut self, screen_lock: Box<dyn ScreenLock>) -> Self {
         self.screen_lock = screen_lock;
         self
+    }
+
+    /// Keep the offline records of providers with `hsm_type` current.
+    pub fn with_offline(mut self, offline: Arc<Offline>) -> Self {
+        self.offline = Some(offline);
+        self
+    }
+
+    /// The offline cache, if `provider` uses it.
+    pub(crate) fn offline(&self, provider: &Provider) -> Option<&Offline> {
+        provider.hsm_type.and(self.offline.as_deref())
+    }
+
+    /// While the result lives, a refused refresh of an earlier sign-in of
+    /// `login` leaves the offline record alone: a new sign-in is writing it.
+    /// If none has replaced the refused one by then, the record goes.
+    pub(crate) fn hold(&self, login: &str) -> Hold<'_> {
+        let key = login.to_lowercase();
+        *self.inner().held.entry(key.clone()).or_default() += 1;
+        // A change decided before the hold is over once this is free.
+        drop(self.upkeep.lock().unwrap_or_else(PoisonError::into_inner));
+        Hold {
+            sessions: self,
+            key,
+        }
     }
 
     /// The transport, registrar and client secrets, shared with sign-in.
@@ -348,9 +413,14 @@ impl Sessions {
         self.inner().revocations.len()
     }
 
-    /// Forget a user at once, then revoke their refresh token.
+    /// Forget a user at once, with their local password, then revoke their
+    /// refresh token. The password goes also without a session, as after a
+    /// restart.
     pub fn remove_user(&self, login: &str, now: SystemTime) {
         let removed = self.inner().forget(&login.to_lowercase(), now);
+        if let Some(offline) = &self.offline {
+            offline.remove(login);
+        }
         if let Some(revocation) = removed {
             self.revoke(revocation);
         }
@@ -446,8 +516,14 @@ impl Sessions {
             match d.decision {
                 Decision::LockSession => self.screen_lock.lock_session(&entry.login),
                 Decision::RevokeAndForget => {
+                    let login = entry.login.clone();
                     if let Some(revocation) = inner.forget(&d.key, now) {
                         inner.revocations.push(revocation);
+                    }
+                    // Disk work, and a check may hold the store: unlocked.
+                    drop(inner);
+                    if let Some(offline) = &self.offline {
+                        offline.remove(&login);
                     }
                 }
                 Decision::Allow | Decision::AllowOffline | Decision::Deny(_) => {}
@@ -480,6 +556,7 @@ impl Sessions {
             Refreshed::Failed(s) => s.online,
         };
         inner.mark(&provider.id, online, now);
+        let held = inner.held.contains_key(key);
         let rotated = matches!(&reply, Refreshed::Tokens(t) if t.refresh_token.is_some());
         if !inner.refreshing.remove(&(key.to_owned(), generation)) {
             // Removed meanwhile, even if signed in again since. A rotated
@@ -509,6 +586,8 @@ impl Sessions {
             }
             return;
         };
+        // What to tell the offline cache, once the users are unlocked.
+        let mut vouched = None;
         match reply {
             Refreshed::Tokens(tokens) => {
                 if let Some(rotated) = tokens.refresh_token {
@@ -518,9 +597,13 @@ impl Sessions {
                 entry.last_verified_online = now;
                 entry.failures = 0;
                 entry.retry_at = SystemTime::UNIX_EPOCH;
+                vouched = Some((entry.login.clone(), true));
             }
             Refreshed::InvalidGrant => {
                 entry.status = IdpStatus::Disabled;
+                // Once: a later tick must not delete what a new sign-in
+                // enrols while this entry is still here.
+                vouched = (!held).then(|| (entry.login.clone(), false));
                 log::warn(&format!(
                     "provider {}: refresh grant of {:?} is no longer valid",
                     provider.id, entry.login
@@ -533,6 +616,15 @@ impl Sessions {
                     entry.retry_at = now + Connectivity::backoff(entry.failures);
                 }
                 log::warn(&format!("provider {}: refresh: {}", provider.id, s.what));
+            }
+        }
+        let _upkeep = self.upkeep.lock().unwrap_or_else(PoisonError::into_inner);
+        drop(inner);
+        if let (Some(offline), Some((login, ok))) = (self.offline(&provider), vouched) {
+            if ok {
+                offline.verified_online(&provider, &login, now);
+            } else {
+                offline.invalidate(&provider, &login);
             }
         }
     }
@@ -767,6 +859,27 @@ mod tests {
         assert!(sessions.user(USER).is_none());
         // The provider is away, so the revocation waits.
         assert_eq!(sessions.pending_revocations(), 1);
+    }
+
+    #[test]
+    fn a_removed_user_loses_the_local_password_on_the_next_tick() {
+        let dir = Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("../../target")
+            .join(format!("removed-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let offline = Arc::new(Offline::open(&dir).unwrap());
+        let home = provider("http://127.0.0.1:1");
+        let uid = offline.remember(&home, USER, "iss", "sub").unwrap();
+        offline
+            .auth()
+            .record_online(uid, SystemTime::UNIX_EPOCH)
+            .unwrap();
+        offline.auth().enroll_password(uid, b"local pw").unwrap();
+        let sessions = signed_in(IdpStatus::Removed).with_offline(offline.clone());
+        sessions.tick(SystemTime::UNIX_EPOCH);
+        assert!(!offline.auth().enrolled(uid).unwrap().password);
+        fs::remove_dir_all(dir).unwrap();
     }
 
     struct Count(Arc<AtomicUsize>);

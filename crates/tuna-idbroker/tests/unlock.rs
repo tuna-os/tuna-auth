@@ -1,0 +1,652 @@
+//! Local-password unlock: a mock provider on loopback, a fake logind, and
+//! `Broker::serve` over a socket pair with the shim's side played here.
+#![allow(clippy::unwrap_used)]
+
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::net::UnixStream;
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use ring::rand::SystemRandom;
+use ring::signature::{Ed25519KeyPair, KeyPair as _};
+use serde_json::json;
+use tuna_auth_offline::{HsmType, OfflineAuth};
+use tuna_auth_proto::{
+    self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Secret, Verdict, caps,
+};
+use tuna_auth_session::IdpStatus;
+use tuna_idbroker::config::Config;
+use tuna_idbroker::http::Client;
+use tuna_idbroker::logind::{Logind, Properties, Session};
+use tuna_idbroker::offline::Offline;
+use tuna_idbroker::pam::Broker;
+use tuna_idbroker::registration::Registrar;
+use tuna_idbroker::session::Sessions;
+
+const USER: &str = "alice@example.org";
+const PICK_EIDP: &str = r#"{"authSelection":{"status":"Ok","eidp":{}}}"#;
+const PW: &str = "local pw";
+
+fn password(pw: &str) -> String {
+    json!({"authSelection": {"status": "Ok", "password": {"password": pw}}}).to_string()
+}
+
+fn b64(bytes: &[u8]) -> String {
+    const T: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789-_";
+    let mut out = String::new();
+    for c in bytes.chunks(3) {
+        let mut n = 0u32;
+        for i in 0..3 {
+            n = (n << 8) | u32::from(*c.get(i).unwrap_or(&0));
+        }
+        for i in 0..=c.len() {
+            out.push(T[((n >> (18 - 6 * i)) & 63) as usize] as char);
+        }
+    }
+    out
+}
+
+/// The provider. Refresh grants fail once `disabled` is set. `denied` answers
+/// the device grant with `access_denied`, `unverified` leaves the email
+/// unverified, and a stream in `hang_up` is shut down at the token request.
+struct Idp {
+    denied: Arc<AtomicBool>,
+    unverified: Arc<AtomicBool>,
+    hang_up: Arc<Mutex<Option<UnixStream>>>,
+    base: String,
+    requests: Arc<Mutex<Vec<String>>>,
+    disabled: Arc<AtomicBool>,
+}
+
+fn read_request(s: &mut TcpStream) -> String {
+    let mut got = Vec::new();
+    let mut buf = [0; 4096];
+    loop {
+        let text = String::from_utf8_lossy(&got).into_owned();
+        if let Some((head, body)) = text.split_once("\r\n\r\n") {
+            let len = head
+                .to_ascii_lowercase()
+                .lines()
+                .find_map(|l| l.strip_prefix("content-length:")?.trim().parse().ok())
+                .unwrap_or(0);
+            if body.len() >= len {
+                return text;
+            }
+        }
+        match s.read(&mut buf) {
+            Ok(0) | Err(_) => return text,
+            Ok(n) => got.extend_from_slice(&buf[..n]),
+        }
+    }
+}
+
+fn idp() -> Idp {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let base = format!("http://{}", listener.local_addr().unwrap());
+    let requests = Arc::new(Mutex::new(Vec::new()));
+    let disabled = Arc::new(AtomicBool::new(false));
+    let (b, seen, off) = (base.clone(), requests.clone(), disabled.clone());
+    let denied = Arc::new(AtomicBool::new(false));
+    let unverified = Arc::new(AtomicBool::new(false));
+    let hang_up = Arc::new(Mutex::new(None::<UnixStream>));
+    let (deny, unverify, hang) = (denied.clone(), unverified.clone(), hang_up.clone());
+    let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
+    let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
+    thread::spawn(move || {
+        for s in listener.incoming() {
+            let mut s = s.unwrap();
+            let request = read_request(&mut s);
+            seen.lock().unwrap().push(request.clone());
+            let now = SystemTime::now().duration_since(UNIX_EPOCH).unwrap();
+            let now = now.as_secs();
+            let (status, body) = if request.starts_with("POST /device ") {
+                let body = json!({"device_code": "dc", "user_code": "WXYZ",
+                    "verification_uri": "https://idp.example/device",
+                    "expires_in": 300, "interval": 1});
+                (200, body)
+            } else if request.starts_with("POST /token ") {
+                if let Some(shim) = hang.lock().unwrap().take() {
+                    shim.shutdown(Shutdown::Both).unwrap();
+                }
+                if deny.load(Ordering::SeqCst) {
+                    (400, json!({"error": "access_denied"}))
+                } else if off.load(Ordering::SeqCst) {
+                    (400, json!({"error": "invalid_grant"}))
+                } else {
+                    let claims = json!({"iss": b, "sub": "u1", "aud": "mine", "iat": now,
+                        "exp": now + 600, "email": USER, 
+                        "email_verified": !unverify.load(Ordering::SeqCst)});
+                    let head = b64(br#"{"alg":"EdDSA","kid":"k1"}"#);
+                    let signed = format!("{head}.{}", b64(claims.to_string().as_bytes()));
+                    let id_token =
+                        format!("{signed}.{}", b64(key.sign(signed.as_bytes()).as_ref()));
+                    let body = json!({"access_token": "at", "refresh_token": "rt",
+                        "expires_in": 3600, "id_token": id_token});
+                    (200, body)
+                }
+            } else if request.starts_with("GET /jwks ") {
+                let jwk = json!({"kty": "OKP", "crv": "Ed25519", "kid": "k1",
+                    "x": b64(key.public_key().as_ref())});
+                (200, json!({"keys": [jwk]}))
+            } else {
+                let body = json!({"issuer": b, "token_endpoint": format!("{b}/token"),
+                    "device_authorization_endpoint": format!("{b}/device"),
+                    "jwks_uri": format!("{b}/jwks")});
+                (200, body)
+            };
+            let body = body.to_string();
+            let _ = write!(
+                s,
+                "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len()
+            );
+        }
+    });
+    Idp {
+        base,
+        requests,
+        disabled,
+        denied,
+        unverified,
+        hang_up,
+    }
+}
+
+/// An empty directory, removed on drop.
+struct Dir(PathBuf);
+
+impl Dir {
+    fn new() -> Self {
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let n = NEXT.fetch_add(1, Ordering::SeqCst);
+        let p = Path::new(env!("CARGO_TARGET_TMPDIR"))
+            .join(format!("unlock-{}-{n}", std::process::id()));
+        let _ = fs::remove_dir_all(&p);
+        fs::create_dir(&p).unwrap();
+        Dir(p)
+    }
+
+    fn uid(&self) -> u32 {
+        let uids = fs::read_to_string(self.0.join("uids")).unwrap();
+        uids.split(' ').next().unwrap().parse().unwrap()
+    }
+
+    fn auth(&self) -> OfflineAuth {
+        OfflineAuth::open(self.0.join("offline"), HsmType::Soft, None).unwrap()
+    }
+
+    fn record(&self) -> PathBuf {
+        self.0
+            .join("offline")
+            .join(format!("{}.offline", self.uid()))
+    }
+}
+
+impl Drop for Dir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+/// logind with one session of this user and seat, or none that answers.
+struct Seat(Option<(&'static str, &'static str)>);
+
+impl Logind for Seat {
+    fn sessions(&self) -> Result<Vec<Session>, String> {
+        let (user, seat) = self.0.ok_or("no bus")?;
+        Ok(vec![Session {
+            id: "1".into(),
+            user: user.into(),
+            seat: seat.into(),
+        }])
+    }
+
+    fn properties(&self, _: &str) -> Result<Properties, String> {
+        Ok(properties("active", "user", "wayland"))
+    }
+
+    fn lock(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+fn properties(state: &str, class: &str, kind: &str) -> Properties {
+    Properties {
+        state: state.into(),
+        class: class.into(),
+        kind: kind.into(),
+    }
+}
+
+/// [`LOCKED`], but the session has these properties, or none that answer.
+struct Seated(Option<[&'static str; 3]>);
+
+impl Logind for Seated {
+    fn sessions(&self) -> Result<Vec<Session>, String> {
+        LOCKED.sessions()
+    }
+
+    fn properties(&self, _: &str) -> Result<Properties, String> {
+        let [state, class, kind] = self.0.ok_or("session gone")?;
+        Ok(properties(state, class, kind))
+    }
+
+    fn lock(&self, _: &str) -> Result<(), String> {
+        Ok(())
+    }
+}
+
+const LOCKED: Seat = Seat(Some(("Alice@Example.org", "seat0")));
+const AWAY: Seat = Seat(Some((USER, "")));
+
+struct Fixture {
+    broker: Broker,
+    sessions: Arc<Sessions>,
+}
+
+fn fixture(idp: &Idp, dir: &Dir, extra: &str, seat: Seat) -> Fixture {
+    let toml = format!(
+        "[[provider]]\nid = \"home\"\nkind = \"oidc\"\nissuer = \"{}\"\n\
+         client_id = \"mine\"\ndomains = [\"example.org\"]\n{extra}",
+        idp.base
+    );
+    let config = Config::from_sources([("t.toml", toml.as_str())]).unwrap();
+    let registrar = Registrar::new(Client::new(), dir.0.clone());
+    let offline = Arc::new(Offline::open(&dir.0).unwrap());
+    let sessions = Sessions::new(Client::new(), registrar).with_offline(offline);
+    let sessions = Arc::new(sessions);
+    let mut broker = Broker::new(config).with_oidc(sessions.clone());
+    broker.logind = Box::new(seat);
+    Fixture { broker, sessions }
+}
+
+const SOFT: &str = "allow = [\"anyone\"]\nhsm_type = \"soft\"\n";
+
+/// One transaction. `replies` answer the CustomJSON prompts in turn; when
+/// they run out the shim hangs up. `before_reply` runs before each answer.
+/// Gives the verdict and the prompts, with error messages as `error: ...`.
+fn run(
+    f: &Fixture,
+    replies: &[&str],
+    mut before_reply: impl FnMut(usize) + Send,
+) -> (Option<Verdict>, Vec<String>) {
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    thread::scope(|s| {
+        let shim = s.spawn(move || {
+            let begin = Begin {
+                op: PamOp::Authenticate,
+                flags: 0,
+                caps: caps::GDM_CUSTOM_JSON,
+                service: "gdm-switchable-auth".into(),
+                user: USER.into(),
+                rhost: String::new(),
+                ruser: String::new(),
+                tty: String::new(),
+            };
+            let begin = ClientMsg::Begin(begin).encode().unwrap();
+            proto::write_frame(&mut b, &begin).unwrap();
+            let mut prompts = Vec::new();
+            let mut asked = 0;
+            loop {
+                match BrokerMsg::decode(&proto::read_frame(&mut b).unwrap()).unwrap() {
+                    BrokerMsg::Prompt(Prompt::CustomJson { json, .. }) => {
+                        prompts.push(json);
+                        asked += 1;
+                        before_reply(asked);
+                        let Some(reply) = replies.get(asked - 1) else {
+                            return (None, prompts);
+                        };
+                        let reply = ClientMsg::Reply(Reply::Json(Secret::from(*reply)));
+                        proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+                    }
+                    BrokerMsg::Prompt(Prompt::Error(text)) => {
+                        prompts.push(format!("error: {text}"));
+                        let reply = ClientMsg::Reply(Reply::None);
+                        proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+                    }
+                    BrokerMsg::Verdict(v) => return (Some(v), prompts),
+                    m => panic!("{m:?}"),
+                }
+            }
+        });
+        let _ = f.broker.serve(&mut a);
+        drop(a);
+        shim.join().unwrap()
+    })
+}
+
+fn talk(f: &Fixture, replies: &[&str]) -> (Option<Verdict>, Vec<String>) {
+    run(f, replies, |_| {})
+}
+
+/// Sign in at the greeter and set the local password.
+fn enrol(idp: &Idp, dir: &Dir) {
+    let greeter = fixture(idp, dir, SOFT, AWAY);
+    let pw = password(PW);
+    let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert_eq!(prompts.len(), 3);
+    assert!(prompts[1].contains("local password"), "{}", prompts[1]);
+    assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+}
+
+#[test]
+fn enrol_then_unlock_without_the_provider() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let asked = idp.requests.lock().unwrap().len();
+    // A restarted broker.
+    let locked = fixture(&idp, &dir, SOFT, LOCKED);
+    let (verdict, prompts) = talk(&locked, &[&password(PW)]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("password"));
+    assert!(!prompts[0].contains("eidp"), "{}", prompts[0]);
+    assert_eq!(idp.requests.lock().unwrap().len(), asked);
+
+    let (verdict, _) = talk(&locked, &[&password("wrong")]);
+    assert_eq!(verdict, Some(Verdict::AuthErr));
+    let (verdict, _) = talk(&locked, &[PICK_EIDP]);
+    assert_eq!(verdict, Some(Verdict::AuthErr));
+}
+
+#[test]
+fn an_enrolled_user_without_a_seat_or_logind_gets_web_login() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    for seat in [AWAY, Seat(None), Seat(Some(("bob", "seat0")))] {
+        let greeter = fixture(&idp, &dir, SOFT, seat);
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        // Enrolled already: not asked again.
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("eidp"));
+    }
+}
+
+#[test]
+fn a_skipped_enrolment_still_logs_in() {
+    let (pw, other, empty) = (password(PW), password("other"), password(""));
+    for replies in [
+        vec![PICK_EIDP, &empty],
+        vec![PICK_EIDP, &pw, &other],
+        vec![PICK_EIDP, "nonsense"],
+    ] {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = fixture(&idp, &dir, SOFT, AWAY);
+        let (verdict, prompts) = talk(&greeter, &replies);
+        assert_eq!(verdict, Some(Verdict::Success));
+        // Whoever did not skip on purpose is told that nothing was set.
+        let skipped = replies.last() == Some(&empty.as_str());
+        let told = prompts.iter().filter(|p| p.starts_with("error: ")).count();
+        assert_eq!(told, usize::from(!skipped), "{prompts:?}");
+        assert_eq!(prompts.len(), replies.len() + told);
+        assert!(greeter.sessions.user(USER).is_some());
+        assert!(!dir.auth().enrolled(dir.uid()).unwrap().password);
+        // Nobody is stranded at the lock screen.
+        let locked = fixture(&idp, &dir, SOFT, LOCKED);
+        let (verdict, prompts) = talk(&locked, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        // Nor is anyone enrolled from there.
+        assert_eq!(prompts.len(), 1);
+        assert!(prompts[0].contains("eidp"));
+    }
+}
+
+#[test]
+fn a_hang_up_at_enrolment_records_no_session() {
+    let (idp, dir) = (idp(), Dir::new());
+    let greeter = fixture(&idp, &dir, SOFT, AWAY);
+    let (verdict, _) = talk(&greeter, &[PICK_EIDP]);
+    assert_eq!(verdict, None);
+    assert_eq!(greeter.sessions.user(USER), None);
+}
+
+#[test]
+fn without_hsm_type_nothing_changes() {
+    let (idp, dir) = (idp(), Dir::new());
+    for seat in [AWAY, LOCKED] {
+        let f = fixture(&idp, &dir, "allow = [\"anyone\"]\n", seat);
+        let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 1);
+    }
+    assert!(!dir.0.join("uids").exists());
+    assert!(!dir.0.join("logins").exists());
+}
+
+#[test]
+fn an_expired_offline_period_is_denied() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    dir.auth().record_online(dir.uid(), UNIX_EPOCH).unwrap();
+    let locked = fixture(&idp, &dir, SOFT, LOCKED);
+    let (verdict, _) = talk(&locked, &[&password(PW)]);
+    assert_eq!(verdict, Some(Verdict::PermDenied));
+}
+
+#[test]
+fn a_refresh_keeps_the_record_current_and_a_disabled_account_loses_it() {
+    let (idp, dir) = (idp(), Dir::new());
+    let both = fixture(&idp, &dir, SOFT, AWAY);
+    let pw = password(PW);
+    talk(&both, &[PICK_EIDP, &pw, &pw]);
+    let record = dir.record();
+    dir.auth().record_online(dir.uid(), UNIX_EPOCH).unwrap();
+    let old = fs::read(&record).unwrap();
+    let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+    both.sessions.tick(later);
+    assert_ne!(fs::read(&record).unwrap(), old);
+
+    // Disabled while the lock screen is asking.
+    let mut locked = both;
+    locked.broker.logind = Box::new(LOCKED);
+    idp.disabled.store(true, Ordering::SeqCst);
+    let sessions = locked.sessions.clone();
+    let (verdict, _) = run(&locked, &[&pw], |_| {
+        sessions.tick(later + Duration::from_secs(2 * 3600));
+        assert!(!record.exists());
+    });
+    assert_eq!(verdict, Some(Verdict::PermDenied));
+    assert!(!record.exists());
+}
+
+#[test]
+fn a_refused_sign_in_removes_the_record() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let extra = "allow = [\"user:bob@example.org\"]\nhsm_type = \"soft\"\n";
+    let greeter = fixture(&idp, &dir, extra, AWAY);
+    let (verdict, _) = talk(&greeter, &[PICK_EIDP]);
+    assert_eq!(verdict, Some(Verdict::PermDenied));
+    assert!(!dir.record().exists());
+}
+
+#[test]
+fn a_refusal_from_the_online_sign_in_removes_the_record() {
+    for refusal in ["access_denied", "unverified email"] {
+        let (idp, dir) = (idp(), Dir::new());
+        enrol(&idp, &dir);
+        let flag = match refusal {
+            "access_denied" => &idp.denied,
+            _ => &idp.unverified,
+        };
+        flag.store(true, Ordering::SeqCst);
+        let greeter = fixture(&idp, &dir, SOFT, AWAY);
+        let (verdict, _) = talk(&greeter, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::PermDenied), "{refusal}");
+        assert!(!dir.record().exists(), "{refusal}");
+    }
+}
+
+#[test]
+fn a_refusal_removes_the_record_although_the_shim_is_gone() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let extra = "allow = [\"user:bob@example.org\"]\nhsm_type = \"soft\"\n";
+    let greeter = fixture(&idp, &dir, extra, AWAY);
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    *idp.hang_up.lock().unwrap() = Some(b.try_clone().unwrap());
+    thread::scope(|s| {
+        s.spawn(move || {
+            let begin = Begin {
+                op: PamOp::Authenticate,
+                flags: 0,
+                caps: caps::GDM_CUSTOM_JSON,
+                service: "gdm-switchable-auth".into(),
+                user: USER.into(),
+                rhost: String::new(),
+                ruser: String::new(),
+                tty: String::new(),
+            };
+            let begin = ClientMsg::Begin(begin).encode().unwrap();
+            proto::write_frame(&mut b, &begin).unwrap();
+            proto::read_frame(&mut b).unwrap();
+            let reply = ClientMsg::Reply(Reply::Json(Secret::from(PICK_EIDP)));
+            proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+        });
+        let _ = greeter.broker.serve(&mut a);
+    });
+    assert!(idp.hang_up.lock().unwrap().is_none());
+    assert!(!dir.record().exists());
+}
+
+/// The administrator's step for a forgotten password, in
+/// docs/offline-policy.md: no sign-in replaces one.
+#[test]
+fn removing_the_record_lets_a_new_password_be_set() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    fs::remove_file(dir.record()).unwrap();
+    enrol(&idp, &dir);
+}
+
+#[test]
+fn damaged_state_authenticates_nobody() {
+    for damaged in ["record", "logins"] {
+        let (idp, dir) = (idp(), Dir::new());
+        enrol(&idp, &dir);
+        let path = match damaged {
+            "record" => dir.record(),
+            _ => dir.0.join("logins"),
+        };
+        fs::write(path, "damaged\n").unwrap();
+        let locked = fixture(&idp, &dir, SOFT, LOCKED);
+        let got = talk(&locked, &[&password(PW)]);
+        assert_eq!(got, (Some(Verdict::AuthInfoUnavail), vec![]), "{damaged}");
+    }
+}
+
+#[test]
+fn only_a_graphical_session_that_is_not_closing_is_a_lock_screen() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let mut f = fixture(&idp, &dir, SOFT, AWAY);
+    for other in [
+        // Logged out, with a process left behind.
+        Some(["closing", "user", "wayland"]),
+        Some(["active", "greeter", "wayland"]),
+        Some(["active", "manager", "unspecified"]),
+        // A console login: nothing there to unlock.
+        Some(["active", "user", "tty"]),
+        None,
+    ] {
+        f.broker.logind = Box::new(Seated(other));
+        let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success), "{other:?}");
+        assert!(prompts[0].contains("eidp"), "{other:?}");
+    }
+    for locked in [["online", "user", "x11"], ["active", "user", "wayland"]] {
+        f.broker.logind = Box::new(Seated(Some(locked)));
+        let (verdict, prompts) = talk(&f, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success), "{locked:?}");
+        assert!(!prompts[0].contains("eidp"), "{locked:?}");
+    }
+}
+
+#[test]
+fn a_short_password_is_asked_for_again() {
+    let (idp, dir) = (idp(), Dir::new());
+    let greeter = fixture(&idp, &dir, SOFT, AWAY);
+    let (short, pw) = (password("seven77"), password(PW));
+    let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &short, &pw, &pw]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert!(prompts[1].contains("8 characters"), "{}", prompts[1]);
+    assert!(prompts[2].contains("Too short"), "{}", prompts[2]);
+    assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+}
+
+#[test]
+fn short_passwords_alone_enrol_nothing() {
+    let (idp, dir) = (idp(), Dir::new());
+    let greeter = fixture(&idp, &dir, SOFT, AWAY);
+    // Seven characters in more than eight bytes.
+    let (one, wide) = (
+        password("a"),
+        password("\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}\u{e9}"),
+    );
+    let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &one, &wide, &one]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert!(
+        prompts.last().unwrap().starts_with("error: "),
+        "{prompts:?}"
+    );
+    assert_eq!(prompts.len(), 5);
+    assert!(!dir.auth().enrolled(dir.uid()).unwrap().password);
+}
+
+/// A second sign-in, whose enrolment is open while the first one's refresh
+/// grant turns out to be dead.
+fn refused_refresh_during_enrolment(idp: &Idp, dir: &Dir, replies: &[&str]) -> Fixture {
+    let f = fixture(idp, dir, SOFT, AWAY);
+    talk(&f, &[PICK_EIDP, &password("")]);
+    let sessions = f.sessions.clone();
+    let later = SystemTime::now() + Duration::from_secs(2 * 3600);
+    run(&f, replies, |prompt| {
+        if prompt == 2 {
+            idp.disabled.store(true, Ordering::SeqCst);
+            sessions.tick(later);
+        }
+    });
+    f
+}
+
+#[test]
+fn an_old_refresh_grant_does_not_discard_the_new_password() {
+    let (idp, dir) = (idp(), Dir::new());
+    let pw = password(PW);
+    let f = refused_refresh_during_enrolment(&idp, &dir, &[PICK_EIDP, &pw, &pw]);
+    assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+    assert_eq!(f.sessions.user(USER).unwrap().status, IdpStatus::Active);
+}
+
+/// Without a new session, the refusal still stands.
+#[test]
+fn a_refused_refresh_counts_once_an_enrolment_is_given_up() {
+    let (idp, dir) = (idp(), Dir::new());
+    let pw = password(PW);
+    let f = refused_refresh_during_enrolment(&idp, &dir, &[PICK_EIDP, &pw]);
+    assert_eq!(f.sessions.user(USER).unwrap().status, IdpStatus::Disabled);
+    assert!(!dir.record().exists());
+}
+
+#[test]
+fn removing_a_user_removes_the_local_password() {
+    for restarted in [false, true] {
+        let (idp, dir) = (idp(), Dir::new());
+        let mut f = fixture(&idp, &dir, SOFT, AWAY);
+        let pw = password(PW);
+        talk(&f, &[PICK_EIDP, &pw, &pw]);
+        if restarted {
+            f = fixture(&idp, &dir, SOFT, AWAY);
+        }
+        f.sessions
+            .remove_user("Alice@Example.org", SystemTime::now());
+        assert!(!dir.record().exists(), "restarted: {restarted}");
+    }
+}

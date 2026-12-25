@@ -224,8 +224,9 @@ For each reviewer in the gate above. Each item names where to look.
       `crates/tuna-auth-offline/src/store.rs` stores the record there,
       atomically and before a check's outcome is returned; it does not protect
       against someone who can write there or restore an old copy.
-      What remains is calling it from `tuna-idbroker`, the `hsm_type` config
-      key, and the `/dev/tpmrm0` `DeviceAllow`.
+      `tuna-idbroker` calls it for a local password with `hsm_type = "soft"`
+      only, where the key lies beside the records. What remains is PIN and TPM,
+      with the `/dev/tpmrm0` `DeviceAllow`.
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
@@ -238,6 +239,20 @@ For each reviewer in the gate above. Each item names where to look.
       `Debug`). The callback must be `OfflineAuth::check`
       (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
       policy, the lockout and the sealer to the stored record.
+- [ ] Local-password enrolment (`crates/tuna-idbroker/src/pam.rs`): only after
+      an admitted online sign-in at the greeter; whoever completes that sign-in
+      chooses the password, of at least 8 characters. Every online sign-in answered `PermDenied` removes it,
+      so anyone at the greeter who can approve or deny a device code with an
+      account of their own can remove another login's. No sign-in replaces a
+      forgotten one. The login index and UIDs
+      (`crates/tuna-idbroker/src/offline.rs`).
+- [ ] Unlock detection: `gdm-switchable-auth` and a logind session of that
+      login with a seat, class `user`, type `wayland` or `x11`, not `closing`. A failed lookup is treated as a login, which offers web
+      login. A greeter request for a user who already has such a session
+      counts as an unlock.
+- [ ] `Unreachable` at unlock: the provider is not asked, so an account
+      disabled there unlocks until a refresh notices, or until
+      `offline_max_days`. After a broker restart nothing refreshes.
 - [ ] The systemd unit's sandboxing (`systemd-analyze security`), and
       that the socket unit keeps the PAM socket root-only.
 - [ ] Configuration: strict parsing (unknown keys are errors), no

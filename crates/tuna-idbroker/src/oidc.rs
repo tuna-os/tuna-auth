@@ -201,7 +201,8 @@ impl Oidc {
         device.cap_countdown(u32::try_from(countdown.as_secs()).unwrap_or(u32::MAX));
         let mut driver = driver::Conversation::new(driver::Config {
             service: begin.service.clone(),
-            // Telling an unlock from a login comes with the offline factors.
+            // Also at a lock screen with no local password enrolled, which
+            // would otherwise have nothing to offer.
             context: Context::Greeter,
             user_kind: UserKind::Idp,
             password: false,
