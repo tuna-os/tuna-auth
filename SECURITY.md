@@ -235,9 +235,8 @@ For each reviewer in the gate above. Each item names where to look.
       ASCII digits. For reviewers: that is at most 11,000,000 values, so the
       PIN relies on the TPM's dictionary-attack lockout, whose limits are the
       TPM's own settings (the record's limiter can be rolled back, see above).
-      What remains is offline login at the greeter, and the passkey helper's
-      CTAP backend (`docs/passkey-sign-in.md`), blocked on the finding of the
-      [library audit](docs/reviews/2026-12-25-ctap-hid-fido2-3.6.1.md).
+      What remains is offline login at the greeter; the passkey helper has its
+      own items below.
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
@@ -264,10 +263,14 @@ For each reviewer in the gate above. Each item names where to look.
       another local program using the key can corrupt a reply, including the
       `pinRetries` count.
 - [ ] The helper's units (`dist/systemd/tuna-idfido.socket`,
-      `tuna-idfido@.service`) and udev rule (`dist/udev/71-tuna-idfido.rules`):
-      the socket admits the broker only, and the helper's device access
-      reaches no keyboard or other non-FIDO device. Installed by nothing, not
-      run with a real key, and no SELinux domain yet.
+      `tuna-idfido@.service`), udev rule (`dist/udev/71-tuna-idfido.rules`) and
+      SELinux domain (`tuna_idfido_t` in `dist/selinux/tuna-auth.cil`): the
+      socket admits the broker only, and the helper's device access reaches no
+      keyboard or other non-FIDO device. In the module, only the broker's domain
+      is given access to the socket. The domain may use `usb_device_t`, which
+      also covers keyboards and other raw USB devices, so the udev rule and the
+      unit are what limit the helper to FIDO tokens. Installed by nothing; the
+      domain has never run with a real helper or key.
 - [ ] Passkey enrolment (`crates/tuna-idbroker/src/pam.rs`), off unless a
       provider sets `offline_passkey`: only after an admitted online sign-in
       at the greeter, beside a local password, while no passkey is enrolled.

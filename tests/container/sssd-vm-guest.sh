@@ -351,6 +351,21 @@ system_u:object_r:tpm_device_t:s0 chr_file read
 system_u:object_r:tpm_device_t:s0 chr_file write
 system_u:object_r:tpm_device_t:s0 chr_file ioctl
 ACCESS
+# The security-key helper is not installed here, so ask the policy.
+if connectto tuna_idbroker_t tuna_idfido_t; then ok "SELinux: the broker may connect to the security-key helper"
+else bad "SELinux: the broker may connect to the security-key helper" "refused"; fi
+for domain in sshd_session_t local_login_t; do
+  if connectto "$domain" tuna_idfido_t; then bad "SELinux: $domain may not connect to the security-key helper" "allowed"
+  else ok "SELinux: $domain may not connect to the security-key helper"; fi
+done
+while read -r target class permission; do
+  if may tuna_idfido_t "$target" "$class" "$permission"; then ok "SELinux: the helper may $permission $class $target"
+  else bad "SELinux: the helper may $permission $class $target" "refused"; fi
+done <<'ACCESS'
+system_u:object_r:usb_device_t:s0 chr_file read
+system_u:object_r:usb_device_t:s0 chr_file write
+system_u:object_r:tuna_idfido_lock_t:s0 file lock
+ACCESS
 resolves "C5: $NAME still resolves beside the broker"
 
 # ---- C1: ssh, through the packaged unit, sshd_config and PAM file.
