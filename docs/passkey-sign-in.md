@@ -25,8 +25,16 @@ A provider opts in with `offline_passkey = true`, which needs `hsm_type`
 applies unchanged: `offline_max_days`, invalidation on a refused account, and
 no success for a disabled one.
 
-- **Unlock:** offered without any network traffic. With a password enrolled
-  too, both are offered, the passkey first when its key is connected.
+- **Only beside a local password.** A passkey is enrolled, and offered, only
+  when the user's record also has a password. A key can be forgotten, lost,
+  reset or short of PIN attempts, and at an unlock with something enrolled no
+  web login is offered, so a passkey alone could strand a person outside their
+  own session. Who skips the password gets no passkey. `offline_max_days` and,
+  with `tpm`, a PCR 7 change stop both factors, as they stop the password
+  today.
+- **Unlock:** offered without any network traffic, together with the password:
+  the passkey first when its key is connected and can be tried
+  ([PIN attempts](#pin-attempts)), otherwise the password first.
 - **Login at the greeter:** only while the provider is unreachable; otherwise
   sign-in is online. This needs offline greeter login, which does not exist yet,
   and comes after it. A passkey login yields no password, so it unlocks no
@@ -38,7 +46,9 @@ no success for a disabled one.
 |---|---|
 | `tuna-idfido` (new helper) | Talks CTAP to the key: probe for a credential, make one, get an assertion. Decides nothing. |
 | `tuna-auth-passkey` (new crate) | Pure: parses authenticator data and the COSE key, verifies assertions. Fuzzed. |
-| `tuna-idbroker` | Challenge, policy, verification, stored record. |
+| `tuna-idbroker` | Challenge, policy, verification. |
+| `tuna-auth-offline` | The passkey in the stored record, its counter and limiter. |
+| `tuna-auth-conversation` | Offers `passkey`, and checks the factor the person chose. Today it never offers it and always checks the password first. |
 | `pam_tuna`, `tuna-auth-proto` | Unchanged: the `authSelection` JSON passes through. |
 
 The broker has `PrivateDevices=yes` and parses network input, so it gets no
@@ -62,27 +72,54 @@ gnome-shell 51.2 (`authServicesSSSDSwitchable.js`):
   too.
 
 The broker sends `kerberos: false` and an empty `cryptoChallenge`, and ignores
-what comes back in those fields. When the shim hangs up (cancel, key removal),
-the helper must send `CTAPHID_CANCEL` and exit.
+what comes back in those fields.
+
+Cancel ends the whole transaction, at the PIN prompt and during the touch. So
+does inserting or removing a key once a `passkey` mechanism has been offered.
+While the broker waits for the helper, at unlock and at enrolment alike, it
+watches the shim. When the shim hangs up, the broker closes the helper
+connection, and the helper must then send `CTAPHID_CANCEL` and exit.
+
+gnome-shell takes a PAM message that comes before the first mechanism list as
+a sign to fall back to its old password flow. The broker therefore sends the
+messages below only after the list.
 
 ## Enrolment
 
 1. Only after an online sign-in at the greeter that the provider's rules admit,
-   after the local-password step, with a key connected and none enrolled.
+   as the last step, after the local password one, when the record has a
+   password, a key is connected and no passkey is enrolled.
 2. A `passkey` prompt asks for the key's PIN (empty skips), then for a touch.
-   A key without a PIN is not enrolled, and the person is told why.
+   Its text says that Cancel ends the sign-in. A key without a PIN is not
+   enrolled, and the person is told why. [PIN attempts](#pin-attempts) applies
+   here too.
 3. `makeCredential`: RP ID `tuna-auth.invalid` (no web origin can claim it),
    ES256 or EdDSA, non-discoverable, a random user handle.
 4. The broker requires the RP ID hash and the UP and UV flags, and stores the
    credential ID, public key and signature counter under the `(issuer, sub)`
    UID. Attestation is not verified: the online sign-in vouches for the key.
 
-A failure or a skip leaves the login successful. As with the password, no
-sign-in replaces an enrolment: after a lost or reset key an administrator
-removes the user's record, which removes the password too. Choosing per factor
-is left to the slice that adds password change.
+An empty PIN, a wrong PIN, a touch that times out or a helper failure leaves
+the login successful, with a message for all but the first. A wrong PIN is not
+asked for again until the next sign-in.
+
+**Cancel and key removal do not.** Enrolment runs inside the login transaction,
+before the verdict, so Cancel at either prompt, or inserting or removing a key
+at any time after the passkey prompt is sent, ends the login. No session is
+recorded and the person has to do web login again. What was already stored
+stays: the password, and the passkey too if the key had answered. This is
+accepted for version 1, as the broker has no other place to enrol from.
+
+As with the password, no sign-in replaces an enrolment. After a lost or reset
+key the person unlocks with the password, and an administrator removes the
+user's record, which removes the password too. Choosing per factor is left to
+the slice that adds password change.
 
 ## Assertion verification
+
+The broker first asks the passkey's limiter (`tuna-auth-lockout`), and tries
+nothing while it says wait or locked. A wrong PIN or a bad assertion counts
+there, and a success clears it.
 
 The broker draws a new 32-byte random challenge for every attempt. The helper
 sends SHA-256 of it as `clientDataHash`, with the one stored credential ID, the
@@ -95,23 +132,65 @@ PIN and user verification required. The broker succeeds only if all hold:
 4. If the stored or returned counter is not zero, the returned one is greater.
    Otherwise it refuses and logs a possible clone.
 
-The new counter is stored before success is reported. A wrong PIN, a bad
-assertion or no helper is `AuthErr`; a blocked key or lockout is `MaxTries`; a
-disabled account is `PermDenied`.
+The counter is compared and the new one written under the store's lock,
+against the value stored at that moment, before success is reported.
+
+| Result | Verdict |
+|---|---|
+| Wrong PIN, bad assertion, counter not greater, limiter wait | `AuthErr` |
+| No helper, key gone or busy, touch timed out, replug needed | `AuthErr` |
+| PIN-attempt floor, blocked key, limiter locked | `MaxTries` |
+
+Policy results (disabled account, `offline_max_days`) map as for the password
+([offline-policy.md](offline-policy.md#what-the-broker-calls)).
+
+## PIN attempts
+
+A key blocks itself after 8 wrong PINs in total, and only a reset, which
+destroys all its credentials, recovers it. The broker **never tries a PIN when
+3 or fewer remain** (`pinRetries`), at unlock or at enrolment.
+
+- **One at a time.** Helper processes run side by side, so the helper takes an
+  exclusive lock, shared by all of them, before it reads `pinRetries` and holds
+  it until the PIN has been tried. It does not wait for the lock: a second
+  attempt fails as busy. Other programs using the key are not covered.
+- **Found while probing:** the passkey mechanism is sent with
+  `keyConnected: false`, so that no PIN is asked for, and its `initInstruction`
+  says that the key has too few PIN attempts left, to use the password, and how
+  to restore them. The password comes first.
+- **Found after the PIN was typed** (the count fell since the probe): the
+  broker shows the same text as an error and answers `MaxTries`.
+- **Recovery:** a correct PIN restores the count. The person unlocks with the
+  password and enters the PIN in another program that checks it, for example
+  by changing it with libfido2's `fido2-token -C <device>` or in a browser's
+  security-key settings. The enrolment stays. A reset destroys the credential,
+  and an administrator then has to remove the record.
+
+After 3 wrong PINs in a row the key also refuses until it is removed and
+reinserted; the broker says so. PINs are held as `Secret` and wiped, and never
+stored.
 
 ## Offline use and storage
 
-Nothing above needs a network. The offline record gets a new version with a
-passkey blob (credential ID, public key, algorithm), the counter and a limiter
-(`tuna-auth-lockout`). The blob is sealed by the `hsm_type` sealer. As for the
+Nothing above needs a network. The offline record gets version 2, which adds a
+passkey blob (credential ID, public key, algorithm), the counter and a limiter.
+The blob is sealed by the `hsm_type` sealer. Invalidation removes it with the
+other factors, and the longest accepted record grows to fit it.
+
+- **Upgrade:** the new broker must read version 1 records and keep their
+  password, last online check and limiters. Today any other version is
+  `UnknownVersion`, and the next online check replaces such a record with one
+  without factors, so merely changing the number would lose every password.
+- **Downgrade** (an image rollback keeps `/var`): a record is written as
+  version 2 only while it holds a passkey, and as version 1 otherwise. An older
+  broker therefore reads everyone else's. To it a version 2 record is damaged:
+  unlock answers `AuthInfoUnavail`, and the next online check replaces the
+  record, so the password and passkey are enrolled again.
+
+As for the
 password, this does not stop someone who can write the state directory and use
 the soft key or TPM, and the counter and limiter are not authenticated. With
 `tpm`, a PCR 7 change makes the enrolment unusable.
-
-A key blocks itself after 8 wrong PINs, and only a reset, which destroys all its
-credentials, recovers it. The helper reads `pinRetries` first, and the broker
-**never tries a PIN when 3 or fewer remain**. CTAP also asks for a replug after
-3 wrong PINs in a row. PINs are held as `Secret` and wiped, and never stored.
 
 ## Dependencies and licences
 
@@ -156,16 +235,21 @@ This changes the broker's authentication path, so it reopens the
       any RP ID; they still need the PIN and a touch, and cannot answer the
       broker's challenge.
 - [ ] Whoever completes the online sign-in enrols the key.
-- [ ] A stolen key needs its PIN; a person at the keyboard cannot block the key.
+- [ ] A stolen key needs its PIN. A person at the lock screen cannot block the
+      key; reaching the floor leaves the owner the password.
 - [ ] No PIN or challenge is logged; the parser and both decoders are fuzzed.
 
 ## Implementation slices
 
 1. `tuna-auth-passkey` with software-generated test vectors and a fuzz target.
-2. The record version, store and `OfflineAuth` calls.
+2. Record version 2, store and `OfflineAuth` calls. Tests: a version 1 record
+   loads with its password and limiter state, and a record without a passkey
+   is still written as version 1.
 3. `tuna-idfido`, its units, udev rule and SELinux domain.
-4. Broker enrolment and unlock, tested in CI against a scripted helper.
+4. Conversation driver, broker enrolment and unlock, tested in CI against a
+   scripted helper.
 5. Greeter login, after offline greeter login exists.
 
 Before slice 4 ships, check by hand with real keys and GDM: the second prompt at
-enrolment, cancel during touch, key removal and the PIN-retry floor.
+enrolment, Cancel at the PIN prompt and during the touch, key removal, and the
+message and recovery at the PIN-attempt floor.
