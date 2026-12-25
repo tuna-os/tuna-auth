@@ -23,6 +23,8 @@ const MATRIX: &str = "/_matrix/client/v1/auth_metadata";
 struct Answers {
     metadata: (u16, String),
     registration: (u16, String),
+    /// Run once, before the next registration is answered.
+    on_post: Option<Box<dyn FnOnce() + Send>>,
 }
 
 struct Idp {
@@ -74,6 +76,7 @@ impl Idp {
         let answers = Arc::new(Mutex::new(Answers {
             metadata: (200, document("{base}")),
             registration: (201, registered(0)),
+            on_post: None,
         }));
         let requests = Arc::new(Mutex::new(Vec::new()));
         let (a, r, b) = (answers.clone(), requests.clone(), base.clone());
@@ -88,6 +91,10 @@ impl Idp {
                     if post {
                         // Long enough for a second caller to overlap.
                         thread::sleep(Duration::from_millis(100));
+                        let hook = a.lock().unwrap().on_post.take();
+                        if let Some(hook) = hook {
+                            hook();
+                        }
                     }
                     let (status, body) = {
                         let a = a.lock().unwrap();
@@ -115,6 +122,10 @@ impl Idp {
 
     fn registration(&self, status: u16, body: impl Into<String>) {
         self.answers.lock().unwrap().registration = (status, body.into());
+    }
+
+    fn on_post(&self, hook: impl FnOnce() + Send + 'static) {
+        self.answers.lock().unwrap().on_post = Some(Box::new(hook));
     }
 
     fn posts(&self) -> Vec<String> {
@@ -319,6 +330,43 @@ fn discovery_refusals() {
     assert!(idp.posts().is_empty());
 }
 
+/// The client belongs to the authorization server, which a homeserver can
+/// change while its own URL stays.
+#[test]
+fn matrix_registers_again_at_a_new_authorization_server() {
+    let (idp, dir) = (Idp::new(), Dir::new("moved"));
+    let p = provider("matrix", &idp.base, "");
+    let r = registrar(&dir);
+    idp.metadata(200, document("https://old.example.org/"));
+    r.setup(&p).unwrap();
+    registrar(&dir).setup(&p).unwrap();
+    assert_eq!(idp.posts().len(), 1);
+
+    let moved = document("https://new.example.org/").replace("/register", "/new/register");
+    idp.metadata(200, moved);
+    r.setup(&p).unwrap();
+    registrar(&dir).setup(&p).unwrap();
+    let posts = idp.posts();
+    assert_eq!(posts.len(), 2);
+    assert!(posts[1].starts_with("POST /new/register "), "{}", posts[1]);
+}
+
+/// The record is bound to the issuer, so there has to be one.
+#[test]
+fn an_empty_issuer_is_malformed() {
+    let body = br#"{"issuer":"",
+        "token_endpoint":"https://idp.example/token",
+        "device_authorization_endpoint":"https://idp.example/device"}"#;
+    assert_eq!(
+        discovery::parse(
+            tuna_idbroker::config::Kind::Matrix,
+            "https://idp.example",
+            body
+        ),
+        Err(discovery::Error::Malformed)
+    );
+}
+
 /// Nothing is sent: the URL is refused before the endpoints are used.
 #[test]
 fn an_https_issuer_never_yields_an_http_endpoint() {
@@ -372,8 +420,31 @@ fn state_errors_are_returned() {
     assert!(matches!(e, Error::State(_)), "{e:?}");
     assert!(idp.posts().is_empty());
 
-    // Nowhere to write to.
+    // Nowhere to write to: no client is made that could not be kept.
     let gone = Registrar::new(Client::new(), dir.0.join("absent"));
-    let e = gone.setup(&p).unwrap_err();
+    for _ in 0..2 {
+        let e = gone.setup(&p).unwrap_err();
+        assert!(matches!(e, Error::State(_)), "{e:?}");
+    }
+    assert!(idp.posts().is_empty());
+}
+
+/// As with a disk that fills up: the write fails after the provider answered.
+#[test]
+fn a_failed_write_is_retried_without_registering_again() {
+    let (idp, dir) = (Idp::new(), Dir::new("unsaved"));
+    let p = provider("oidc", &idp.base, "");
+    let r = registrar(&dir);
+    let record = dir.record();
+    // Nothing can be renamed over a directory.
+    idp.on_post(move || fs::create_dir(record).unwrap());
+    let e = r.setup(&p).unwrap_err();
     assert!(matches!(e, Error::State(_)), "{e:?}");
+    assert_eq!(dir.files(), ["client-home.json"]);
+
+    fs::remove_dir(dir.record()).unwrap();
+    assert_eq!(client_id(&r.setup(&p).unwrap()), "abc");
+    assert_eq!(idp.posts().len(), 1);
+    assert_eq!(client_id(&registrar(&dir).setup(&p).unwrap()), "abc");
+    assert_eq!(idp.posts().len(), 1);
 }

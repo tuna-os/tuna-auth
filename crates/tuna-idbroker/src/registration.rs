@@ -2,8 +2,13 @@
 //! `client_id`, or one registered on first use (RFC 7591) and kept in the
 //! service's state directory, mode 0600.
 //!
+//! A record belongs to the authorization server that issued the client, the
+//! `issuer` of the discovery document. A client is registered only once its
+//! record's file could be created.
+//!
 //! Errors and logs carry no text from the provider and nothing from a record.
 
+use std::collections::HashMap;
 use std::fmt;
 use std::fs::{self, File, OpenOptions};
 use std::io::{self, ErrorKind, Write};
@@ -105,7 +110,9 @@ fn state(e: io::Error) -> Error {
 pub struct Registrar {
     http: Client,
     state_dir: PathBuf,
-    registering: Mutex<()>,
+    /// Held while registering. By provider id: clients whose record could
+    /// not be written, with their issuer, so that only the write is retried.
+    unsaved: Mutex<HashMap<String, (String, ClientRegistration)>>,
 }
 
 impl Registrar {
@@ -113,7 +120,7 @@ impl Registrar {
         Registrar {
             http,
             state_dir,
-            registering: Mutex::new(()),
+            unsaved: Mutex::default(),
         }
     }
 
@@ -145,25 +152,44 @@ impl Registrar {
     ) -> Result<ClientRegistration, Error> {
         // The id is `[a-z0-9-]`, so it is safe in a file name.
         let path = self.state_dir.join(format!("client-{}.json", provider.id));
+        // A homeserver can move to another authorization server: bind to
+        // the one discovery names, not to the configured URL.
+        let issuer = metadata.issuer.as_str();
         // A record is replaced by a rename, so it can be read unlocked: only
         // those who have to register wait for each other.
-        if let Some(r) = load(&path, &provider.issuer)? {
+        if let Some(r) = load(&path, issuer)? {
             return Ok(r);
         }
-        let _registering = self
-            .registering
-            .lock()
-            .unwrap_or_else(PoisonError::into_inner);
-        if let Some(r) = load(&path, &provider.issuer)? {
+        let mut unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+        if let Some(r) = load(&path, issuer)? {
             return Ok(r);
         }
-        let endpoint = metadata
-            .registration_endpoint
-            .as_deref()
-            .ok_or(Error::NoRegistrationEndpoint)?;
-        let registration = self.register(endpoint)?;
-        self.store(&path, &registration.to_stored(&provider.issuer))?;
-        log::info(&format!("provider {}: registered a client", provider.id));
+        // Before registering: a client that cannot be kept would be made
+        // anew at every login.
+        let record = NewRecord::create(&path).map_err(state)?;
+        let kept = unsaved
+            .remove(&provider.id)
+            .filter(|(i, r)| i == issuer && !r.secret_expired(SystemTime::now()));
+        let registration = match kept {
+            Some((_, r)) => r,
+            None => {
+                let endpoint = metadata
+                    .registration_endpoint
+                    .as_deref()
+                    .ok_or(Error::NoRegistrationEndpoint)?;
+                let r = self.register(endpoint)?;
+                log::info(&format!("provider {}: registered a client", provider.id));
+                r
+            }
+        };
+        if let Err(e) = record.replace(&path, &registration.to_stored(issuer)) {
+            unsaved.insert(provider.id.clone(), (issuer.to_owned(), registration));
+            return Err(state(e));
+        }
+        // The record is in place; this makes the rename durable.
+        File::open(&self.state_dir)
+            .and_then(|d| d.sync_all())
+            .map_err(state)?;
         Ok(registration)
     }
 
@@ -189,32 +215,43 @@ impl Registrar {
             }
         })
     }
+}
 
-    /// Replace the record atomically and durably.
-    fn store(&self, path: &Path, record: &Zeroizing<String>) -> Result<(), Error> {
+/// The file that is to become a record. Removed on drop unless it did.
+struct NewRecord {
+    temporary: PathBuf,
+    file: File,
+}
+
+impl NewRecord {
+    /// An empty file beside `path`, mode 0600.
+    fn create(path: &Path) -> io::Result<Self> {
         let temporary = path.with_extension("tmp");
         // Left by a crash; `create_new` below must make the file itself.
         match fs::remove_file(&temporary) {
-            Err(e) if e.kind() != ErrorKind::NotFound => return Err(state(e)),
+            Err(e) if e.kind() != ErrorKind::NotFound => return Err(e),
             _ => {}
         }
-        let written = OpenOptions::new()
+        let file = OpenOptions::new()
             .write(true)
             .create_new(true)
             .mode(0o600)
-            .open(&temporary)
-            .and_then(|mut f| {
-                f.write_all(record.as_bytes())?;
-                f.sync_all()
-            })
-            .and_then(|()| fs::rename(&temporary, path));
-        if let Err(e) = written {
-            let _ = fs::remove_file(&temporary);
-            return Err(state(e));
-        }
-        File::open(&self.state_dir)
-            .and_then(|d| d.sync_all())
-            .map_err(state)
+            .open(&temporary)?;
+        Ok(NewRecord { temporary, file })
+    }
+
+    /// Write `record` and put it at `path` atomically.
+    fn replace(mut self, path: &Path, record: &Zeroizing<String>) -> io::Result<()> {
+        self.file.write_all(record.as_bytes())?;
+        self.file.sync_all()?;
+        fs::rename(&self.temporary, path)
+    }
+}
+
+impl Drop for NewRecord {
+    fn drop(&mut self) {
+        // Gone already after a successful rename.
+        let _ = fs::remove_file(&self.temporary);
     }
 }
 

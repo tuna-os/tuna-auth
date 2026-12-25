@@ -63,6 +63,10 @@ pub fn discover(client: &Client, kind: Kind, issuer: &str) -> Result<Metadata, E
 /// Check a metadata document fetched for `issuer`.
 pub fn parse(kind: Kind, issuer: &str, body: &[u8]) -> Result<Metadata, Error> {
     let m: Metadata = serde_json::from_slice(body).map_err(|_| Error::Malformed)?;
+    // A client registration is bound to the issuer.
+    if m.issuer.is_empty() {
+        return Err(Error::Malformed);
+    }
     // A homeserver's URL is not its authorization server's issuer.
     if kind == Kind::Oidc && m.issuer != issuer {
         return Err(Error::IssuerMismatch);
