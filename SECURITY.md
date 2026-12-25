@@ -260,9 +260,14 @@ For each reviewer in the gate above. Each item names where to look.
 - [ ] The helper's CTAP backend (`crates/tuna-idfido/src/ctap.rs`, feature
       `ctap`, off by default): one hidraw node, no PIN under 4 code points,
       cancel through a second handle and process exit. Not run against a real
-      key, and no units install it. Reply channel IDs are not checked, so
+      key. Reply channel IDs are not checked, so
       another local program using the key can corrupt a reply, including the
       `pinRetries` count.
+- [ ] The helper's units (`dist/systemd/tuna-idfido.socket`,
+      `tuna-idfido@.service`) and udev rule (`dist/udev/71-tuna-idfido.rules`):
+      the socket admits the broker only, and the helper's device access
+      reaches no keyboard or other non-FIDO device. Installed by nothing, not
+      run with a real key, and no SELinux domain yet.
 - [ ] Passkey enrolment (`crates/tuna-idbroker/src/pam.rs`), off unless a
       provider sets `offline_passkey`: only after an admitted online sign-in
       at the greeter, beside a local password, while no passkey is enrolled.

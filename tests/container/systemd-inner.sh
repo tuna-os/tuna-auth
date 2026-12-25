@@ -114,6 +114,35 @@ systemctl is-active -q tuna-idbroker.service && ok "other domain in SSSD: broker
 check "other domain in SSSD: stranger" 1 "x" tuna-direct trudy authenticate
 in_journal 'user="trudy" -> UserUnknown' && ok "other domain in SSSD: UserUnknown" || bad "other domain in SSSD: UserUnknown"
 
+# The security-key helper's units, built without a backend: every request is
+# answered with Failed(Other). No key and no udev here.
+install -D -m 0755 /t/tuna-idfido /usr/libexec/tuna-idfido
+install -m 0644 /t/dist/systemd/tuna-idfido.socket '/t/dist/systemd/tuna-idfido@.service' /etc/systemd/system/
+install -D -m 0644 /t/dist/sysusers.d/tuna-idfido.conf /usr/lib/sysusers.d/tuna-idfido.conf
+systemd-sysusers
+systemctl daemon-reload
+systemd-analyze verify /etc/systemd/system/tuna-idfido.socket 'tuna-idfido@x.service' 2>/tmp/verify.log \
+  && ok "helper: systemd-analyze verify" || { bad "helper: systemd-analyze verify"; sed 's/^/     /' /tmp/verify.log; }
+systemctl start tuna-idfido.socket
+st=$(stat -c '%U %a %F' /run/tuna-idfido/socket)
+[ "$st" = "tuna-idbroker 600 socket" ] && ok "helper socket is the broker's ($st)" || bad "helper socket mode: $st"
+probe() { # USER: send a probe, print the reply in hex
+  timeout 30 setpriv --reuid="$1" --regid="$1" --clear-groups python3 -c '
+import socket
+s = socket.socket(socket.AF_UNIX)
+s.connect("/run/tuna-idfido/socket")
+s.sendall(bytes([0, 0, 0, 4, 1, 1, 0, 0]))
+print(s.makefile("rb").read().hex())' 2>/dev/null
+}
+reply=$(probe tuna-idbroker)
+[ "$reply" = "0000000301ff0b" ] && ok "helper answers the broker" || { bad "helper reply: $reply"; journalctl -u 'tuna-idfido@*' --no-pager | tail; }
+probe nobody >/dev/null && bad "helper socket refuses others" || ok "helper socket refuses others"
+sleep 1
+st=$(stat -c '%U %a %F' /run/tuna-idfido-lock)
+[ "$st" = "tuna-idfido 700 directory" ] && ok "lock directory outlives the helper ($st)" || bad "lock directory: $st"
+score=$(systemd-analyze security 'tuna-idfido@x.service' 2>/dev/null | sed -n 's/.*Overall exposure level for .*: \([0-9.]*\).*/\1/p')
+awk -v s="$score" 'BEGIN{exit !(s != "" && s+0 <= 2.0)}' && ok "helper exposure <= 2.0 ($score)" || bad "helper exposure <= 2.0 ($score)"
+
 echo "--- broker journal"; journalctl -u tuna-idbroker --no-pager -o cat | tail -12
 echo "systemd: $pass passed, $fail failed"
 [ "$fail" -eq 0 ]
