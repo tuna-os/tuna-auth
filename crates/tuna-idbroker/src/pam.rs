@@ -328,9 +328,9 @@ struct Choice {
 // of its entry, and cuts off a longer one.
 const PASSWORD: Choice = Choice {
     name: "Local password",
-    ask: "New password (empty: skip)",
-    refused: "8+ characters (empty: skip)",
-    again: "Type the new password again",
+    ask: "Password, 8+ (empty: skip)",
+    refused: "Too short, 8+ (empty: skip)",
+    again: "Repeat the new password",
     none: "No local password was set.",
     fits: |p| std::str::from_utf8(p).is_ok_and(|p| p.chars().count() >= MIN_PASSWORD_CHARS),
 };
@@ -345,8 +345,8 @@ const PIN: Choice = Choice {
 };
 
 const NEW_PASSWORD: Choice = Choice {
-    ask: "New password (empty: keep)",
-    refused: "8+ characters (empty: keep)",
+    ask: "Password, 8+ (empty: keep)",
+    refused: "Too short, 8+ (empty: keep)",
     none: "The local password was not changed.",
     ..PASSWORD
 };
@@ -1080,13 +1080,41 @@ impl Broker {
 mod tests {
     use super::*;
 
+    /// Advance widths of ' ' to '~' in Inter Regular, which GNOME's UI font,
+    /// Adwaita Sans, is built on. In font units, 2816 to the em.
+    #[rustfmt::skip]
+    const ADVANCES: [u16; 95] = [
+        792, 784, 1136, 1776, 1796, 2288, 1800, 624, 1020, 1020, 1408, 1856,
+        788, 1296, 776, 1004, 1760, 1308, 1704, 1792, 1808, 1712, 1756, 1608,
+        1736, 1756, 776, 788, 1856, 1856, 1856, 1428, 2636, 1904, 1832, 2048,
+        2024, 1684, 1652, 2092, 2084, 744, 1528, 1836, 1584, 2504, 2120, 2144,
+        1788, 2144, 1800, 1796, 1808, 2088, 1904, 2672, 1808, 1872, 1760, 1020,
+        1004, 1020, 1320, 1272, 1400, 1588, 1748, 1572, 1748, 1640, 1016, 1716,
+        1664, 668, 668, 1532, 668, 2448, 1648, 1680, 1716, 1716, 1048, 1472,
+        1024, 1636, 1568, 2288, 1520, 1568, 1524, 1020, 920, 1020, 1856,
+    ];
+
+    fn width(text: &str) -> u32 {
+        text.chars()
+            .map(|c| match c {
+                ' '..='~' => u32::from(ADVANCES[c as usize - ' ' as usize]),
+                '…' => 2312,
+                _ => panic!("no width for {c:?}"),
+            })
+            .sum()
+    }
+
     /// gnome-shell 51 shows a prompt as the placeholder of its entry, and
-    /// cuts off what does not fit: "Set a local password of at …".
+    /// cuts off what is too wide. Its screenshots show "Set a local password
+    /// of at …": that much fits, and one more letter did not.
     #[test]
     fn enrolment_prompts_fit_gnome_shells_entry() {
+        let fits = width("Set a local password of at …");
+        assert!(width("Set a local password of at l…") > fits);
+        assert!(width("Type the new local passwo…") > fits);
         for choice in [PASSWORD, PIN, NEW_PASSWORD, NEW_PIN] {
             for text in [choice.ask, choice.refused, choice.again] {
-                assert!(text.chars().count() <= 28, "{text:?}");
+                assert!(width(text) <= fits, "cut off: {text:?}");
             }
         }
     }

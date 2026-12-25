@@ -376,7 +376,7 @@ fn enrol(idp: &Idp, dir: &Dir) {
     let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw]);
     assert_eq!(verdict, Some(Verdict::Success));
     assert_eq!(prompts.len(), 3);
-    assert!(prompts[1].contains("New password"), "{}", prompts[1]);
+    assert!(prompts[1].contains("Password, 8+"), "{}", prompts[1]);
     assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
 }
 
@@ -924,8 +924,8 @@ fn a_short_password_is_asked_for_again() {
     let (short, pw) = (password("seven77"), password(PW));
     let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &short, &pw, &pw]);
     assert_eq!(verdict, Some(Verdict::Success));
-    assert!(prompts[1].contains("New password"), "{}", prompts[1]);
-    assert!(prompts[2].contains("8+ characters"), "{}", prompts[2]);
+    assert!(prompts[1].contains("8+"), "{}", prompts[1]);
+    assert!(prompts[2].contains("Too short, 8+"), "{}", prompts[2]);
     assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
 }
 
