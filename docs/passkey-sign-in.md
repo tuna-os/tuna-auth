@@ -268,7 +268,9 @@ This changes the broker's authentication path, so it reopens the
    domain. Done: the protocol, the PIN-attempt rules and lock, and the server,
    tested against a fake key; the binary answers every request with an error.
    Remaining: the audit of `ctap-hid-fido2`, the CTAP backend (with the lock
-   file it shares, in a runtime directory that outlives one process), the
+   file it shares, in a runtime directory that outlives one process, and no
+   PIN under CTAP2's minimum of 4 code points sent to the key, where it could
+   use up a retry), the
    units, the udev rule, the SELinux domain and a fuzz target for the decoders
    (it needs a new entry in the fuzz workflow).
 4. Conversation driver, broker enrolment and unlock, tested in CI against a

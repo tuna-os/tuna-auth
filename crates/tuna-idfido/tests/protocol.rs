@@ -1,9 +1,9 @@
 //! Round trips and hostile input for the wire protocol.
 #![allow(clippy::unwrap_used)]
 
-use tuna_auth_passkey::MAX_CREDENTIAL_ID_LEN;
+use tuna_auth_passkey::{MAX_AUTH_DATA_LEN, MAX_CREDENTIAL_ID_LEN};
 use tuna_auth_proto::Secret;
-use tuna_idfido::protocol::{MAX_FRAME, MAX_PIN_LEN};
+use tuna_idfido::protocol::{MAX_FRAME, MAX_PIN_LEN, MAX_SIGNATURE_LEN, MAX_USER_HANDLE_LEN};
 use tuna_idfido::{Assertion, Failure, ProtoError, Reply, Request, read_frame, write_frame};
 
 fn requests() -> Vec<Request> {
@@ -123,8 +123,91 @@ fn bad_fields_are_refused() {
         ProtoError::BadVersion(2)
     );
     let too_big = (MAX_FRAME as u32 + 1).to_be_bytes();
-    assert!(read_frame(&mut too_big.as_slice()).is_err());
+    let error = read_frame(&mut too_big.as_slice()).unwrap_err();
+    assert_eq!(error.kind(), std::io::ErrorKind::InvalidData);
     assert!(write_frame(&mut Vec::new(), &[0; MAX_FRAME + 1]).is_err());
+}
+
+/// A version 1 payload: `kind` and length-prefixed `fields`, then `tail`.
+fn payload(kind: u8, fields: &[&[u8]], tail: &[u8]) -> Vec<u8> {
+    let mut out = vec![1, kind];
+    for field in fields {
+        out.extend_from_slice(&u16::try_from(field.len()).unwrap().to_be_bytes());
+        out.extend_from_slice(field);
+    }
+    out.extend_from_slice(tail);
+    out
+}
+
+/// The decoders hold the caps by themselves: a peer need not use our encoder.
+#[test]
+fn decoding_refuses_empty_and_oversized_fields() {
+    let hash = [3; 32];
+    let pin: &[u8] = b"1234";
+    let long_pin = [b'p'; MAX_PIN_LEN + 1];
+    let id = [5; MAX_CREDENTIAL_ID_LEN + 1];
+    let handle = [9; MAX_USER_HANDLE_LEN + 1];
+    let data = [1; MAX_AUTH_DATA_LEN + 1];
+    let signature = [2; MAX_SIGNATURE_LEN + 1];
+    let ok: &[u8] = &[1];
+
+    let requests: [(&str, u8, &[&[u8]]); 9] = [
+        ("credential_id", 0x01, &[&id]),
+        ("pin", 0x02, &[b"", ok]),
+        ("pin", 0x02, &[&long_pin, ok]),
+        ("pin", 0x02, &[b"a\0b", ok]),
+        ("user_handle", 0x02, &[pin, b""]),
+        ("user_handle", 0x02, &[pin, &handle]),
+        ("pin", 0x03, &[&long_pin, ok]),
+        ("credential_id", 0x03, &[pin, b""]),
+        ("credential_id", 0x03, &[pin, &id]),
+    ];
+    for (name, kind, fields) in requests {
+        let tail: &[u8] = if kind == 0x01 { &[] } else { &hash };
+        assert_eq!(
+            Request::decode(&payload(kind, fields, tail)).unwrap_err(),
+            ProtoError::BadField(name)
+        );
+    }
+
+    let replies: [(&str, u8, &[&[u8]]); 8] = [
+        ("authenticator_data", 0x82, &[b""]),
+        ("authenticator_data", 0x82, &[&data]),
+        ("credential_id", 0x83, &[b"", ok, ok]),
+        ("credential_id", 0x83, &[&id, ok, ok]),
+        ("authenticator_data", 0x83, &[ok, b"", ok]),
+        ("authenticator_data", 0x83, &[ok, &data, ok]),
+        ("signature", 0x83, &[ok, ok, b""]),
+        ("signature", 0x83, &[ok, ok, &signature]),
+    ];
+    for (name, kind, fields) in replies {
+        assert_eq!(
+            Reply::decode(&payload(kind, fields, &[])).unwrap_err(),
+            ProtoError::BadField(name)
+        );
+    }
+}
+
+#[test]
+fn encoding_refuses_an_empty_or_oversized_user_handle() {
+    for len in [0, MAX_USER_HANDLE_LEN + 1] {
+        let request = Request::MakeCredential {
+            pin: "1234".into(),
+            user_handle: vec![9; len],
+            client_data_hash: [3; 32],
+        };
+        assert!(request.encode().is_err(), "{len}");
+    }
+}
+
+#[test]
+fn empty_and_oversized_payloads_and_frames_are_refused() {
+    let big = vec![1; MAX_FRAME + 1];
+    let bad_length = ProtoError::BadLength(MAX_FRAME + 1);
+    assert_eq!(Request::decode(&big).unwrap_err(), bad_length);
+    assert_eq!(Reply::decode(&big).unwrap_err(), bad_length);
+    assert!(read_frame(&mut [0u8; 4].as_slice()).is_err());
+    assert!(write_frame(&mut Vec::new(), &[]).is_err());
 }
 
 #[test]

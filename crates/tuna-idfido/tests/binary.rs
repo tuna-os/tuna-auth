@@ -41,3 +41,15 @@ fn without_a_backend_every_request_is_refused() {
         assert_eq!(reply, Reply::Failed(Failure::Other));
     }
 }
+
+#[test]
+fn it_fails_without_a_socket_from_systemd() {
+    let status = Command::new(env!("CARGO_BIN_EXE_tuna-idfido"))
+        .args(["--peer-uid", "998"])
+        .env_remove("LISTEN_FDS")
+        .env_remove("LISTEN_PID")
+        .stderr(Stdio::null())
+        .status()
+        .unwrap();
+    assert!(!status.success(), "{status}");
+}
