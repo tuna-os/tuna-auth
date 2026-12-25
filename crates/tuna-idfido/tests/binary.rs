@@ -1,12 +1,17 @@
 //! The binary, socket activated as systemd does it for `Accept=yes`.
 #![allow(clippy::unwrap_used)]
 
+#[cfg(not(feature = "ctap"))]
 use std::os::fd::OwnedFd;
+#[cfg(not(feature = "ctap"))]
 use std::os::unix::net::UnixStream;
 use std::process::{Command, Stdio};
 
+#[cfg(not(feature = "ctap"))]
 use tuna_idfido::{Failure, Reply, Request, read_frame, write_frame};
 
+// Not with a backend: it would reach a real key.
+#[cfg(not(feature = "ctap"))]
 #[test]
 fn without_a_backend_every_request_is_refused() {
     let requests = [
@@ -16,12 +21,12 @@ fn without_a_backend_every_request_is_refused() {
         Request::MakeCredential {
             pin: "1234".into(),
             user_handle: vec![9; 16],
-            client_data_hash: [3; 32],
+            challenge: [3; 32],
         },
         Request::GetAssertion {
             pin: "1234".into(),
             credential_id: vec![5; 16],
-            client_data_hash: [3; 32],
+            challenge: [3; 32],
         },
     ];
     for request in requests {

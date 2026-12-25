@@ -44,13 +44,13 @@ pub enum Request {
     MakeCredential {
         pin: Secret,
         user_handle: Vec<u8>,
-        client_data_hash: [u8; 32],
+        challenge: [u8; 32],
     },
     /// `getAssertion` for one credential, with user verification.
     GetAssertion {
         pin: Secret,
         credential_id: Vec<u8>,
-        client_data_hash: [u8; 32],
+        challenge: [u8; 32],
     },
 }
 
@@ -211,7 +211,7 @@ impl<'a> Dec<'a> {
         Ok(self.take(1)?[0])
     }
 
-    fn hash(&mut self) -> Result<[u8; 32], ProtoError> {
+    fn challenge(&mut self) -> Result<[u8; 32], ProtoError> {
         self.take(32)?.try_into().map_err(|_| ProtoError::Truncated)
     }
 
@@ -257,25 +257,25 @@ impl Request {
             Self::MakeCredential {
                 pin,
                 user_handle,
-                client_data_hash,
+                challenge,
             } => {
                 check_pin(pin.expose())?;
                 let mut e = Enc::new(KIND_MAKE);
                 e.bytes(pin.expose())?;
                 e.field("user_handle", user_handle, MAX_USER_HANDLE_LEN)?;
-                e.0.extend_from_slice(client_data_hash);
+                e.0.extend_from_slice(challenge);
                 e
             }
             Self::GetAssertion {
                 pin,
                 credential_id,
-                client_data_hash,
+                challenge,
             } => {
                 check_pin(pin.expose())?;
                 let mut e = Enc::new(KIND_GET);
                 e.bytes(pin.expose())?;
                 e.field("credential_id", credential_id, MAX_CREDENTIAL_ID_LEN)?;
-                e.0.extend_from_slice(client_data_hash);
+                e.0.extend_from_slice(challenge);
                 e
             }
         };
@@ -298,12 +298,12 @@ impl Request {
             KIND_MAKE => Self::MakeCredential {
                 pin: d.pin()?,
                 user_handle: d.field("user_handle", MAX_USER_HANDLE_LEN)?,
-                client_data_hash: d.hash()?,
+                challenge: d.challenge()?,
             },
             KIND_GET => Self::GetAssertion {
                 pin: d.pin()?,
                 credential_id: d.field("credential_id", MAX_CREDENTIAL_ID_LEN)?,
-                client_data_hash: d.hash()?,
+                challenge: d.challenge()?,
             },
             kind => return Err(ProtoError::BadKind(kind)),
         };

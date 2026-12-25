@@ -11,7 +11,14 @@ publish.workspace = true
 [lints]
 workspace = true
 
+[features]
+default = []
+# The CTAP2 backend. Needs libudev to build. tuna-idbroker uses this crate
+# without it.
+ctap = ["dep:ctap-hid-fido2"]
+
 [dependencies]
+ctap-hid-fido2 = { version = "=3.6.1", optional = true }
 listenfd.workspace = true
 rustix.workspace = true
 tuna-auth-passkey = { path = "../tuna-auth-passkey", version = "0.1.0" }

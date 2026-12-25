@@ -34,6 +34,17 @@ broker's check.
 2. Get a raw-hash call added upstream, or fork or vendor the crate.
 3. Use another library, or write the CTAPHID and CTAP2 code here.
 
+## Decision
+
+2026-12-25, for the maintainer
+([#10](https://github.com/tuna-os/tuna-auth/issues/10)): option 1. The helper
+now receives the challenge, and the crate is adopted, pinned to 3.6.1, not
+forked or vendored, behind `tuna-idfido`'s non-default `ctap` feature. The
+result above records the state before that change. The backend handles the
+findings below, except that replies' channel IDs are still not checked and the
+library's PIN secrets are still not wiped. `cargo audit` and `cargo deny`'s
+bans, licence and source checks passed on the new tree.
+
 ## Other findings
 
 None of these alone rules the crate out. A backend has to handle them.

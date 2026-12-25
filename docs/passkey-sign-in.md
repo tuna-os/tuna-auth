@@ -2,10 +2,10 @@
 
 **Status: proposed design; only [slices 1 and 2](#implementation-slices), the
 `tuna-auth-passkey` crate and the passkey in the offline record, part of
-slice 3, the `tuna-idfido` helper without a CTAP backend, and slice 4, the
-conversation driver and the broker's enrolment and unlock, are implemented. The
-helper still has no CTAP backend, so no real key works yet. Not enabled in any
-image.** For
+slice 3, the `tuna-idfido` helper, and slice 4, the conversation driver and the
+broker's enrolment and unlock, are implemented. The helper's CTAP backend is
+behind the non-default cargo feature `ctap`, has not been run against a real
+key, and has no units to run it. Not enabled in any image.** For
 [#113](https://github.com/tuna-os/tuna-auth/issues/113). Passkeys for apps and
 browsers are a separate matter ([passkeys.md](passkeys.md)).
 
@@ -133,9 +133,9 @@ The broker first asks the passkey's limiter (`tuna-auth-lockout`), and tries
 nothing while it says wait or locked. A wrong PIN or a bad assertion counts
 there, and a success clears it.
 
-The broker draws a new 32-byte random challenge for every attempt. The helper
-sends SHA-256 of it as `clientDataHash`, with the one stored credential ID, the
-PIN and user verification required. The broker succeeds only if all hold:
+The broker draws a new 32-byte random challenge for every attempt and sends it
+to the helper, whose library sends SHA-256 of it as `clientDataHash`, with the
+one stored credential ID, the PIN and user verification required. The broker succeeds only if all hold:
 
 1. The credential ID is the stored one.
 2. `rpIdHash` is SHA-256 of `tuna-auth.invalid`, and UP and UV are set.
@@ -253,6 +253,9 @@ This changes the broker's authentication path, so it reopens the
 - [ ] A malicious USB device is untrusted input. `ctap-hid-fido2` indexes into
       authenticator data in places; a panic must end only the helper. Audit
       that crate before adopting it.
+- [ ] `ctap-hid-fido2` does not check the channel ID of a reply. Another local
+      program using the key at the same time can corrupt a reply, including the
+      `pinRetries` count that the PIN floor relies on.
 - [ ] Other local programs with access to the key can ask it for assertions for
       any RP ID; they still need the PIN and a touch, and cannot answer the
       broker's challenge.
@@ -270,17 +273,17 @@ This changes the broker's authentication path, so it reopens the
    loads with its password and limiter state, and a record without a passkey
    is still written as version 1.
 3. **Partly implemented.** `tuna-idfido`, its units, udev rule and SELinux
-   domain. Done: the protocol, the PIN-attempt rules and lock, and the server,
-   tested against a fake key; the binary answers every request with an error.
-   The [audit of `ctap-hid-fido2`](reviews/2026-12-25-ctap-hid-fido2-3.6.1.md)
-   is done too, and found that it cannot send the broker's `clientDataHash`, so
-   it is not adopted until that is decided.
-   Remaining: the CTAP backend (with the lock
-   file it shares, in a runtime directory that outlives one process, and no
-   PIN under CTAP2's minimum of 4 code points sent to the key, where it could
-   use up a retry), the
-   units, the udev rule, the SELinux domain and a fuzz target for the decoders
-   (it needs a new entry in the fuzz workflow).
+   domain. Done: the protocol, the PIN-attempt rules and lock, the server,
+   tested against a fake key, and the CTAP backend (feature `ctap`), over
+   `ctap-hid-fido2`
+   ([audit](reviews/2026-12-25-ctap-hid-fido2-3.6.1.md)). Its tests cover what
+   needs no key: the requests it builds, the key's status codes, the PIN
+   minimum of 4 code points and cancelling. The PIN lock is
+   `/run/tuna-idfido-lock/pin.lock`. Remaining: the units (the helper's needs
+   `RuntimeDirectory=tuna-idfido-lock` and `RuntimeDirectoryPreserve=yes`, or
+   no PIN is tried), the udev rule, the SELinux domain, a fuzz target for the
+   decoders (it needs a new entry in the fuzz workflow) and a run against real
+   keys.
 4. **Implemented.** Conversation driver, broker enrolment and unlock, tested in
    CI against the helper's server with a fake key. With the floor found by the
    enrolment probe no `passkey` mechanism is sent, with it found after the PIN

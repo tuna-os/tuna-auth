@@ -141,7 +141,7 @@ fn get(pin: &str, credential_id: &[u8]) -> Request {
     Request::GetAssertion {
         pin: pin.into(),
         credential_id: credential_id.to_vec(),
-        client_data_hash: [3; 32],
+        challenge: [3; 32],
     }
 }
 
@@ -149,7 +149,7 @@ fn make() -> Request {
     Request::MakeCredential {
         pin: "1234".into(),
         user_handle: vec![9; 16],
-        client_data_hash: [3; 32],
+        challenge: [3; 32],
     }
 }
 

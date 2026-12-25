@@ -1,16 +1,20 @@
 //! `tuna-idfido --peer-uid UID`: serve the one connection that systemd passes
 //! to a socket-activated `Accept=yes` service.
 //!
-//! **There is no CTAP backend yet**, so every request is answered with an
-//! error, never a success. Nothing installs this binary or its units.
+//! Without the `ctap` feature there is no backend, and every request is
+//! answered with an error, never a success. Nothing installs this binary or its
+//! units.
 
 use std::io;
 use std::os::fd::OwnedFd;
 use std::os::unix::net::UnixStream;
 use std::process::ExitCode;
 
+#[cfg(feature = "ctap")]
+const USAGE: &str = "Usage: tuna-idfido --peer-uid UID (socket activated, one connection)";
+#[cfg(not(feature = "ctap"))]
 const USAGE: &str = "Usage: tuna-idfido --peer-uid UID (socket activated, one connection; \
-                     no security-key backend yet: every request fails)";
+                     built without a security-key backend: every request fails)";
 
 /// The broker's UID. It has no default: there is no one to serve without it.
 fn parse_args(args: &[String]) -> Result<u32, String> {
@@ -37,7 +41,24 @@ fn run() -> Result<(), String> {
         .map_err(describe)?
         .ok_or("no socket passed by systemd")?;
     let stream = UnixStream::from(OwnedFd::from(socket));
-    tuna_idfido::serve(stream, peer_uid, None).map_err(describe)
+    serve(stream, peer_uid).map_err(describe)
+}
+
+#[cfg(feature = "ctap")]
+fn serve(stream: UnixStream, peer_uid: u32) -> io::Result<()> {
+    use tuna_idfido::ctap::{Ctap, EXIT_GRACE, PIN_LOCK};
+
+    let key = Ctap::new(Some(EXIT_GRACE));
+    let backend = tuna_idfido::Backend {
+        key: &key,
+        lock: std::path::Path::new(PIN_LOCK),
+    };
+    tuna_idfido::serve(stream, peer_uid, Some(backend))
+}
+
+#[cfg(not(feature = "ctap"))]
+fn serve(stream: UnixStream, peer_uid: u32) -> io::Result<()> {
+    tuna_idfido::serve(stream, peer_uid, None)
 }
 
 fn main() -> ExitCode {

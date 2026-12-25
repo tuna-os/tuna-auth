@@ -228,7 +228,7 @@ mod tests {
         let request = Request::MakeCredential {
             pin: "1234".into(),
             user_handle: vec![9; 16],
-            client_data_hash: [3; 32],
+            challenge: [3; 32],
         };
         write_frame(&mut client, &request.encode().unwrap()).unwrap();
         spawn(server, Some(backend))
