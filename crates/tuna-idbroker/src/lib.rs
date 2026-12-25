@@ -7,7 +7,9 @@
 #![forbid(unsafe_code)]
 
 pub mod config;
+pub mod discovery;
 pub mod http;
 pub mod log;
 pub mod pam;
+pub mod registration;
 pub mod server;

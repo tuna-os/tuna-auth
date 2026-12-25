@@ -1138,10 +1138,12 @@ dependencies = [
  "rustls",
  "sd-notify",
  "serde",
+ "serde_json",
  "toml",
  "tuna-auth-idtoken",
  "tuna-auth-policy",
  "tuna-auth-proto",
+ "tuna-auth-session",
  "ureq",
  "zeroize",
 ]

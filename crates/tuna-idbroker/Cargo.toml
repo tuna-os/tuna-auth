@@ -12,11 +12,13 @@ publish.workspace = true
 tuna-auth-idtoken = { path = "../tuna-auth-idtoken", version = "0.1.0" }
 tuna-auth-policy = { path = "../tuna-auth-policy", version = "0.1.0" }
 tuna-auth-proto.workspace = true
+tuna-auth-session = { path = "../tuna-auth-session", version = "0.1.0" }
 zeroize.workspace = true
-rustix.workspace = true
+rustix = { workspace = true, features = ["system"] }
 listenfd.workspace = true
 sd-notify.workspace = true
 serde.workspace = true
+serde_json = "1"
 toml.workspace = true
 ureq.workspace = true
 rustls.workspace = true

@@ -95,6 +95,7 @@ fn rejects() {
         ("kind", "\"saml\"", "unknown variant"),
         ("offline_max_days", "1000", "offline_max_days"),
         ("colour", "\"blue\"", "unknown field"),
+        ("client_id", "\"\"", "client_id is empty"),
     ] {
         let err = one(&with(field, value)).unwrap_err();
         assert!(err.contains(why), "{field}={value}: {err}");
@@ -156,4 +157,19 @@ fn rejects_issuers_the_transport_refuses() {
         let err = one(&with("issuer", &format!("{bad:?}"))).unwrap_err();
         assert!(err.contains("not a plain URL"), "{bad:.40}: {err:.80}");
     }
+}
+
+#[test]
+fn client_id_is_optional() {
+    let c = one(&with("client_id", "")).unwrap();
+    assert_eq!(c.providers[0].client_id, None);
+    let c = one(&with("", "")).unwrap();
+    assert_eq!(c.providers[0].client_id.as_deref(), Some("c"));
+}
+
+#[test]
+fn a_secret_needs_a_client_id() {
+    let text = with("client_id", "") + "client_secret_credential = \"x\"\n";
+    let err = one(&text).unwrap_err();
+    assert!(err.contains("without client_id"), "{err}");
 }

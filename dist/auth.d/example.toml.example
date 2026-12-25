@@ -3,6 +3,8 @@
 id = "home"
 kind = "oidc"
 issuer = "https://mail.example.org/"
+# Leave client_id out to have this machine register its own client at the
+# provider on first use (RFC 7591).
 client_id = "tuna-login"
 domains = ["example.org"]
 allow = ["domain:example.org"]
