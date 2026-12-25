@@ -1289,6 +1289,17 @@ dependencies = [
 ]
 
 [[package]]
+name = "tuna-idfido"
+version = "0.1.0"
+dependencies = [
+ "listenfd",
+ "rustix",
+ "tuna-auth-passkey",
+ "tuna-auth-proto",
+ "zeroize",
+]
+
+[[package]]
 name = "tuna-idtasks"
 version = "0.1.0"
 dependencies = [

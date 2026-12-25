@@ -1,0 +1,19 @@
+[package]
+name = "tuna-idfido"
+description = "Security-key helper for tuna-idbroker's local passkey factor"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+listenfd.workspace = true
+rustix.workspace = true
+tuna-auth-passkey = { path = "../tuna-auth-passkey", version = "0.1.0" }
+tuna-auth-proto.workspace = true
+zeroize.workspace = true
