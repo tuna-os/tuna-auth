@@ -93,6 +93,26 @@ gdm_prompt_trail() {
     sed -E 's/^\[ *([0-9.]+)\] [^ ]+ /\1 /' | tail -n 20
 }
 
+# AccountsService's cached users, a line each, with the two properties for which
+# gnome-shell's UserList.addUser() leaves a user out of the greeter's list.
+# Fails if AccountsService does not answer.
+gdm_cached_users() {
+  local reply paths path property value line
+  local service=org.freedesktop.Accounts
+  reply=$(timeout 30 busctl call "$service" /org/freedesktop/Accounts "$service" ListCachedUsers) || return 1
+  mapfile -t paths < <(grep -oE '/org/freedesktop/Accounts/User[0-9]+' <<<"$reply")
+  for path in "${paths[@]}"; do
+    line=''
+    for property in UserName Locked SystemAccount; do
+      value=$(timeout 30 busctl get-property "$service" "$path" "$service.User" "$property") || return 1
+      value=${value#* } # without the type
+      if [ "$property" = UserName ]; then value=${value#\"} line=${value%\"}
+      else line="$line $property=$value"; fi
+    done
+    echo "$line"
+  done
+}
+
 # The lines that say where a sign-in stopped, for an annotation: GDM's and PAM's,
 # then gnome-shell's errors. Each once, without what differs between attempts, so
 # that the first attempt's stay within the annotation's size.

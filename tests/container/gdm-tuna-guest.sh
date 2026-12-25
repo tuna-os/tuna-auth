@@ -109,7 +109,10 @@ session  include    system-auth
 PAM
 # The first UID of the broker's range: pam_tuna takes a Success for no account
 # outside it (TUNA_UIDS in crates/pam_tuna/src/relay.rs). -l: no huge lastlog.
-useradd --badname -l -u 2000300000 -m "$USER_NAME" || die "cannot create $USER_NAME"
+# -p '*': no password matches it, and the account is not locked. useradd's own
+# default, '!', is locked to AccountsService, and gnome-shell leaves a locked
+# user out of the user list, which the second sign-in needs.
+useradd --badname -l -p '*' -u 2000300000 -m "$USER_NAME" || die "cannot create $USER_NAME"
 USER_ID=$(id -u "$USER_NAME")
 restorecon -RF /usr/lib64/security/pam_tuna.so /etc/systemd/system /usr/lib/sysusers.d/tuna-idbroker.conf \
   /etc/tuna /etc/pam.d /home || die "cannot label the files"
@@ -271,9 +274,14 @@ timeout 60 dconf update || die "dconf update failed"
 restorecon -RF /etc/dconf || die "cannot label GDM's files"
 got=$(DCONF_PROFILE=gdm timeout 10 gsettings get org.gnome.login-screen disable-user-list 2>&1)
 [ "$got" = false ] || die "the greeter's disable-user-list is $got, not false"
-# So that the list has the person, whatever AccountsService makes of the UID.
+# Puts the person among AccountsService's cached users, which the list shows. It
+# does not unlock an account: see useradd above.
 timeout 30 busctl call org.freedesktop.Accounts /org/freedesktop/Accounts org.freedesktop.Accounts \
   CacheUser s "$USER_NAME" || echo "AccountsService did not cache $USER_NAME"
+# The list must have the person and nobody else, for the keys below to pick them.
+users=$(gdm_cached_users) || die "cannot read AccountsService's users"
+[ "$(grep ' Locked=false SystemAccount=false$' <<<"$users")" = "$USER_NAME Locked=false SystemAccount=false" ] ||
+  die "the user list would not have $USER_NAME alone; AccountsService's cached users: ${users:-none}"
 cursor=$(journal_end)
 [ -n "$cursor" ] || die "the journal has no cursor"
 start_gdm

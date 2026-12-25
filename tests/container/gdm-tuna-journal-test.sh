@@ -92,4 +92,24 @@ check "the trail keeps GDM's, gnome-shell's and the provider's lines, in order a
     echo '[    2.5] host systemd[1]: unrelated'
     echo '[    3.0] host python3[3]: GET /jwks 200'
     echo "[    4.0] host gdm[1]: $(asked)"; } | gdm_prompt_trail)"
+# AccountsService's users, from a stand-in for busctl.
+stub=$(mktemp -d)
+trap 'rm -rf "$stub"' EXIT
+cat >"$stub/busctl" <<'SH'
+#!/usr/bin/bash
+case "$*" in
+  *ListCachedUsers) echo 'ao 2 "/org/freedesktop/Accounts/User1000" "/org/freedesktop/Accounts/User2000300000"' ;;
+  *User1000\ *UserName) echo 's "fedora"' ;;
+  *User1000\ *Locked) echo 'b true' ;;
+  *UserName) echo 's "alice@example.org"' ;;
+  *) echo 'b false' ;;
+esac
+SH
+chmod +x "$stub/busctl"
+check "each cached user, with what hides one from the greeter's list" \
+  "fedora Locked=true SystemAccount=false
+$u Locked=false SystemAccount=false" \
+  "$(PATH=$stub:$PATH gdm_cached_users)"
+printf '#!/usr/bin/bash\nexit 1\n' >"$stub/busctl"
+check "AccountsService does not answer" failed "$(PATH=$stub:$PATH gdm_cached_users || echo failed)"
 exit "$failed"

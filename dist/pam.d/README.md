@@ -49,3 +49,8 @@ focus, and typed keys are lost. At the greeter this should affect the prompt to
 set a local password, and likely the offline sign-in's password prompt. A user
 picked from the user list is not affected, and the test signs in that way. The
 fix belongs in gnome-shell.
+
+Not every local account can be picked. gnome-shell leaves locked accounts out of
+the list, and AccountsService counts an account whose password field in
+`/etc/shadow` starts with `!` as locked, as plain `useradd` leaves it. The test
+creates its account with `useradd -p '*'`, which no password matches either.
