@@ -68,7 +68,7 @@ qemu-img create -q -f qcow2 -F qcow2 -b "$vm/base.qcow2" "$vm/disk.qcow2" 12G ||
 # keytab on (-R keeps the modes). They are in no argument and not in the cloud-init data,
 # which cloud-init logs.
 (umask 077 && mkdir "$vm/t" "$vm/seed") || die "cannot make the VM's files"
-cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/dist" "$SRC/sssd-vm-guest.sh" "$SRC/console-login.py" "$SRC/gdm-keyboard.py" \
+cp -r "$SRC/pam_tuna.so" "$SRC/tuna-idbroker" "$SRC/lock_session" "$SRC/dist" "$SRC/sssd-vm-guest.sh" "$SRC/console-login.py" "$SRC/gdm-keyboard.py" \
   "${SECRETS[@]/#/$SRC/}" "${FILES[@]/#/$SRC/}" "$vm/t/" ||
   die "cannot copy the VM's files"
 (cd "$vm/t" && chmod 0400 "${SECRETS[@]}") || die "cannot protect the VM's secrets"

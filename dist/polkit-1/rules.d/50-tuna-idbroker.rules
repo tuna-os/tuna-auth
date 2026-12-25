@@ -1,0 +1,9 @@
+// tuna-idbroker runs as its own unprivileged user and asks logind to lock the
+// sessions of a user whom the identity provider disabled. This grants that one
+// action to that one user, and nothing else.
+polkit.addRule(function(action, subject) {
+    if (action.id == "org.freedesktop.login1.lock-sessions" &&
+        subject.user == "tuna-idbroker") {
+        return polkit.Result.YES;
+    }
+});
