@@ -131,12 +131,39 @@ no_kvm() {
   then echo "ok   the FreeIPA VM client without KVM is refused"
   else echo "FAIL the FreeIPA VM client without KVM is refused (exit $rc)"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
 }
+# The server script's install of sssd-passkey: a mirror that stalls must not
+# fail the job at once. Only that function, with stubs for what it runs.
+passkey() { # FAILED_TRIES WANT_EXIT WANT_TRIES NAME
+  local out rc tries=$tmp/passkey-$1.tries
+  : >"$tries"
+  # shellcheck disable=SC2034,SC2329 # install_passkey, from eval, uses them
+  out=$(
+    eval "$(sed -n '/^install_passkey() {/,/^}/p' tests/container/sssd-ipa-server.sh)"
+    DNF_LOG=$tmp/passkey-$1.log
+    rpm() { return 1; }
+    ls() { :; }
+    systemctl() { :; }
+    # 124: what `timeout` returns for a command that did not finish.
+    timeout() { echo try >>"$tries"; [ "$(wc -l <"$tries")" -gt "$FAILED" ] || return 124; }
+    FAILED=$1
+    install_passkey 2>&1
+  ); rc=$?
+  if [ "$rc" -eq "$2" ] && [ "$(wc -l <"$tries")" -eq "$3" ]
+  then echo "ok   $4"
+  else echo "FAIL $4 (exit $rc, $(wc -l <"$tries") tries)"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
+}
+passkey_retried() { passkey 1 0 2 "a stalled install of sssd-passkey is tried again"; }
+passkey_given_up() { passkey 2 1 2 "a second stalled install of sssd-passkey ends the run"; }
+passkey_retried & retried_case=$!
+passkey_given_up & given_up_case=$!
 vm_blocked & vm_case=$!
 no_kvm & kvm_case=$!
 vm_failed & failed_case=$!
 blocked exec "FreeIPA server did not come up" yes & exec_case=$!
 blocked run "client did not finish" no & run_case=$!
 fail=0
+wait "$retried_case" || fail=1
+wait "$given_up_case" || fail=1
 wait "$vm_case" || fail=1
 wait "$kvm_case" || fail=1
 wait "$failed_case" || fail=1

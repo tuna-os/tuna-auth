@@ -16,6 +16,7 @@ CLIENT=client.ipa.tunatest.lan
 RULE=tunatest_ipauser
 IDP_HOST=ipa.ipa.tunatest.lan IDP_PORT=9443 IDP_CLIENT=tunatest
 IDP_LOG=/root/mock-idp.log
+DNF_LOG=/root/dnf.log
 PROVISION_ERR=/root/provision.err
 
 # For the ERR trap: name the command that ends the run. $BASH_COMMAND is not
@@ -108,9 +109,14 @@ add_cert() { # NAME
 # check a reply. FreeIPA only recommends the package, and the image is built
 # without recommended ones.
 install_passkey() {
+  local try
   if ! rpm -q sssd-passkey; then
-    timeout -k 5 90 dnf -y --setopt=install_weak_deps=False install sssd-passkey >/root/dnf.log 2>&1 ||
-      { cat /root/dnf.log >&2; echo "cannot install sssd-passkey (or not within 90 s)" >&2; return 1; }
+    # Twice: a mirror that stalls once need not stall again.
+    for try in 1 2; do
+      timeout -k 5 90 dnf -y --setopt=install_weak_deps=False install sssd-passkey >"$DNF_LOG" 2>&1 && break
+      cat "$DNF_LOG" >&2
+      [ "$try" -lt 2 ] || { echo "cannot install sssd-passkey (two tries, 90 s each at most)" >&2; return 1; }
+    done
   fi
   # The second one makes the KDC load the plugin; it does so only at its start.
   ls /usr/libexec/sssd/passkey_child /etc/krb5.conf.d/sssd_enable_passkey

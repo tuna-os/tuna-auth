@@ -13,10 +13,25 @@ fi
 
 phase() { echo "=== DC: $1 (at ${SECONDS}s)"; }
 
+DNF_LOG=/tmp/dnf.log
+# A mirror, or its name, may fail for a moment, above all just after the network
+# is made. Three tries, within 240 s in all.
+install_packages() {
+  local try end=$((SECONDS + 240))
+  for try in 1 2 3; do
+    timeout -k 10 $((end - SECONDS)) dnf -y --setopt=install_weak_deps=False install samba-dc bind-utils \
+      krb5-pkinit ldb-tools openssl httpd mod_auth_gssapi >"$DNF_LOG" 2>&1 && return
+    cat "$DNF_LOG"
+    # No time left for the pause and another try.
+    { [ "$try" -lt 3 ] && [ $((end - SECONDS)) -gt 15 ]; } || break
+    sleep 15
+  done
+  echo "cannot install the DC packages (three tries at most, 240 s in all)"
+  return 1
+}
+
 phase "install packages"
-timeout -k 10 240 dnf -y --setopt=install_weak_deps=False install samba-dc bind-utils \
-  krb5-pkinit ldb-tools openssl httpd mod_auth_gssapi >/tmp/dnf.log 2>&1 ||
-  { cat /tmp/dnf.log; echo "cannot install the DC packages (or not within 240 s)"; exit 2; }
+install_packages || exit 2
 
 # The packaged smb.conf is for a file server; provision writes its own.
 rm -f /etc/samba/smb.conf

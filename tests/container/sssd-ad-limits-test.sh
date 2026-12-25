@@ -369,8 +369,29 @@ PY
   else echo "FAIL console-login.py knows a refused account on the serial line"; return 1; fi
 }
 
+# The DC script's package install: a name that does not resolve for a moment
+# must not fail the job. Only that function, with stubs for what it runs.
+dc_install() { # FAILED_TRIES WANT_EXIT WANT_TRIES NAME
+  local out rc tries=$tmp/install-$1.tries
+  : >"$tries"
+  # shellcheck disable=SC2034,SC2329 # install_packages, from eval, uses them
+  out=$(
+    eval "$(sed -n '/^install_packages() {/,/^}/p' tests/container/sssd-ad-dc.sh)"
+    DNF_LOG=$tmp/install-$1.log
+    sleep() { :; }
+    timeout() { echo try >>"$tries"; [ "$(wc -l <"$tries")" -gt "$FAILED" ] || return 1; }
+    FAILED=$1
+    install_packages 2>&1
+  ); rc=$?
+  if [ "$rc" -eq "$2" ] && [ "$(wc -l <"$tries")" -eq "$3" ]
+  then echo "ok   $4"
+  else echo "FAIL $4 (exit $rc, $(wc -l <"$tries") tries)"; printf '%s\n' "$out" | sed 's/^/     /'; return 1; fi
+}
+
 cases=()
 start() { "$@" & cases+=($!); }
+start dc_install 2 0 3 "a failed install of the DC packages is tried again"
+start dc_install 3 1 3 "a third failed install of the DC packages ends the run"
 start blocked exec "domain controller did not come up"
 start blocked run "client did not finish"
 start vm_blocked
