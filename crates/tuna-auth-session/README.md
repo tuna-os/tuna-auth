@@ -33,7 +33,9 @@ dependencies. The caller injects time (`SystemTime`).
 3. The same `offline_max_days` limit applies while the IdP is reachable: errors
    from it are not a successful check, so they do not extend the limit. The
    broker refreshes before the limit is reached, and a later successful refresh
-   starts it again.
+   starts it again. A last check dated after the current time (the clock
+   stepped back) is refused too, online or offline; the broker first tries to
+   refresh, and ignores a backoff that ends more than 15 minutes ahead.
 
 A removed user yields `RevokeAndForget`; the broker then forgets the user and
 does the RFC 7009 revocation.

@@ -65,6 +65,15 @@ impl Connectivity {
         BACKOFF_BASE.saturating_mul(1u32 << shift).min(BACKOFF_MAX)
     }
 
+    /// Whether a backoff that ends at `until` still runs. One that ends
+    /// further ahead than the longest backoff was set before the clock stepped
+    /// back, and is over.
+    pub fn backoff_pending(until: SystemTime, now: SystemTime) -> bool {
+        until
+            .duration_since(now)
+            .is_ok_and(|wait| !wait.is_zero() && wait <= BACKOFF_MAX)
+    }
+
     /// Whether the caller should try the IdP now. An offline state whose
     /// backoff has elapsed moves to `CheckingOnline`; while a check is in
     /// flight or the backoff runs, this returns false.
@@ -72,7 +81,7 @@ impl Connectivity {
         match self.state {
             State::Online => true,
             State::CheckingOnline => false,
-            State::Offline { until } if now >= until => {
+            State::Offline { until } if !Self::backoff_pending(until, now) => {
                 self.state = State::CheckingOnline;
                 true
             }
@@ -353,6 +362,30 @@ mod tests {
         // A later successful check starts the limit again.
         i.last_verified_online = Some(i.now);
         assert_eq!(decide(&i), Decision::Allow);
+    }
+
+    #[test]
+    fn a_check_from_the_future_is_refused_online() {
+        let mut i = input(State::Online, IdpStatus::Active, Event::Login);
+        i.now = t(999_999);
+        for event in [Event::Login, Event::Unlock] {
+            i.event = event;
+            assert_eq!(decide(&i), Decision::Deny(DenyReason::ClockSkew));
+        }
+        i.event = Event::RefreshTick;
+        assert_eq!(decide(&i), Decision::LockSession);
+        // With no check on record there is no age to judge online.
+        i.last_verified_online = None;
+        assert_eq!(decide(&i), Decision::Allow);
+    }
+
+    #[test]
+    fn a_backoff_further_ahead_than_the_longest_one_is_ignored() {
+        let mut c = Connectivity::new();
+        c.mark_offline(t(10_000));
+        // Waits of 901 s and of 900 s, the longest backoff.
+        assert!(!c.attempt_online(t(10_015 - 900)));
+        assert!(c.attempt_online(t(10_015 - 901)));
     }
 
     #[test]

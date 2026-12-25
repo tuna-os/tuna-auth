@@ -96,6 +96,7 @@ struct Entry {
     generation: u64,
     /// Refreshes that failed although the provider could be reached.
     failures: u32,
+    /// When the backoff after the last such failure ends.
     retry_at: SystemTime,
 }
 
@@ -104,7 +105,7 @@ impl Entry {
     /// last successful check is about to pass `offline_max_days`.
     fn is_due(&self, now: SystemTime) -> bool {
         self.status == IdpStatus::Active
-            && self.retry_at <= now
+            && !Connectivity::backoff_pending(self.retry_at, now)
             && (!matches!(
                 token_schedule(self.expires_at, now, REFRESH_SKEW),
                 TokenRefresh::At(_)
@@ -295,7 +296,7 @@ impl Sessions {
             status: IdpStatus::Active,
             generation: inner.generation,
             failures: 0,
-            retry_at: now,
+            retry_at: SystemTime::UNIX_EPOCH,
         };
         let token = entry.refresh_token.clone();
         if let Some(old) = inner.users.insert(entry.login.to_lowercase(), entry)
@@ -492,6 +493,7 @@ impl Sessions {
                 entry.expires_at = expiry(tokens.expires_at, now);
                 entry.last_verified_online = now;
                 entry.failures = 0;
+                entry.retry_at = SystemTime::UNIX_EPOCH;
             }
             Refreshed::InvalidGrant => {
                 entry.status = IdpStatus::Disabled;

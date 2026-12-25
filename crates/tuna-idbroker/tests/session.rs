@@ -366,6 +366,62 @@ fn a_long_lived_access_token_is_refreshed_before_offline_max_days() {
 }
 
 #[test]
+fn a_clock_stepped_back_after_a_sign_in_or_refresh_is_verified_again() {
+    let (idp, dir) = (Idp::new(), Dir::new("step"));
+    let (s, locks) = sessions(&dir);
+    let sign_in = SignIn {
+        login: USER.into(),
+        refresh_token: Zeroizing::new(RT1.into()),
+        expires_at: Some(t(10_000)),
+    };
+    s.record_sign_in(&public(&idp.base), sign_in, t(3600));
+    s.tick(t(3599));
+    assert_eq!(idp.posts("/token").len(), 1);
+    assert_eq!(s.user(USER).unwrap().last_verified_online, t(3599));
+
+    // A refresh that succeeds ends the backoff of an earlier failure.
+    idp.token(401, error("invalid_client"));
+    s.tick(t(7200));
+    s.tick(t(7300));
+    assert_eq!(s.user(USER).unwrap().last_verified_online, t(7300));
+    s.tick(t(7199));
+    assert_eq!(s.user(USER).unwrap().last_verified_online, t(7199));
+    assert_eq!(locked(&locks), 0);
+}
+
+#[test]
+fn a_backoff_from_before_a_large_clock_step_back_is_ignored() {
+    // An error reply backs off the user; "try again later", the provider.
+    for (name, status, body) in [
+        ("step-error", 401, error("invalid_client")),
+        ("step-away", 503, String::new()),
+    ] {
+        let (idp, dir) = (Idp::new(), Dir::new(name));
+        let (s, locks) = sessions(&dir);
+        sign_in(&s, &public(&idp.base));
+        idp.token(status, body);
+        s.tick(t(10 * DAY));
+        // The token is due again at `t(50)`.
+        s.tick(t(50));
+        assert_eq!(idp.posts("/token").len(), 2, "{name}");
+        assert_eq!(s.user(USER).unwrap().last_verified_online, t(50));
+        assert_eq!(locked(&locks), 0, "{name}");
+    }
+}
+
+#[test]
+fn a_clock_stepped_back_locks_when_the_provider_cannot_verify() {
+    let (idp, dir) = (Idp::new(), Dir::new("step-locked"));
+    let (s, locks) = sessions(&dir);
+    sign_in(&s, &public(&idp.base));
+    idp.token(401, error("invalid_client"));
+    // Before the sign-in at `t(0)`.
+    s.tick(UNIX_EPOCH);
+    assert_eq!(idp.posts("/token").len(), 1);
+    assert_eq!(locked(&locks), 1);
+}
+
+#[test]
 fn an_error_is_not_retried_at_once() {
     let (idp, dir) = (Idp::new(), Dir::new("pace"));
     let (s, _) = sessions(&dir);
