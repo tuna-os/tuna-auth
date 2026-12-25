@@ -6,7 +6,7 @@
 //! id = "home"
 //! kind = "oidc"                       # "oidc" or "matrix"
 //! issuer = "https://mail.example.org/"
-//! client_id = "tuna-login"
+//! client_id = "tuna-login"            # optional: registered if absent
 //! domains = ["example.org"]           # names alice@example.org are this provider's
 //! allow = ["domain:example.org"]      # who may log in
 //! admin = ["user:alice@example.org"]  # mapped to wheel
@@ -15,7 +15,7 @@
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,
 //! an empty allowlist, a bad rule, or a non-HTTPS issuer (except on loopback, for
-//! tests) are errors, and the broker refuses to start. So is a domain that
+//! tests), or a `client_secret_credential` without a `client_id` are errors, and the broker refuses to start. So is a domain that
 //! SSSD serves too, which the unit's pre-start check looks for
 //! ([`Config::check_sssd_overlap`]).
 //!
@@ -48,7 +48,7 @@ struct RawProvider {
     id: String,
     kind: Kind,
     issuer: String,
-    client_id: String,
+    client_id: Option<String>,
     /// Name of a systemd credential holding the client secret, if any.
     client_secret_credential: Option<String>,
     domains: Vec<String>,
@@ -70,7 +70,8 @@ pub struct Provider {
     pub id: String,
     pub kind: Kind,
     pub issuer: String,
-    pub client_id: String,
+    /// `None`: the broker registers one ([`crate::registration`]).
+    pub client_id: Option<String>,
     pub client_secret_credential: Option<String>,
     pub domains: Vec<String>,
     pub allow: Vec<Rule>,
@@ -200,8 +201,11 @@ impl Config {
                     return Err(err("duplicate id".into()));
                 }
                 check_issuer(&p.issuer).map_err(err)?;
-                if p.client_id.is_empty() {
+                if p.client_id.as_deref() == Some("") {
                     return Err(err("client_id is empty".into()));
+                }
+                if p.client_id.is_none() && p.client_secret_credential.is_some() {
+                    return Err(err("client_secret_credential without client_id".into()));
                 }
                 if p.domains.is_empty() {
                     return Err(err("domains is empty: no login name would reach it".into()));

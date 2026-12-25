@@ -36,7 +36,6 @@ revocation itself later.
 
 ## Out of scope (follow-ups)
 
-The HTTP transport (including the actual RFC 7009 call), writing the stored
-registration to disk, driving `Connectivity`/`decide()`, sending `LockSession`
+The actual RFC 7009 call, driving `Connectivity`/`decide()`, sending `LockSession`
 (all for `tuna-idbroker`, PR #3), the Google fixed client (needs an owner-registered Google Cloud
 project), and wiring into `tuna-idbroker`.
