@@ -312,6 +312,43 @@ fn an_answer_that_breaks_off_is_not_unreachable() {
     assert!(e.is_unreachable());
 }
 
+const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}";
+
+/// The answer can be there although sending the request then fails.
+#[test]
+fn a_refusal_before_the_request_is_read_is_not_unreachable() {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", l.local_addr().expect("address"));
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let _ = s.expect("accept").write_all(REFUSAL);
+        }
+    });
+    // A race, so more than once, and with bodies of several sizes.
+    for len in [3, 4096, MAX_RESPONSE_BYTES] {
+        for _ in 0..50 {
+            match short().post_form(&url, &"a".repeat(len), None) {
+                Ok(r) => assert_eq!(r.status, 403),
+                Err(e) => assert!(!e.is_unreachable(), "{len}: {e:?}"),
+            }
+        }
+    }
+}
+
+/// A reset may have taken an answer with it: the provider was reached.
+#[test]
+fn a_connection_reset_under_the_request_is_not_unreachable() {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", l.local_addr().expect("address"));
+    thread::spawn(move || {
+        let (mut s, _) = l.accept().expect("accept");
+        // Closing with the rest unread resets the connection.
+        let _ = s.read(&mut [0; 1]);
+    });
+    let e = short().post_form(&url, "a=1", None).expect_err("reset");
+    assert_eq!(e, Error::CutShort);
+}
+
 #[test]
 fn the_body_size_is_limited() {
     let (url, _rx) = reply("200 OK", "", &"x".repeat(MAX_RESPONSE_BYTES));

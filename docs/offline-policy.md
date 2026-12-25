@@ -250,7 +250,10 @@ provider is unreachable.
   connection closed before the provider sent a single byte of an answer.
 - **Never after an answer.** A request the provider began to answer is not
   unreachable, however the answer ends: with an error (429 and 5xx included),
-  with something unusable, cut off or stalled halfway. The login is
+  with something unusable, cut off or stalled halfway. Nor is one whose
+  connection was reset, or broke while the request was being sent: an answer may
+  have been lost with it (a provider or proxy can refuse without reading the
+  request). The login is
   `AuthInfoUnavail` as before, and the cache is not asked. A refusal
   (`PermDenied`) still removes the local password. A connection lost after the
   code was shown does not fall back either.

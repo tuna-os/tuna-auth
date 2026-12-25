@@ -53,7 +53,7 @@ fn b64(bytes: &[u8]) -> String {
 }
 
 /// The provider. `fault` spoils the answer to requests that start with its
-/// text; `dead` names an endpoint that discovery puts where nothing listens.
+/// text; `moved` names an endpoint that discovery puts at another URL.
 /// Refresh grants fail once `disabled` is set. `denied` answers
 /// the device grant with `access_denied`, `unverified` leaves the email
 /// unverified, and a stream in `hang_up` is shut down at the token request.
@@ -65,7 +65,7 @@ struct Idp {
     requests: Arc<Mutex<Vec<String>>>,
     disabled: Arc<AtomicBool>,
     fault: Arc<Mutex<Option<(&'static str, Fault)>>>,
-    dead: Arc<Mutex<Option<&'static str>>>,
+    moved: Arc<Mutex<Option<(&'static str, String)>>>,
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -109,8 +109,8 @@ fn idp() -> Idp {
     let hang_up = Arc::new(Mutex::new(None::<UnixStream>));
     let (deny, unverify, hang) = (denied.clone(), unverified.clone(), hang_up.clone());
     let fault = Arc::new(Mutex::new(None::<(&str, Fault)>));
-    let dead = Arc::new(Mutex::new(None::<&str>));
-    let (failing, gone) = (fault.clone(), dead.clone());
+    let moved = Arc::new(Mutex::new(None::<(&str, String)>));
+    let (failing, moving) = (fault.clone(), moved.clone());
     let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
     thread::spawn(move || {
@@ -154,8 +154,8 @@ fn idp() -> Idp {
                     "device_authorization_endpoint": format!("{b}/device"),
                     "registration_endpoint": format!("{b}/register"),
                     "jwks_uri": format!("{b}/jwks")});
-                if let Some(endpoint) = *gone.lock().unwrap() {
-                    body[endpoint] = nowhere().into();
+                if let Some((endpoint, url)) = moving.lock().unwrap().clone() {
+                    body[endpoint] = url.into();
                 }
                 (200, body)
             };
@@ -181,7 +181,7 @@ fn idp() -> Idp {
         unverified,
         hang_up,
         fault,
-        dead,
+        moved,
     }
 }
 
@@ -691,6 +691,42 @@ fn a_provider_that_answers_never_falls_back_to_the_cache() {
     }
 }
 
+/// A loopback URL that refuses every connection with a complete 403, and
+/// closes it without reading the request.
+fn rude() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let refusal = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}";
+            let _ = s.unwrap().write_all(refusal);
+        }
+    });
+    url
+}
+
+#[test]
+fn a_refusal_of_an_unread_request_never_falls_back_to_the_cache() {
+    for (step, endpoint) in [
+        (DISCOVERY, None),
+        (REGISTRATION, Some("registration_endpoint")),
+        (DEVICE, Some("device_authorization_endpoint")),
+    ] {
+        let (idp, dir) = (idp(), Dir::new());
+        let mut greeter = enrolled_greeter(&idp, &dir, step);
+        match endpoint {
+            Some(endpoint) => *idp.moved.lock().unwrap() = Some((endpoint, rude())),
+            None => greeter.broker.config.providers[0].issuer = rude(),
+        }
+        // A race, so more than once.
+        for _ in 0..20 {
+            let got = talk(&greeter, &[&password(PW)]);
+            let want = (Some(Verdict::AuthInfoUnavail), vec![]);
+            assert_eq!(got, want, "{step}");
+        }
+    }
+}
+
 /// Discovery answers, then the next request finds no connection. Discovery
 /// itself is covered by the tests above.
 #[test]
@@ -701,7 +737,7 @@ fn an_endpoint_that_is_unreachable_after_discovery_uses_the_cache() {
     ] {
         let (idp, dir) = (idp(), Dir::new());
         let greeter = enrolled_greeter(&idp, &dir, step);
-        *idp.dead.lock().unwrap() = Some(endpoint);
+        *idp.moved.lock().unwrap() = Some((endpoint, nowhere()));
         let (verdict, prompts) = talk(&greeter, &[&password(PW)]);
         assert_eq!(verdict, Some(Verdict::Success), "{step}{prompts:?}");
         assert_eq!(prompts.len(), 1);

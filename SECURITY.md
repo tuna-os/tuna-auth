@@ -259,7 +259,8 @@ For each reviewer in the gate above. Each item names where to look.
       [`docs/offline-policy.md`](docs/offline-policy.md#offline-login-at-the-greeter)):
       on for every provider with `hsm_type`, with the local password only.
       Unreachable is a DNS, connection, TLS (certificate failures included) or
-      timeout failure with no byte of an answer
+      timeout failure with no byte of an answer, and not a reset or a request
+      that could not be sent whole, either of which may hide one
       (`crates/tuna-idbroker/src/http.rs`), during discovery, client
       registration or the device authorization request. Anyone who can block or
       intercept the network can therefore force it. `allow` rules are not

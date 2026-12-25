@@ -7,7 +7,9 @@
 //! - A connect timeout, a total timeout that includes reading the body, and
 //!   a limit on the body size.
 //! - Errors carry no text from the request, the response or the URL.
-//! - A provider that sent anything is never reported as unreachable.
+//! - A provider that sent anything is never reported as unreachable, nor is
+//!   one that reset the connection or did not take the whole request: it may
+//!   have answered first.
 //!
 //! Secrets: the response body and the caller's buffers can be wiped. ureq
 //! and rustls also copy headers and bodies into their own buffers, which
@@ -65,8 +67,8 @@ pub enum Error {
     /// The handshake or the certificate check failed.
     Tls,
     Timeout,
-    /// The connection failed or ran out of time after the provider had begun
-    /// to answer. Its status, if it sent one, is lost.
+    /// The exchange failed after the provider had begun to answer, or in a
+    /// way that may have lost an answer. Its status, if it sent one, is lost.
     CutShort,
     /// The answer was not acceptable HTTP.
     BadResponse,
@@ -91,7 +93,7 @@ impl fmt::Display for Error {
             Self::Connect => "connection to the provider failed",
             Self::Tls => "TLS with the provider failed",
             Self::Timeout => "provider timed out",
-            Self::CutShort => "the provider's answer broke off",
+            Self::CutShort => "the exchange with the provider broke off",
             Self::BadResponse => "bad response from the provider",
             Self::TooLarge => "response from the provider is too large",
         })
@@ -176,13 +178,19 @@ impl Resolver for Lookup {
 }
 
 thread_local! {
-    /// Whether the provider sent anything in this thread's current request.
-    /// The blocking client reads on the caller's thread.
-    static ANSWERED: Cell<bool> = const { Cell::new(false) };
+    /// Whether the provider may have answered this thread's current request.
+    /// The blocking client sends and reads on the caller's thread.
+    static REACHED: Cell<bool> = const { Cell::new(false) };
 }
 
-/// Wraps the transport, above TLS, to set [`ANSWERED`]: ureq's errors do not
-/// say whether any of the answer had arrived.
+/// Wraps the transport, above TLS, to set [`REACHED`]: ureq's errors do not
+/// say whether any of the answer had arrived, or could have.
+///
+/// A provider may answer and close without reading the request. Sending then
+/// fails and the answer is never read; over TLS, rustls keeps the failed
+/// write to itself and reports it from the next read, again instead of the
+/// answer. So only a connection that stays silent until it times out or ends
+/// leaves the provider unreached.
 #[derive(Debug)]
 struct Listen;
 
@@ -207,15 +215,21 @@ impl<T: Transport> Transport for Listening<T> {
     }
 
     fn transmit_output(&mut self, amount: usize, timeout: NextTimeout) -> Result<(), ureq::Error> {
-        self.0.transmit_output(amount, timeout)
+        let sent = self.0.transmit_output(amount, timeout);
+        if sent.is_err() {
+            REACHED.set(true);
+        }
+        sent
     }
 
     fn await_input(&mut self, timeout: NextTimeout) -> Result<bool, ureq::Error> {
-        let got = self.0.await_input(timeout)?;
-        if got {
-            ANSWERED.set(true);
+        let got = self.0.await_input(timeout);
+        match &got {
+            Ok(false) => {}
+            Err(e) if is_silence(e) => {}
+            Ok(true) | Err(_) => REACHED.set(true),
         }
-        Ok(got)
+        got
     }
 
     fn is_open(&mut self) -> bool {
@@ -225,6 +239,13 @@ impl<T: Transport> Transport for Listening<T> {
     fn is_tls(&self) -> bool {
         self.0.is_tls()
     }
+}
+
+/// Nothing came: the time ran out, or the connection ended (over TLS, without
+/// saying so first).
+fn is_silence(e: &ureq::Error) -> bool {
+    matches!(e, ureq::Error::Io(io) if io.kind() == io::ErrorKind::UnexpectedEof)
+        || classify(e) == Error::Timeout
 }
 
 /// Keeps no connection open between requests.
@@ -339,9 +360,9 @@ fn prepare(url: &str, authorization: Option<&str>) -> Result<Option<HeaderValue>
 fn exchange(
     send: impl FnOnce() -> Result<HttpResponse<Body>, ureq::Error>,
 ) -> Result<Response, Error> {
-    ANSWERED.set(false);
+    REACHED.set(false);
     receive(send()).map_err(|e| {
-        if e.is_unreachable() && ANSWERED.get() {
+        if e.is_unreachable() && REACHED.get() {
             Error::CutShort
         } else {
             e
