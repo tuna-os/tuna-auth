@@ -240,5 +240,6 @@ too. It does not reset the TPM's own dictionary-attack lockout.
 
 - Replacing a forgotten password or PIN.
 - Offline login at the greeter when the provider is unreachable.
-- Passkey: proposed design in [passkey-sign-in.md](passkey-sign-in.md), not
-  implemented.
+- Passkey: design in [passkey-sign-in.md](passkey-sign-in.md). The broker's
+  unlock is implemented (`offline_passkey`, off by default); enrolment and the
+  helper's CTAP backend are not.

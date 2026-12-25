@@ -9,6 +9,7 @@
 pub mod config;
 pub mod discovery;
 pub mod http;
+pub mod idfido;
 pub mod jwks;
 pub mod log;
 pub mod logind;

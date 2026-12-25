@@ -235,8 +235,8 @@ For each reviewer in the gate above. Each item names where to look.
       ASCII digits. For reviewers: that is at most 11,000,000 values, so the
       PIN relies on the TPM's dictionary-attack lockout, whose limits are the
       TPM's own settings (the record's limiter can be rolled back, see above).
-      What remains is offline login at the greeter, and passkey, designed but
-      not implemented (`docs/passkey-sign-in.md`).
+      What remains is offline login at the greeter, and passkey enrolment and
+      the CTAP backend (`docs/passkey-sign-in.md`).
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
@@ -250,8 +250,12 @@ For each reviewer in the gate above. Each item names where to look.
       `Debug`). The callback must be `OfflineAuth::check`
       (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
       policy, the lockout and the sealer to the stored record. The driver can
-      also offer a passkey and map its check (`on_passkey`); the broker does
-      not offer one yet.
+      also offer a passkey and map its check (`on_passkey`).
+- [ ] Passkey unlock (`crates/tuna-idbroker/src/pam.rs`, `idfido.rs`), off
+      unless a provider sets `offline_passkey`: probe, a fresh challenge per
+      attempt, the limiter asked before the PIN is sent, verification through
+      `OfflineAuth::check_passkey`, and the helper connection closed when the
+      shim hangs up. Nothing enrols a passkey yet.
 - [ ] Local-password and PIN enrolment (`crates/tuna-idbroker/src/pam.rs`): only after
       an admitted online sign-in at the greeter; whoever completes that sign-in
       chooses the password, of at least 8 characters, and with `tpm` the PIN,

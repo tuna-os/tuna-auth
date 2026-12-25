@@ -278,6 +278,20 @@ PY
   else echo "FAIL gdm-keyboard.py presses the right keys"; return 1; fi
 }
 
+# A mirror that has not caught up yet serves metadata that fails its checksum.
+# That must not fail the job when the next attempt gets through.
+vm_dnf_retries() {
+  local name="VM: QEMU is installed again after a mirror's failure" bin=$tmp/retry-bin
+  mkdir "$bin" && cp "$tmp/vm-bin/"* "$bin/" || return
+  printf '#!/usr/bin/bash\ncat >/dev/null\n' >"$bin/sha256sum"; chmod +x "$bin/sha256sum"
+  # shellcheck disable=SC2016 # for the stub to expand
+  printf '#!/usr/bin/bash\n[ -e "$(dirname "$0")/dnf.failed" ] || { touch "$(dirname "$0")/dnf.failed"; exit 1; }\n' >"$bin/dnf"
+  PATH="$bin:$PATH" STUB_GUEST='' STUB_CONSOLE='' STUB_QEMU=exits \
+    timeout -k 5 40 bash "$tmp/t/sssd-vm.sh" ipa 192.0.2.1 60 >/dev/null 2>&1
+  if [ -e "$bin/qemu.args" ]; then echo "ok   $name"
+  else echo "FAIL $name"; return 1; fi
+}
+
 # A FreeIPA guest needs its host's keytab and the CA, and no AD password.
 vm_ipa_files() {
   local name="VM: a FreeIPA guest gets its keytab, CA and passwords" bin=$tmp/ipa-bin files
@@ -406,6 +420,7 @@ start vm_ports
 start driver_reads
 start driver_refused
 start vm_ipa_files
+start vm_dnf_retries
 start vm_gdm
 start keyboard_keys
 start guest_redacts

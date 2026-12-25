@@ -6,8 +6,8 @@
 //! as hostile: parsing is size-capped and returns an [`Error`] instead of
 //! panicking. Attestation is not verified, as the design says.
 //!
-//! Only `tuna-auth-offline` uses this crate so far, and passkey is never
-//! offered.
+//! `tuna-auth-offline` and `tuna-idbroker` use it. Nothing enrols a passkey
+//! yet.
 
 use std::fmt;
 
