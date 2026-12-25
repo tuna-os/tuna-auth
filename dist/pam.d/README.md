@@ -32,5 +32,9 @@ in `sssd` unless `with-switchable-auth` is selected. The greeter then uses
    greeter reads:
    `DCONF_PROFILE=gdm gsettings get org.gnome.login-screen enable-switchable-authentication`
 
-This has not yet been seen to complete a sign-in
+`tests/container/gdm-tuna.sh` completes a sign-in on Fedora 45 with GDM 51,
+using this dconf override, the `pam_tuna` lines in `switchable-auth`, a mock
+provider, and a local account created beforehand with a UID in the broker's
+range. That account is required because the broker provisions no users yet.
+The lock screen's prompts are not tested yet
 ([#124](https://github.com/tuna-os/tuna-auth/issues/124)).

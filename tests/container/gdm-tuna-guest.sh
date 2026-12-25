@@ -8,8 +8,7 @@
 # broker provisions none yet.
 # Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
 # result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
-# It has not passed yet (#124): see "start GDM" for authselect's lock, which kept
-# the greeter on gdm-password.
+# The password and PIN prompts, at sign-in and at the lock screen, are not covered yet (#124).
 set -uo pipefail
 LIMIT=$3
 USER_NAME=alice@example.org
