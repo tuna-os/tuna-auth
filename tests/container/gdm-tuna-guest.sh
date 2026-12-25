@@ -1,0 +1,173 @@
+#!/usr/bin/bash
+# Runs inside the VM that sssd-vm.sh boots for gdm-tuna.sh, as root:
+#   gdm-tuna-guest.sh tuna - LIMIT -
+# Signs a person of tuna-idbroker's in at stock GDM's greeter, on its
+# gdm-switchable-auth service, with a virtual keyboard: gnome-shell must draw the
+# broker's web login, and answer it. The provider is mock-oidc.py. The person has
+# a local account of the same name, as the broker provisions none yet.
+# Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
+# result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
+set -uo pipefail
+LIMIT=$3
+USER_NAME=alice@example.org
+RUN=/run/tunatest
+RESULTS=$RUN/results
+
+if [ "$LIMIT" != checks ]; then
+  exec </dev/null >/dev/ttyS1 2>&1
+  stty -F /dev/ttyS1 -opost
+  mkdir -m 0700 "$RUN" && touch "$RESULTS"
+  timeout -k 10 "$LIMIT" bash "$0" tuna - checks -; rc=$?
+  case $rc in 124 | 137) echo "stopped after $LIMIT s, in the phase named last above" ;; esac
+  [ "$rc" -le 1 ] || rc=2
+  pass=$(grep -c '^ok' "$RESULTS") fail=$(grep -c '^FAIL' "$RESULTS")
+  echo "--- tuna-idbroker journal"; timeout 10 journalctl -b -u tuna-idbroker.service -u tuna-idbroker-pam.socket --no-pager -o cat | tail -n 60
+  if [ "$rc" -ne 0 ]; then
+    echo "--- mock provider journal"; timeout 10 journalctl -b -u mock-oidc.service --no-pager -o cat | tail -n 30
+    echo "--- GDM and greeter journal"; timeout 10 journalctl -b --no-pager -o short-monotonic | grep -iE 'gdm|pam|gnome-shell' | tail -n 150
+  fi
+  echo "--- SELinux: $(getenforce); all AVC denials since boot"
+  timeout 20 ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot -i 2>&1
+  echo "=== RESULT exit=$rc passed=$pass failed=$fail known=0 ==="
+  exit "$rc"
+fi
+
+phase() { echo "=== guest: $1 (at ${SECONDS}s)"; }
+die() { echo "$1"; exit 2; }
+ok() { echo "ok   $1" | tee -a "$RESULTS"; }
+bad() { echo "FAIL $1 ($2)" | tee -a "$RESULTS"; }
+
+phase "install packages"
+timeout -k 10 600 dnf -y --setopt=install_weak_deps=False install gdm gnome-shell gnome-session-wayland-session \
+  mesa-dri-drivers openssl python3 polkit audit >"$RUN/dnf.log" 2>&1 ||
+  { tail -n 60 "$RUN/dnf.log"; die "cannot install GDM (or not within 600 s)"; }
+rpm -q gdm gnome-shell
+[[ $(rpm -q --qf '%{VERSION}' gnome-shell) == 51.* ]] || die "this image does not have gnome-shell 51"
+[ "$(getenforce)" = Enforcing ] || die "SELinux is not enforcing"
+
+# ---- The broker, as sssd-vm-guest.sh installs it.
+phase "install the broker and the provider"
+{ install -D -m 0755 /t/tuna-idbroker /usr/libexec/tuna-idbroker &&
+  install -D -m 0644 /t/pam_tuna.so /usr/lib64/security/pam_tuna.so &&
+  install -m 0644 /t/dist/systemd/tuna-idbroker.service /t/dist/systemd/tuna-idbroker-pam.socket /etc/systemd/system/ &&
+  install -D -m 0644 /t/dist/sysusers.d/tuna-idbroker.conf /usr/lib/sysusers.d/tuna-idbroker.conf &&
+  mkdir -p /etc/tuna/auth.d && systemd-sysusers tuna-idbroker.conf &&
+  install -D -m 0644 /t/dist/polkit-1/rules.d/50-tuna-idbroker.rules /etc/polkit-1/rules.d/50-tuna-idbroker.rules &&
+  restorecon -RF /etc/polkit-1; } || die "cannot install the broker"
+timeout -k 10 120 semodule -i /t/dist/selinux/tuna-auth.cil >"$RUN/semodule.log" 2>&1 ||
+  { cat "$RUN/semodule.log"; die "cannot load the SELinux module (or not within 120 s)"; }
+restorecon -F /usr/libexec/tuna-idbroker || die "cannot label the broker"
+cat >/etc/tuna/auth.d/home.toml <<'TOML'
+[[provider]]
+id = "home"
+kind = "oidc"
+issuer = "http://127.0.0.1"
+client_id = "tuna-login"
+domains = ["example.org"]
+allow = ["domain:example.org"]
+TOML
+# What gdm-switchable-auth includes: authselect's file, replaced for this test by
+# the stack of dist/pam.d/tuna-only.example.
+rm -f /etc/pam.d/switchable-auth
+cat >/etc/pam.d/switchable-auth <<'PAM'
+auth     [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so
+auth     sufficient pam_unix.so try_first_pass nullok
+auth     required   pam_deny.so
+account  [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so
+account  required   pam_unix.so
+password include    system-auth
+session  include    system-auth
+PAM
+useradd --badname -m "$USER_NAME" || die "cannot create $USER_NAME"
+USER_ID=$(id -u "$USER_NAME")
+restorecon -RF /usr/lib64/security/pam_tuna.so /etc/systemd/system /usr/lib/sysusers.d/tuna-idbroker.conf \
+  /etc/tuna /etc/pam.d /home || die "cannot label the files"
+systemd-run --quiet --unit=mock-oidc python3 /t/mock-oidc.py 80 tuna-login "$USER_NAME" || die "cannot start the provider"
+{ systemctl daemon-reload && timeout 60 systemctl start tuna-idbroker-pam.socket; } || die "the broker's socket did not start"
+
+# ---- GDM's greeter.
+phase "start GDM"
+for module in virtio-gpu uinput; do
+  modprobe "$module" || die "the VM's kernel has no module $module: GDM cannot be tested"
+done
+mkdir -p /etc/dconf/db/gdm.d
+cat >/etc/dconf/db/gdm.d/90-tunatest <<'CONF'
+[org/gnome/login-screen]
+disable-user-list=true
+enable-switchable-authentication=true
+enable-fingerprint-authentication=false
+enable-smartcard-authentication=false
+CONF
+timeout 60 dconf update || die "dconf update failed"
+printf '[daemon]\nInitialSetupEnable=false\n\n[debug]\nEnable=true\n' >/etc/gdm/custom.conf
+restorecon -RF /etc/gdm /etc/dconf || die "cannot label GDM's files"
+coproc KEYBOARD { exec python3 /t/gdm-keyboard.py; }
+read -r -t 60 reply <&"${KEYBOARD[0]}" && [ "$reply" = ready ] || die "cannot make the virtual keyboard"
+keyboard() { # COMMAND
+  local reply
+  printf '%s\n' "$1" >&"${KEYBOARD[1]}" && read -r -t 30 reply <&"${KEYBOARD[0]}" && [ "$reply" = "done" ] ||
+    die "the virtual keyboard stopped"
+}
+cursor=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+[ -n "$cursor" ] || die "the journal has no cursor"
+wait_seen() { # SECONDS PATTERN: in the journal after $cursor
+  local end=$((SECONDS + $1))
+  until journalctl -b --after-cursor="$cursor" --no-pager -o cat | grep -E -- "$2" >/dev/null; do
+    [ "$SECONDS" -lt "$end" ] || return 1
+    sleep 0.5
+  done
+}
+shot() { # NAME: after the screen has settled, and time for the host to save it
+  sleep 5
+  echo "=== SHOT $1 ==="
+  sleep 4
+}
+timeout 90 systemctl start gdm.service || die "gdm.service did not start"
+wait_seen 90 'GNOME Shell started' || echo "no start message from the greeter's GNOME Shell"
+
+phase "web login"
+# The greeter is up some time after its session is. Until then keys are lost. The
+# provider is asked for a device code once PAM is at work for the typed name.
+asked=false
+for attempt in 1 2 3 4 5 6; do
+  keyboard "type $USER_NAME"
+  if wait_seen 20 '^POST /device 200'; then asked=true; break; fi
+  echo "attempt $attempt: the broker has not asked the provider"
+  keyboard esc
+  sleep 2
+done
+if [ "$asked" != true ]; then
+  shot no-web-login
+  bad "GDM: the greeter starts the web login" "no device authorization"
+  exit 1
+fi
+ok "GDM: the greeter starts the web login"
+# gnome-shell shows a button first, which has the focus, and then the address, the
+# code and "Done", which is the default. It answers the broker on "Done" only,
+# and the broker asks for the token only after that answer.
+shot web-login-button
+keyboard "type "
+shot web-login-code
+keyboard "type "
+if wait_seen 30 '^POST /token 200'; then ok "GDM: gnome-shell draws the web login and answers it"
+else shot web-login-unanswered; bad "GDM: gnome-shell draws the web login and answers it" "no token request"; fi
+
+signed_in() {
+  local id
+  for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$(loginctl show-session "$id" -p User -p Service 2>/dev/null | sort | tr '\n' ' ')" != "Service=gdm-switchable-auth User=$USER_ID " ] ||
+      return 0
+  done
+  return 1
+}
+end=$((SECONDS + 60))
+until signed_in || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+if signed_in; then ok "GDM: $USER_NAME gets a session from gdm-switchable-auth"
+else bad "GDM: $USER_NAME gets a session from gdm-switchable-auth" "none within 60 s"; fi
+if wait_seen 5 "Authenticate .*user=\"$USER_NAME\" -> Success"; then ok "tuna-idbroker: Success for $USER_NAME"
+else bad "tuna-idbroker: Success for $USER_NAME" "not in its journal"; fi
+shot after-sign-in
+timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
+
+phase "done"
+! grep -q '^FAIL' "$RESULTS"

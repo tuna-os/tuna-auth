@@ -27,7 +27,9 @@ in tuna-desktop. Tracking: tuna-os/tuna-desktop#1695.
 
 Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered by `credentialsd` plus the Credential portal, not by this repo (status: decided, not shipped).
 
-Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, and to a throwaway FreeIPA domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. With both it also checks Kerberos SSO: a directory login gets a ticket into KCM, and the ticket opens a web page. The GDM prompts and the broker's own user database are not done yet.
+Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, and to a throwaway FreeIPA domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. With both it also checks Kerberos SSO: a directory login gets a ticket into KCM, and the ticket opens a web page. The GDM prompts and the broker's own user database are not done there yet.
+
+Stock GDM with `tuna-idbroker`: a VM test signs in at GDM 51's greeter through the broker's web login, with a mock provider and a local account of the same name, and CI keeps its screenshots. The lock screen's password and PIN prompts are not run there yet.
 
 SELinux: on an enforcing system, sshd and `login` reach the broker only with the policy module in [dist/selinux](dist/selinux/README.md).
 
@@ -44,6 +46,7 @@ tests/container/sssd-ad.sh            # the same beside SSSD and a Samba AD DC, 
 SSSDTEST_CLIENT=vm tests/container/sssd-ad.sh # the same DC with a Fedora VM as the client (needs KVM)
 tests/container/sssd-ipa.sh           # the same with a FreeIPA server (podman only)
 SSSDTEST_CLIENT=vm tests/container/sssd-ipa.sh # the same server with the VM as the client (needs KVM)
+tests/container/gdm-tuna.sh           # GDM and gnome-shell 51 in a VM, the broker's web login, screenshots (needs KVM)
 tests/container/sssd-ad-limits-test.sh # sssd-ad.sh ends by itself when a container blocks (stub engine)
 tests/container/sssd-ipa-limits-test.sh # the same for sssd-ipa.sh
 scripts/check-shim-exports.sh         # the .so exports only pam_sm_*
