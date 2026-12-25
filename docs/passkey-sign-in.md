@@ -4,8 +4,9 @@
 `tuna-auth-passkey` crate and the passkey in the offline record, part of
 slice 3, the `tuna-idfido` helper, and slice 4, the conversation driver and the
 broker's enrolment and unlock, are implemented. The helper's CTAP backend is
-behind the non-default cargo feature `ctap`, has not been run against a real
-key, and has no units to run it. Not enabled in any image.** For
+behind the non-default cargo feature `ctap` and has not been run against a real
+key. The units and udev rule in `dist/` are not installed by anything. Not
+enabled in any image.** For
 [#113](https://github.com/tuna-os/tuna-auth/issues/113). Passkeys for apps and
 browsers are a separate matter ([passkeys.md](passkeys.md)).
 
@@ -273,17 +274,18 @@ This changes the broker's authentication path, so it reopens the
    loads with its password and limiter state, and a record without a passkey
    is still written as version 1.
 3. **Partly implemented.** `tuna-idfido`, its units, udev rule and SELinux
-   domain. Done: the protocol, the PIN-attempt rules and lock, the server,
+   domain. Done: the units (`dist/systemd/tuna-idfido.socket` and
+   `tuna-idfido@.service`), the udev rule (`dist/udev/71-tuna-idfido.rules`),
+   the protocol, the PIN-attempt rules and lock, the server,
    tested against a fake key, and the CTAP backend (feature `ctap`), over
    `ctap-hid-fido2`
    ([audit](reviews/2026-12-25-ctap-hid-fido2-3.6.1.md)). Its tests cover what
    needs no key: the requests it builds, the key's status codes, the PIN
    minimum of 4 code points and cancelling. The PIN lock is
-   `/run/tuna-idfido-lock/pin.lock`. Remaining: the units (the helper's needs
-   `RuntimeDirectory=tuna-idfido-lock` and `RuntimeDirectoryPreserve=yes`, or
-   no PIN is tried), the udev rule, the SELinux domain, a fuzz target for the
-   decoders (it needs a new entry in the fuzz workflow) and a run against real
-   keys.
+   `/run/tuna-idfido-lock/pin.lock`. Remaining: the SELinux domain, a fuzz
+   target for the decoders (it needs a new entry in the fuzz workflow) and a
+   run against real keys and GDM; the units and the udev rule are unverified
+   with hardware.
 4. **Implemented.** Conversation driver, broker enrolment and unlock, tested in
    CI against the helper's server with a fake key. With the floor found by the
    enrolment probe no `passkey` mechanism is sent, with it found after the PIN

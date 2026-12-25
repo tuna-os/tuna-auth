@@ -1,0 +1,4 @@
+# Give the security-key helper's group FIDO tokens, and no other hidraw device:
+# its unit may open the whole class, keyboards included. systemd's
+# 60-fido-id.rules sets ID_FIDO_TOKEN from the device's report descriptor.
+SUBSYSTEM=="hidraw", ENV{ID_FIDO_TOKEN}=="1", GROUP="tuna-idfido", MODE="0660"
