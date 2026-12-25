@@ -10,7 +10,7 @@
 //! domains = ["example.org"]           # names alice@example.org are this provider's
 //! allow = ["domain:example.org"]      # who may log in
 //! admin = ["user:alice@example.org"]  # mapped to wheel
-//! offline_max_days = 30
+//! offline_max_days = 14
 //! hsm_type = "soft"                   # optional: a local password, to unlock
 //!                                     # and to sign in while the provider is
 //!                                     # unreachable (`allow` not checked
@@ -39,6 +39,8 @@ use tuna_auth_offline::{HsmType, SealerError};
 use tuna_auth_policy::{DomainConflict, Rule};
 
 use crate::http::{UrlError, check_url};
+
+pub use tuna_auth_offline::DEFAULT_OFFLINE_MAX_DAYS;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -144,7 +146,6 @@ impl fmt::Display for ConfigError {
 
 impl std::error::Error for ConfigError {}
 
-pub const DEFAULT_OFFLINE_MAX_DAYS: u32 = 30;
 const MAX_OFFLINE_MAX_DAYS: u32 = 365;
 
 fn normalize_domain(d: &str) -> Result<String, String> {

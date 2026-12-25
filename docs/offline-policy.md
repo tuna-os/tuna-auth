@@ -275,5 +275,7 @@ provider is unreachable.
 
 - Replacing a forgotten password or PIN.
 - Passkey: design in [passkey-sign-in.md](passkey-sign-in.md). The broker's
-  unlock is implemented (`offline_passkey`, off by default); enrolment and the
-  helper's CTAP backend are not.
+  enrolment and unlock (`offline_passkey`, off by default) and the helper's CTAP
+  backend (feature `ctap`) are implemented. The helper's units, udev rule,
+  SELinux domain and decoder fuzz target, a run against real keys and passkey
+  login at the greeter are not.
