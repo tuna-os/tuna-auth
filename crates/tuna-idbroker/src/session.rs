@@ -5,7 +5,7 @@
 //! and a restart forgets them. Time is passed in. The lock on the users is
 //! never held across a request.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 use std::fs;
 use std::path::{Component, Path, PathBuf};
@@ -28,7 +28,7 @@ use crate::config::Provider;
 use crate::discovery;
 use crate::http::{self, Client, Response};
 use crate::log;
-use crate::registration::{self, OAuthClient, Registrar, Setup};
+use crate::registration::{self, OAuthClient, Registrar};
 
 /// How often [`Sessions::run`] looks at the sessions.
 pub const TICK: Duration = Duration::from_secs(30);
@@ -38,6 +38,10 @@ pub const REFRESH_SKEW: Duration = Duration::from_secs(60);
 pub const DEFAULT_ACCESS_LIFETIME: Duration = Duration::from_secs(60 * 60);
 
 /// What locks a user's running session.
+///
+/// It is called with the sessions locked, so that no newer sign-in can come in
+/// between the decision and the lock: return quickly, and do not call back
+/// into [`Sessions`].
 pub trait ScreenLock: Send + Sync {
     fn lock_session(&self, login: &str);
 }
@@ -95,6 +99,18 @@ struct Entry {
     retry_at: SystemTime,
 }
 
+impl Entry {
+    /// Whether the access token is to be refreshed now.
+    fn is_due(&self, now: SystemTime) -> bool {
+        self.status == IdpStatus::Active
+            && self.retry_at <= now
+            && !matches!(
+                token_schedule(self.expires_at, now, REFRESH_SKEW),
+                TokenRefresh::At(_)
+            )
+    }
+}
+
 /// A removed user's token that the provider has yet to revoke.
 struct Revocation {
     provider: Provider,
@@ -111,9 +127,24 @@ struct Inner {
     connectivity: HashMap<String, Connectivity>,
     revocations: Vec<Revocation>,
     generation: u64,
+    /// Refreshes in flight, by login key and generation. Removing a user
+    /// takes theirs out, which tells the reply that its token is unwanted.
+    refreshing: HashSet<(String, u64)>,
 }
 
 impl Inner {
+    /// Drop a user, and give what is now to be revoked.
+    fn forget(&mut self, key: &str, now: SystemTime) -> Option<Revocation> {
+        let entry = self.users.remove(key)?;
+        self.refreshing.retain(|(k, _)| k != key);
+        Some(Revocation {
+            provider: entry.provider,
+            token: entry.refresh_token,
+            failures: 0,
+            not_before: now,
+        })
+    }
+
     fn connectivity(&mut self, provider: &str) -> &mut Connectivity {
         self.connectivity.entry(provider.to_owned()).or_default()
     }
@@ -186,6 +217,13 @@ enum Revoked {
     Retry(Setback),
 }
 
+/// A decision about one sign-in.
+struct Decided {
+    key: String,
+    generation: u64,
+    decision: Decision,
+}
+
 pub struct Sessions {
     http: Client,
     registrar: Registrar,
@@ -231,6 +269,10 @@ impl Sessions {
     }
 
     /// A backend signed somebody in at `provider`, online, just now.
+    ///
+    /// This replaces an earlier sign-in of the same login. Its token is not
+    /// revoked: some providers then revoke the whole grant, which the new
+    /// sign-in may share.
     pub fn record_sign_in(&self, provider: &Provider, sign_in: SignIn, now: SystemTime) {
         let mut inner = self.inner();
         inner.mark(&provider.id, true, now);
@@ -246,7 +288,12 @@ impl Sessions {
             failures: 0,
             retry_at: now,
         };
-        inner.users.insert(entry.login.to_lowercase(), entry);
+        let token = entry.refresh_token.clone();
+        if let Some(old) = inner.users.insert(entry.login.to_lowercase(), entry)
+            && old.refresh_token != token
+        {
+            log_replaced(&old.provider.id, &old.login);
+        }
     }
 
     pub fn user(&self, login: &str) -> Option<User> {
@@ -269,15 +316,10 @@ impl Sessions {
 
     /// Forget a user at once, then revoke their refresh token.
     pub fn remove_user(&self, login: &str, now: SystemTime) {
-        let Some(entry) = self.inner().users.remove(&login.to_lowercase()) else {
-            return;
-        };
-        self.revoke(Revocation {
-            provider: entry.provider,
-            token: entry.refresh_token,
-            failures: 0,
-            not_before: now,
-        });
+        let removed = self.inner().forget(&login.to_lowercase(), now);
+        if let Some(revocation) = removed {
+            self.revoke(revocation);
+        }
     }
 
     /// Call [`tick`](Self::tick) every [`TICK`], for ever.
@@ -290,57 +332,24 @@ impl Sessions {
 
     /// Refresh what is due, decide for every user, and retry revocations.
     pub fn tick(&self, now: SystemTime) {
-        let due: Vec<String> = self
-            .inner()
-            .users
-            .iter()
-            .filter(|(_, e)| {
-                e.status == IdpStatus::Active
-                    && e.retry_at <= now
-                    && !matches!(
-                        token_schedule(e.expires_at, now, REFRESH_SKEW),
-                        TokenRefresh::At(_)
-                    )
-            })
-            .map(|(key, _)| key.clone())
-            .collect();
+        // A sign-in that comes in during this tick is newer than `now`: it
+        // is left to the next one.
+        let (started, due) = {
+            let inner = self.inner();
+            let due: Vec<String> = inner
+                .users
+                .iter()
+                .filter(|(_, e)| e.is_due(now))
+                .map(|(key, _)| key.clone())
+                .collect();
+            (inner.generation, due)
+        };
         for key in due {
             self.refresh(&key, now);
         }
 
-        let decisions: Vec<(String, Decision)> = {
-            let mut inner = self.inner();
-            let Inner {
-                users,
-                connectivity,
-                ..
-            } = &mut *inner;
-            users
-                .values()
-                .map(|e| {
-                    let input = Input {
-                        state: connectivity
-                            .entry(e.provider.id.clone())
-                            .or_default()
-                            .state(),
-                        last_verified_online: Some(e.last_verified_online),
-                        status: e.status,
-                        offline_max_days: e.provider.offline_max_days,
-                        force_access_check_with_provider: false,
-                        event: Event::RefreshTick,
-                        now,
-                    };
-                    (e.login.clone(), decide(&input))
-                })
-                .collect()
-        };
-        for (login, decision) in decisions {
-            match decision {
-                Decision::LockSession => self.screen_lock.lock_session(&login),
-                Decision::RevokeAndForget => self.remove_user(&login, now),
-                Decision::Allow | Decision::AllowOffline | Decision::Deny(_) => {}
-            }
-        }
+        let decisions = self.decide_all(started, now);
+        self.apply(decisions, now);
 
         let ready: Vec<Revocation> = {
             let mut inner = self.inner();
@@ -355,16 +364,78 @@ impl Sessions {
         }
     }
 
+    /// What [`decide`] says about each user signed in up to `started`.
+    fn decide_all(&self, started: u64, now: SystemTime) -> Vec<Decided> {
+        let mut inner = self.inner();
+        let Inner {
+            users,
+            connectivity,
+            ..
+        } = &mut *inner;
+        users
+            .iter()
+            .filter(|(_, e)| e.generation <= started)
+            .map(|(key, e)| {
+                let input = Input {
+                    state: connectivity
+                        .entry(e.provider.id.clone())
+                        .or_default()
+                        .state(),
+                    last_verified_online: Some(e.last_verified_online),
+                    status: e.status,
+                    offline_max_days: e.provider.offline_max_days,
+                    force_access_check_with_provider: false,
+                    event: Event::RefreshTick,
+                    now,
+                };
+                Decided {
+                    key: key.clone(),
+                    generation: e.generation,
+                    decision: decide(&input),
+                }
+            })
+            .collect()
+    }
+
+    /// Act on the decisions whose sign-in is still the current one. Removed
+    /// users' tokens are only queued, so no request delays a lock.
+    fn apply(&self, decisions: Vec<Decided>, now: SystemTime) {
+        for d in decisions {
+            let mut inner = self.inner();
+            let Some(entry) = inner
+                .users
+                .get(&d.key)
+                .filter(|e| e.generation == d.generation)
+            else {
+                continue;
+            };
+            match d.decision {
+                Decision::LockSession => self.screen_lock.lock_session(&entry.login),
+                Decision::RevokeAndForget => {
+                    if let Some(revocation) = inner.forget(&d.key, now) {
+                        inner.revocations.push(revocation);
+                    }
+                }
+                Decision::Allow | Decision::AllowOffline | Decision::Deny(_) => {}
+            }
+        }
+    }
+
     fn refresh(&self, key: &str, now: SystemTime) {
         let (provider, token, generation) = {
             let mut inner = self.inner();
-            let Some(e) = inner.users.get(key) else {
+            // Look again: the entry may be another one by now.
+            let Some(e) = inner.users.get(key).filter(|e| e.is_due(now)) else {
                 return;
             };
             let snapshot = (e.provider.clone(), e.refresh_token.clone(), e.generation);
-            if !inner.connectivity(&snapshot.0.id).attempt_online(now) {
+            let flight = (key.to_owned(), snapshot.2);
+            if inner.refreshing.contains(&flight)
+                || !inner.connectivity(&snapshot.0.id).attempt_online(now)
+            {
                 return;
             }
+            inner.refreshing.insert(flight);
             snapshot
         };
         let reply = self.request_refresh(&provider, token, now);
@@ -375,9 +446,10 @@ impl Sessions {
             Refreshed::Failed(s) => s.online,
         };
         inner.mark(&provider.id, online, now);
-        let Some(entry) = inner.users.get_mut(key) else {
-            // Removed meanwhile. A rotated token outlives the one that the
-            // removal revokes.
+        let rotated = matches!(&reply, Refreshed::Tokens(t) if t.refresh_token.is_some());
+        if !inner.refreshing.remove(&(key.to_owned(), generation)) {
+            // Removed meanwhile, even if signed in again since. A rotated
+            // token outlives the one that the removal revokes.
             if let Refreshed::Tokens(TokenResponse {
                 refresh_token: Some(token),
                 ..
@@ -391,10 +463,18 @@ impl Sessions {
                 });
             }
             return;
-        };
-        if entry.generation != generation {
-            return;
         }
+        let Some(entry) = inner
+            .users
+            .get_mut(key)
+            .filter(|e| e.generation == generation)
+        else {
+            // Replaced by a new sign-in: see `record_sign_in`.
+            if rotated {
+                log_replaced(&provider.id, key);
+            }
+            return;
+        };
         match reply {
             Refreshed::Tokens(tokens) => {
                 if let Some(rotated) = tokens.refresh_token {
@@ -428,7 +508,11 @@ impl Sessions {
         refresh_token: Zeroizing<String>,
         now: SystemTime,
     ) -> Refreshed {
-        let (setup, client) = match self.connect(provider) {
+        let setup = match self.registrar.setup(provider) {
+            Ok(s) => s,
+            Err(e) => return Refreshed::Failed(Setback::setup(e)),
+        };
+        let client = match self.client_auth(&setup.client) {
             Ok(c) => c,
             Err(s) => return Refreshed::Failed(s),
         };
@@ -491,12 +575,19 @@ impl Sessions {
     }
 
     fn request_revocation(&self, provider: &Provider, token: Zeroizing<String>) -> Revoked {
-        let (setup, client) = match self.connect(provider) {
+        let (metadata, client) = match self.registrar.setup_existing(provider) {
+            Ok(s) => s,
+            Err(e) => return Revoked::Retry(Setback::setup(e)),
+        };
+        let Some(endpoint) = &metadata.revocation_endpoint else {
+            return Revoked::Done(Some("provider has no revocation endpoint"));
+        };
+        let Some(client) = client else {
+            return Revoked::Done(Some("the client it was issued to is gone"));
+        };
+        let client = match self.client_auth(&client) {
             Ok(c) => c,
             Err(s) => return Revoked::Retry(s),
-        };
-        let Some(endpoint) = &setup.metadata.revocation_endpoint else {
-            return Revoked::Done(None);
         };
         let request = RevocationRequest {
             token,
@@ -512,6 +603,8 @@ impl Sessions {
             Err(e) => return Revoked::Retry(Setback::http(e)),
         };
         let body = std::str::from_utf8(&response.body).unwrap_or("");
+        // Keep the token unless the answer shows that asking again cannot
+        // help: a wrong client secret or a proxy in the way can be fixed.
         match revocation_outcome(response.status, body) {
             RevocationOutcome::Revoked => Revoked::Done(None),
             RevocationOutcome::RetryLater => Revoked::Retry(Setback::offline("try again later")),
@@ -519,14 +612,16 @@ impl Sessions {
             RevocationOutcome::UnsupportedTokenType => {
                 Revoked::Done(Some("unsupported token type"))
             }
-            RevocationOutcome::Failed(_) => Revoked::Done(Some("request refused")),
+            RevocationOutcome::Failed(e) if e == "HTTP 400: invalid_request" => {
+                Revoked::Done(Some("request refused"))
+            }
+            RevocationOutcome::Failed(_) => Revoked::Retry(Setback::online("request refused")),
         }
     }
 
-    /// The provider's endpoints and this machine's authentication to them.
-    fn connect(&self, provider: &Provider) -> Result<(Setup, ClientAuth), Setback> {
-        let setup = self.registrar.setup(provider).map_err(Setback::setup)?;
-        let client = match &setup.client {
+    /// How this machine authenticates as `client`.
+    fn client_auth(&self, client: &OAuthClient) -> Result<ClientAuth, Setback> {
+        Ok(match client {
             OAuthClient::Registered(r) => r.client_auth(),
             OAuthClient::Configured {
                 client_id,
@@ -543,8 +638,7 @@ impl Sessions {
                     .credential(name)
                     .ok_or_else(|| Setback::offline("cannot read the client secret"))?,
             },
-        };
-        Ok((setup, client))
+        })
     }
 
     /// The systemd credential `name`, without a trailing newline.
@@ -575,6 +669,12 @@ impl Sessions {
     }
 }
 
+fn log_replaced(provider: &str, login: &str) {
+    log::info(&format!(
+        "provider {provider}: replaced refresh token of {login:?} is not revoked"
+    ));
+}
+
 fn expiry(expires_at: Option<SystemTime>, now: SystemTime) -> SystemTime {
     expires_at.unwrap_or(now + DEFAULT_ACCESS_LIFETIME)
 }
@@ -584,32 +684,104 @@ mod tests {
     #![allow(clippy::unwrap_used)]
     use super::*;
     use crate::config::Config;
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+
+    const USER: &str = "alice@example.org";
+
+    fn provider(issuer: &str) -> Provider {
+        let toml = format!(
+            "[[provider]]\nid = \"home\"\nkind = \"oidc\"\n\
+             issuer = \"{issuer}\"\nclient_id = \"mine\"\n\
+             domains = [\"example.org\"]\nallow = [\"anyone\"]\n"
+        );
+        Config::from_sources([("t.toml", toml.as_str())])
+            .unwrap()
+            .providers
+            .remove(0)
+    }
+
+    /// Signed in, with nothing listening at the provider.
+    fn signed_in(status: IdpStatus) -> Sessions {
+        let registrar = Registrar::new(Client::new(), PathBuf::from("/nonexistent"));
+        let sessions = Sessions::new(Client::new(), registrar);
+        sign_in(&sessions);
+        for e in sessions.inner().users.values_mut() {
+            e.status = status;
+        }
+        sessions
+    }
+
+    fn sign_in(sessions: &Sessions) {
+        let sign_in = SignIn {
+            login: USER.into(),
+            refresh_token: Zeroizing::new("rt".into()),
+            expires_at: None,
+        };
+        let provider = provider("http://127.0.0.1:1");
+        sessions.record_sign_in(&provider, sign_in, SystemTime::UNIX_EPOCH);
+    }
 
     /// Nothing reports a removed user yet, so set the status by hand.
     #[test]
     fn a_removed_user_is_forgotten_on_the_next_tick() {
-        let toml = "[[provider]]\nid = \"home\"\nkind = \"oidc\"\n\
-                    issuer = \"http://127.0.0.1:1\"\nclient_id = \"mine\"\n\
-                    domains = [\"example.org\"]\nallow = [\"anyone\"]\n";
-        let provider = Config::from_sources([("t.toml", toml)])
-            .unwrap()
-            .providers
-            .remove(0);
-        let registrar = Registrar::new(Client::new(), PathBuf::from("/nonexistent"));
-        let sessions = Sessions::new(Client::new(), registrar);
-        let now = SystemTime::UNIX_EPOCH;
-        let sign_in = SignIn {
-            login: "alice@example.org".into(),
-            refresh_token: Zeroizing::new("rt".into()),
-            expires_at: None,
-        };
-        sessions.record_sign_in(&provider, sign_in, now);
-        for e in sessions.inner().users.values_mut() {
-            e.status = IdpStatus::Removed;
-        }
-        sessions.tick(now);
-        assert!(sessions.user("alice@example.org").is_none());
+        let sessions = signed_in(IdpStatus::Removed);
+        sessions.tick(SystemTime::UNIX_EPOCH);
+        assert!(sessions.user(USER).is_none());
         // The provider is away, so the revocation waits.
         assert_eq!(sessions.pending_revocations(), 1);
+    }
+
+    struct Count(Arc<AtomicUsize>);
+
+    impl ScreenLock for Count {
+        fn lock_session(&self, _: &str) {
+            self.0.fetch_add(1, Ordering::SeqCst);
+        }
+    }
+
+    #[test]
+    fn a_decision_about_an_earlier_sign_in_is_dropped() {
+        let now = SystemTime::UNIX_EPOCH;
+        for status in [IdpStatus::Removed, IdpStatus::Disabled] {
+            let locks = Arc::new(AtomicUsize::new(0));
+            let sessions = signed_in(status).with_screen_lock(Box::new(Count(locks.clone())));
+            let started = sessions.inner().generation;
+            let decisions = sessions.decide_all(started, now);
+            sign_in(&sessions);
+            sessions.apply(decisions, now);
+            assert_eq!(sessions.user(USER).unwrap().status, IdpStatus::Active);
+            assert_eq!(sessions.pending_revocations(), 0);
+            assert_eq!(locks.load(Ordering::SeqCst), 0);
+            // Nor is one made about a sign-in newer than the tick.
+            assert!(sessions.decide_all(started, now).is_empty());
+        }
+    }
+
+    /// The reason is what gets logged.
+    #[test]
+    fn a_missing_revocation_endpoint_is_a_reason_to_log() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let body = format!(
+            r#"{{"issuer":"{base}","token_endpoint":"{base}/t",
+            "device_authorization_endpoint":"{base}/d"}}"#
+        );
+        let server = thread::spawn(move || {
+            let (mut s, _) = listener.accept().unwrap();
+            let _ = s.read(&mut [0; 4096]).unwrap();
+            let len = body.len();
+            write!(s, "HTTP/1.1 200 OK\r\nContent-Length: {len}\r\n\r\n{body}").unwrap();
+        });
+        let sessions = signed_in(IdpStatus::Active);
+        let token = Zeroizing::new("rt".into());
+        let outcome = sessions.request_revocation(&provider(&base), token);
+        server.join().unwrap();
+        assert!(matches!(
+            outcome,
+            Revoked::Done(Some("provider has no revocation endpoint"))
+        ));
     }
 }

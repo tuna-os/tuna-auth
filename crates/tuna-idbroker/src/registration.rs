@@ -135,14 +135,42 @@ impl Registrar {
     pub fn setup(&self, provider: &Provider) -> Result<Setup, Error> {
         let metadata = discovery::discover(&self.http, provider.kind, &provider.issuer)
             .map_err(Error::Discovery)?;
-        let client = match &provider.client_id {
-            Some(id) => OAuthClient::Configured {
-                client_id: id.clone(),
-                secret_credential: provider.client_secret_credential.clone(),
-            },
+        let client = match configured(provider) {
+            Some(client) => client,
             None => OAuthClient::Registered(self.load_or_register(provider, &metadata)?),
         };
         Ok(Setup { metadata, client })
+    }
+
+    /// As [`setup`](Self::setup), but never registers: the client is `None`
+    /// if this machine has no usable one. For revocation, since a token can
+    /// only be revoked by the client it was issued to.
+    pub fn setup_existing(
+        &self,
+        provider: &Provider,
+    ) -> Result<(Metadata, Option<OAuthClient>), Error> {
+        let metadata = discovery::discover(&self.http, provider.kind, &provider.issuer)
+            .map_err(Error::Discovery)?;
+        let client = match configured(provider) {
+            Some(client) => Some(client),
+            None => {
+                let issuer = metadata.issuer.as_str();
+                let unsaved = self.unsaved.lock().unwrap_or_else(PoisonError::into_inner);
+                match unsaved.get(&provider.id) {
+                    Some((i, r)) if i == issuer && !r.secret_expired(SystemTime::now()) => {
+                        Some(r.clone())
+                    }
+                    _ => load(&self.record_path(provider), issuer)?,
+                }
+                .map(OAuthClient::Registered)
+            }
+        };
+        Ok((metadata, client))
+    }
+
+    fn record_path(&self, provider: &Provider) -> PathBuf {
+        // The id is `[a-z0-9-]`, so it is safe in a file name.
+        self.state_dir.join(format!("client-{}.json", provider.id))
     }
 
     fn load_or_register(
@@ -150,8 +178,7 @@ impl Registrar {
         provider: &Provider,
         metadata: &Metadata,
     ) -> Result<ClientRegistration, Error> {
-        // The id is `[a-z0-9-]`, so it is safe in a file name.
-        let path = self.state_dir.join(format!("client-{}.json", provider.id));
+        let path = self.record_path(provider);
         // A homeserver can move to another authorization server: bind to
         // the one discovery names, not to the configured URL.
         let issuer = metadata.issuer.as_str();
@@ -215,6 +242,17 @@ impl Registrar {
             }
         })
     }
+}
+
+/// The client that the configuration names, if it names one.
+fn configured(provider: &Provider) -> Option<OAuthClient> {
+    provider
+        .client_id
+        .as_ref()
+        .map(|id| OAuthClient::Configured {
+            client_id: id.clone(),
+            secret_credential: provider.client_secret_credential.clone(),
+        })
 }
 
 /// The file that is to become a record. Removed on drop unless it did.

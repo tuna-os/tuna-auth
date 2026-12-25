@@ -84,6 +84,8 @@ impl Idp {
                 } else if request.starts_with("POST /revoke ") {
                     let next = a.lock().unwrap().revoke.pop_front();
                     next.unwrap_or((200, String::new()))
+                } else if request.starts_with("POST /register ") {
+                    (201, r#"{"client_id":"registered"}"#.to_owned())
                 } else {
                     let revoke = if a.lock().unwrap().no_revocation_endpoint {
                         String::new()
@@ -92,7 +94,8 @@ impl Idp {
                     };
                     let document = format!(
                         r#"{{"issuer":"{b}","token_endpoint":"{b}/token",
-                        "device_authorization_endpoint":"{b}/device"{revoke}}}"#
+                        "device_authorization_endpoint":"{b}/device",
+                        "registration_endpoint":"{b}/register"{revoke}}}"#
                     );
                     (200, document)
                 };
@@ -116,8 +119,12 @@ impl Idp {
     }
 
     fn revoke(&self, status: u16) {
+        self.revoke_with(status, "");
+    }
+
+    fn revoke_with(&self, status: u16, body: impl Into<String>) {
         let mut a = self.answers.lock().unwrap();
-        a.revoke.push_back((status, String::new()));
+        a.revoke.push_back((status, body.into()));
     }
 
     fn posts(&self, path: &str) -> Vec<String> {
@@ -397,28 +404,139 @@ fn without_a_revocation_endpoint_the_token_is_forgotten() {
 }
 
 #[test]
-fn a_late_refresh_reply_does_not_bring_back_a_removed_user() {
-    let (idp, dir) = (Idp::new(), Dir::new("late"));
+fn a_refused_revocation_that_can_be_fixed_is_retried() {
+    let (idp, dir) = (Idp::new(), Dir::new("refused"));
+    let (s, _) = sessions(&dir);
+    let answers = [
+        (401, error("invalid_client")),
+        (400, error("invalid_client")),
+        (400, error("unauthorized_client")),
+        (400, String::new()),
+        (403, String::new()),
+        (408, String::new()),
+        (302, String::new()),
+        (429, String::new()),
+    ];
+    for (i, (status, body)) in answers.into_iter().enumerate() {
+        let start = 10_000 * i as u64;
+        sign_in(&s, &public(&idp.base));
+        idp.revoke_with(status, body);
+        s.remove_user(USER, t(start));
+        assert_eq!(s.pending_revocations(), 1, "{status}");
+        s.tick(t(start + 1000));
+        assert_eq!(s.pending_revocations(), 0, "{status}");
+        assert_eq!(idp.posts("/revoke").len(), 2 * (i + 1), "{status}");
+    }
+}
+
+#[test]
+fn a_revocation_that_cannot_succeed_is_dropped() {
+    let (idp, dir) = (Idp::new(), Dir::new("hopeless"));
+    let (s, _) = sessions(&dir);
+    for code in ["unsupported_token_type", "invalid_request"] {
+        sign_in(&s, &public(&idp.base));
+        idp.revoke_with(400, error(code));
+        s.remove_user(USER, t(1));
+        assert_eq!(s.pending_revocations(), 0, "{code}");
+    }
+}
+
+#[test]
+fn revocation_uses_the_registered_client_and_registers_none() {
+    let (idp, dir) = (Idp::new(), Dir::new("registered"));
+    let (s, _) = sessions(&dir);
+    let p = provider(&idp.base, "");
+    sign_in(&s, &p);
+    s.tick(t(100));
+    s.remove_user(USER, t(101));
+    let posts = idp.posts("/revoke");
+    assert!(posts[0].ends_with("&client_id=registered"), "{}", posts[0]);
+
+    // The record is gone: a new client could not revoke the old one's token.
+    fs::remove_file(dir.0.join("client-home.json")).unwrap();
+    sign_in(&s, &p);
+    s.remove_user(USER, t(102));
+    assert_eq!(idp.posts("/register").len(), 1);
+    assert_eq!(idp.posts("/revoke").len(), 1);
+    assert_eq!(s.pending_revocations(), 0);
+}
+
+/// Runs `meanwhile` while the refresh of the first sign-in, which rotates the
+/// token to `RT2`, is in flight. Gives what was sent to be revoked.
+fn during_a_refresh(
+    name: &str,
+    meanwhile: impl FnOnce(&Arc<Sessions>, &Provider) + Send + 'static,
+) -> (Arc<Sessions>, Locks, String) {
+    let (idp, dir) = (Idp::new(), Dir::new(name));
     let (s, locks) = sessions(&dir);
     let s = Arc::new(s);
-    sign_in(&s, &public(&idp.base));
+    let p = public(&idp.base);
+    sign_in(&s, &p);
     idp.token(200, tokens(Some(RT2)));
     let other = s.clone();
     // The session lock is free while the request is in flight.
-    idp.answers.lock().unwrap().on_token = Some(Box::new(move || {
-        // The removal's own revocation waits for this server, which answers
-        // one request at a time: remove on another thread and do not join it.
-        thread::spawn(move || other.remove_user(USER, t(100)));
-        thread::sleep(Duration::from_millis(200));
-    }));
+    idp.answers.lock().unwrap().on_token = Some(Box::new(move || meanwhile(&other, &p)));
     s.tick(t(100));
-    assert!(s.user(USER).is_none());
     s.tick(t(200));
+    let revoked = idp.posts("/revoke").join("\n");
+    (s, locks, revoked)
+}
+
+/// Removes the user on another thread, and returns once they are gone. The
+/// removal's own revocation waits for the server, which answers one request at
+/// a time, so the thread is not joined.
+fn remove_meanwhile(s: &Arc<Sessions>) {
+    let other = s.clone();
+    thread::spawn(move || other.remove_user(USER, t(100)));
+    while s.user(USER).is_some() {
+        thread::yield_now();
+    }
+}
+
+fn sign_in_again(s: &Sessions, p: &Provider) {
+    let again = SignIn {
+        login: USER.into(),
+        refresh_token: Zeroizing::new("MARKER-RT-three".into()),
+        expires_at: Some(t(10_000)),
+    };
+    s.record_sign_in(p, again, t(100));
+}
+
+#[test]
+fn a_late_refresh_reply_does_not_bring_back_a_removed_user() {
+    let (s, locks, revoked) = during_a_refresh("late", |s, _| remove_meanwhile(s));
     assert!(s.user(USER).is_none());
     assert_eq!(locked(&locks), 0);
     // The token that the reply rotated in is revoked too.
-    let revoked = idp.posts("/revoke").join("\n");
     assert!(revoked.contains(&format!("token={RT2}&")), "{revoked}");
+}
+
+#[test]
+fn a_late_reply_after_removal_and_a_new_sign_in_is_revoked() {
+    let (s, _, revoked) = during_a_refresh("again", |s, p| {
+        remove_meanwhile(s);
+        sign_in_again(s, p);
+    });
+    assert_eq!(s.user(USER).unwrap().expires_at, t(10_000));
+    assert!(revoked.contains(&format!("token={RT2}&")), "{revoked}");
+    assert!(!revoked.contains("RT-three"), "{revoked}");
+}
+
+#[test]
+fn a_late_reply_for_a_replaced_and_then_removed_sign_in_is_revoked() {
+    let (s, _, revoked) = during_a_refresh("replaced-removed", |s, p| {
+        sign_in_again(s, p);
+        remove_meanwhile(s);
+    });
+    assert!(s.user(USER).is_none());
+    assert!(revoked.contains(&format!("token={RT2}&")), "{revoked}");
+}
+
+#[test]
+fn a_new_sign_in_alone_revokes_nothing() {
+    let (s, _, revoked) = during_a_refresh("replaced", |s, p| sign_in_again(s, p));
+    assert_eq!(s.user(USER).unwrap().expires_at, t(10_000));
+    assert!(revoked.is_empty(), "{revoked}");
 }
 
 #[test]
