@@ -32,7 +32,7 @@ use crate::helper::Key;
 use crate::protocol::{Assertion, Failure};
 
 /// The PIN lock, shared by all helper processes. Its directory must outlive
-/// each of them: the unit is to set `RuntimeDirectory=tuna-idfido-lock` with
+/// each of them: the unit sets `RuntimeDirectory=tuna-idfido-lock` with
 /// `RuntimeDirectoryPreserve=yes`. Without it no PIN is tried.
 pub const PIN_LOCK: &str = "/run/tuna-idfido-lock/pin.lock";
 /// How long an operation has to return after a cancel.

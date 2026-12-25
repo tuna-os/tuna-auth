@@ -18,5 +18,5 @@ offline_max_days = 14
 # hsm_type = "soft"
 # Optional, needs hsm_type: also offer an enrolled security key at an unlock.
 # It is enrolled after an online sign-in, and needs the tuna-idfido helper,
-# which this tree ships no units for yet.
+# whose units in dist/ nothing installs and which has not run with a real key.
 # offline_passkey = false

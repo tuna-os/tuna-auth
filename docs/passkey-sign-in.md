@@ -1,12 +1,12 @@
 # Passkey sign-in at login and unlock
 
-**Status: proposed design; only [slices 1 and 2](#implementation-slices), the
-`tuna-auth-passkey` crate and the passkey in the offline record, part of
-slice 3, the `tuna-idfido` helper, and slice 4, the conversation driver and the
-broker's enrolment and unlock, are implemented. The helper's CTAP backend is
-behind the non-default cargo feature `ctap` and has not been run against a real
-key. The units and udev rule in `dist/` are not installed by anything. Not
-enabled in any image.** For
+**Status: proposed design; only [slices 1 to 4](#implementation-slices) are
+implemented: the `tuna-auth-passkey` crate, the passkey in the offline record,
+the `tuna-idfido` helper, and the conversation driver with the broker's
+enrolment and unlock. The helper's CTAP backend is behind the non-default cargo
+feature `ctap` and has not been run against a real key. The units, udev rule and
+SELinux domain in `dist/` are not installed by anything, and the domain has
+never run with a real helper or key. Not enabled in any image.** For
 [#113](https://github.com/tuna-os/tuna-auth/issues/113). Passkeys for apps and
 browsers are a separate matter ([passkeys.md](passkeys.md)).
 
@@ -269,7 +269,7 @@ This changes the broker's authentication path, so it reopens the
 
 1. **Implemented.** `tuna-auth-passkey` with software-generated test vectors and
    a fuzz target.
-2. **Implemented**, nothing calls it yet. Record version 2, store and
+2. **Implemented**. Record version 2, store and
    `OfflineAuth` calls. Tests: a version 1 record
    loads with its password and limiter state, and a record without a passkey
    is still written as version 1.

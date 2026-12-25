@@ -56,6 +56,8 @@ restorecon -RF /run/tuna-idfido /run/tuna-idfido-lock
 systemctl start tuna-idfido.socket
 ```
 
+After `semodule -r tuna-auth`, run the same `restorecon` and restart again.
+
 ## Install
 
 It is one CIL file, so nothing has to be compiled and `selinux-policy-devel` is not

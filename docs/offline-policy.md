@@ -242,6 +242,6 @@ too. It does not reset the TPM's own dictionary-attack lockout.
 - Offline login at the greeter when the provider is unreachable.
 - Passkey: design in [passkey-sign-in.md](passkey-sign-in.md). The broker's
   enrolment and unlock (`offline_passkey`, off by default) and the helper's CTAP
-  backend (feature `ctap`) are implemented. The helper's units, udev rule,
-  SELinux domain and decoder fuzz target, a run against real keys and passkey
-  login at the greeter are not.
+  backend (feature `ctap`) are implemented, as are the helper's units, udev
+  rule, SELinux domain and decoder fuzz target, none of them verified with
+  hardware. A run against real keys and passkey login at the greeter remain.
