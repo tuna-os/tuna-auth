@@ -236,7 +236,8 @@ For each reviewer in the gate above. Each item names where to look.
       PIN relies on the TPM's dictionary-attack lockout, whose limits are the
       TPM's own settings (the record's limiter can be rolled back, see above).
       What remains is offline login at the greeter, and the passkey helper's
-      CTAP backend (`docs/passkey-sign-in.md`).
+      CTAP backend (`docs/passkey-sign-in.md`), blocked on the finding of the
+      [library audit](docs/reviews/2026-12-25-ctap-hid-fido2-3.6.1.md).
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:

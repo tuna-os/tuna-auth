@@ -272,7 +272,10 @@ This changes the broker's authentication path, so it reopens the
 3. **Partly implemented.** `tuna-idfido`, its units, udev rule and SELinux
    domain. Done: the protocol, the PIN-attempt rules and lock, and the server,
    tested against a fake key; the binary answers every request with an error.
-   Remaining: the audit of `ctap-hid-fido2`, the CTAP backend (with the lock
+   The [audit of `ctap-hid-fido2`](reviews/2026-12-25-ctap-hid-fido2-3.6.1.md)
+   is done too, and found that it cannot send the broker's `clientDataHash`, so
+   it is not adopted until that is decided.
+   Remaining: the CTAP backend (with the lock
    file it shares, in a runtime directory that outlives one process, and no
    PIN under CTAP2's minimum of 4 code points sent to the key, where it could
    use up a retry), the
