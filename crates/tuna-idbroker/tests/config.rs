@@ -37,11 +37,21 @@ fn parses_and_normalizes() {
     let h = &c.providers[0];
     assert_eq!(h.kind, Kind::Oidc);
     assert_eq!(h.domains, ["example.org"]);
-    assert_eq!(h.offline_max_days, 30);
+    assert_eq!(h.offline_max_days, 14);
     assert_eq!(h.allow[2], Rule::User("bob@example.org".into()));
     assert_eq!(c.providers[1].kind, Kind::Matrix);
     assert_eq!(c.providers[1].allow, [Rule::Anyone]);
     assert_eq!(c.providers[1].offline_max_days, 7);
+}
+
+#[test]
+fn an_explicit_offline_max_days_overrides_the_default() {
+    for days in [0, 30, 365] {
+        let c = one(&with("offline_max_days", &days.to_string())).unwrap();
+        assert_eq!(c.providers[0].offline_max_days, days);
+    }
+    let err = one(&with("offline_max_days", "366")).unwrap_err();
+    assert!(err.contains("offline_max_days above 365"), "{err}");
 }
 
 #[test]
