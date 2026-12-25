@@ -8,3 +8,29 @@ configured); then `pam_unix`.
 - `tuna-only.example`: Tuna's own users and local users.
 - `tuna-sssd.example`: Tuna's own users, an enterprise directory through
   SSSD, and local users.
+
+## Web login at GDM on Fedora
+
+GDM uses `/etc/pam.d/switchable-auth` (service `gdm-switchable-auth`) only
+when `enable-switchable-authentication` is true for its greeter. On Fedora,
+authselect sets that key and locks it: to false in its `local` profile, and
+in `sssd` unless `with-switchable-auth` is selected. The greeter then uses
+`gdm-password` without saying why. So the web login needs both:
+
+1. The `pam_tuna` lines in the `switchable-auth` stack. authselect manages
+   that file, so selecting or applying a profile can replace a hand edit.
+2. The key set to true in the same dconf database as authselect's lock, in a
+   file that sorts after `20-authselect`, for example
+   `/etc/dconf/db/distro.d/99-tuna`, followed by `dconf update`:
+
+   ```ini
+   [org/gnome/login-screen]
+   enable-switchable-authentication=true
+   ```
+
+   A value or lock in `gdm.d` does not beat that lock. This prints what the
+   greeter reads:
+   `DCONF_PROFILE=gdm gsettings get org.gnome.login-screen enable-switchable-authentication`
+
+This has not yet been seen to complete a sign-in
+([#124](https://github.com/tuna-os/tuna-auth/issues/124)).

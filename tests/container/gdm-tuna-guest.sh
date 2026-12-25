@@ -8,7 +8,8 @@
 # broker provisions none yet.
 # Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
 # result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
-# It does not pass yet (#124): GDM runs gdm-password for the typed name.
+# It has not passed yet (#124): see "start GDM" for authselect's lock, which kept
+# the greeter on gdm-password.
 set -uo pipefail
 LIMIT=$3
 USER_NAME=alice@example.org
@@ -108,15 +109,28 @@ phase "start GDM"
 for module in virtio-gpu uinput; do
   modprobe "$module" || die "the VM's kernel has no module $module: GDM cannot be tested"
 done
-mkdir -p /etc/dconf/db/gdm.d
+mkdir -p /etc/dconf/db/gdm.d /etc/dconf/db/distro.d
 cat >/etc/dconf/db/gdm.d/90-tunatest <<'CONF'
 [org/gnome/login-screen]
 disable-user-list=true
+CONF
+# Fedora's authselect sets these in the distro database, below gdm's, and locks
+# them there (switchable authentication to false in its default profile). A lock
+# beats every database above it, so override them in that one: a later file wins.
+cat >/etc/dconf/db/distro.d/99-tunatest <<'CONF'
+[org/gnome/login-screen]
 enable-switchable-authentication=true
 enable-fingerprint-authentication=false
 enable-smartcard-authentication=false
 CONF
 timeout 60 dconf update || die "dconf update failed"
+# As the greeter reads them: a lock or a later file can still win.
+for want in disable-user-list=true enable-switchable-authentication=true \
+  enable-fingerprint-authentication=false enable-smartcard-authentication=false; do
+  got=$(DCONF_PROFILE=gdm timeout 10 gsettings get org.gnome.login-screen "${want%=*}" 2>&1)
+  [ "$got" = "${want#*=}" ] ||
+    die "the greeter's ${want%=*} is $got, not ${want#*=}: is it locked in /etc/dconf/db/*.d/locks?"
+done
 printf '[daemon]\nInitialSetupEnable=false\n\n[debug]\nEnable=true\n' >/etc/gdm/custom.conf
 restorecon -RF /etc/gdm /etc/dconf || die "cannot label GDM's files"
 coproc KEYBOARD { exec python3 /t/gdm-keyboard.py; }

@@ -1,7 +1,7 @@
 #!/usr/bin/bash
 # Stock GDM and gnome-shell 51 against tuna-idbroker, in a Fedora VM with a mock
-# OpenID Connect provider: see gdm-tuna-guest.sh. It does not pass yet (#124). Needs a /dev/kvm that this
-# user can read and write, and podman or docker.
+# OpenID Connect provider: see gdm-tuna-guest.sh. It has not passed yet (#124).
+# Needs a /dev/kvm that this user can read and write, and podman or docker.
 #
 #   tests/container/gdm-tuna.sh [TARGET_DIR]
 #
