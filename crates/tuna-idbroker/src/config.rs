@@ -11,7 +11,8 @@
 //! allow = ["domain:example.org"]      # who may log in
 //! admin = ["user:alice@example.org"]  # mapped to wheel
 //! offline_max_days = 30
-//! hsm_type = "soft"                   # optional: local-password unlock
+//! hsm_type = "soft"                   # optional: local-password unlock;
+//!                                     # or "tpm" (the `tpm` feature)
 //! ```
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,

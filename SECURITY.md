@@ -43,7 +43,8 @@ broker's authentication path reopens the gate for the parts it touches.
 2. **Credentials in transit through the stack:** passwords and PINs typed
    at a prompt, device codes, OAuth tokens, ID tokens.
 3. **The offline cache:** Argon2id hashes of local passwords and PINs,
-   sealed to the TPM where one exists.
+   sealed to the TPM (`hsm_type = "tpm"`) or with a key stored beside them
+   (`"soft"`).
 4. **User and group records** served through systemd userdb: a forged
    record could grant `wheel` (admin) membership.
 5. **The provider and allowlist configuration**, which decides who may log
@@ -217,7 +218,7 @@ For each reviewer in the gate above. Each item names where to look.
       `PolicyAuthValue`), so the TPM's dictionary-attack lockout counts PIN
       failures, and a lockout leaves the local password usable. swtpm CI covers
       round-trip, tampering, PCR-policy rejection and lockout. The layer
-      the broker will call exists (`crates/tuna-auth-offline/src/record.rs`):
+      for the broker (`crates/tuna-auth-offline/src/record.rs`):
       sealer selection without fallback to software, the per-user record,
       enrolment and checks. The record's timestamp and limiter counters are
       not authenticated; they rely on the broker's private state directory.

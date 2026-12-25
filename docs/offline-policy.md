@@ -6,7 +6,7 @@ until the external security review in
 passes. This policy, and the layer the broker calls to apply it, are
 implemented in `crates/tuna-auth-offline`. `tuna-idbroker` uses it for one
 thing so far: unlocking the screen with a local password, for providers with
-`hsm_type = "soft"`.
+`hsm_type = "soft"` or `"tpm"` (the latter needs the `tpm` build feature).
 
 ## Decisions
 
