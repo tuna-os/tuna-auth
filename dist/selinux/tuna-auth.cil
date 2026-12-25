@@ -110,8 +110,9 @@
 ; The unit's StateDirectory, which holds the registered OAuth clients and, with
 ; hsm_type, the UIDs, the login index and the offline records. The broker writes
 ; a new file and renames it into place. systemd creates the directory, sets its
-; owner and mode, and mounts it into the unit's namespace; the broker creates
-; the offline/ directory in it.
+; owner and mode, and mounts it into the unit's namespace. In it the broker
+; creates offline/ or, for hsm_type = "tpm", offline-tpm/, and deletes the other
+; with its files (hence rmdir).
 (type tuna_idbroker_var_lib_t)
 (roletype object_r tuna_idbroker_var_lib_t)
 (typeattributeset file_type (tuna_idbroker_var_lib_t))
@@ -121,7 +122,7 @@
 (allow init_t tuna_idbroker_var_lib_t (dir (getattr setattr search open read write add_name remove_name create relabelfrom relabelto mounton)))
 (allow init_t tuna_idbroker_var_lib_t (file (getattr setattr relabelfrom relabelto)))
 (allow tuna_idbroker_t var_lib_t (dir (getattr search)))
-(allow tuna_idbroker_t tuna_idbroker_var_lib_t (dir (create getattr search open read write add_name remove_name lock ioctl)))
+(allow tuna_idbroker_t tuna_idbroker_var_lib_t (dir (create getattr search open read write add_name remove_name rmdir lock ioctl)))
 (allow tuna_idbroker_t tuna_idbroker_var_lib_t (file (create getattr setattr open read write append rename unlink lock ioctl)))
 
 ; LockSession of a user whom the provider disabled: connect to the system bus,
@@ -137,3 +138,7 @@
 (allow system_dbusd_t tuna_idbroker_t (dbus (send_msg)))
 (allow tuna_idbroker_t systemd_logind_t (dbus (send_msg)))
 (allow systemd_logind_t tuna_idbroker_t (dbus (send_msg)))
+
+; hsm_type = "tpm": the local password is sealed to the TPM, /dev/tpmrm0. The
+; unit must allow the device too (tuna-idbroker.service.d/tpm.conf.example).
+(allow tuna_idbroker_t tpm_device_t (chr_file (getattr open read write ioctl)))

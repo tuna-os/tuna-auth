@@ -6,7 +6,7 @@ until the external security review in
 passes. This policy, and the layer the broker calls to apply it, are
 implemented in `crates/tuna-auth-offline`. `tuna-idbroker` uses it for one
 thing so far: unlocking the screen with a local password, for providers with
-`hsm_type = "soft"`.
+`hsm_type = "soft"` or `"tpm"` (the latter needs the `tpm` build feature).
 
 ## Decisions
 
@@ -128,15 +128,42 @@ attempts. The outcomes map to PAM as follows:
 
 ## Local-password unlock in the broker
 
-A provider opts in with `hsm_type = "soft"`. Without it nothing is enrolled or
-checked. `tpm` and any other value are a configuration error for now; the
-broker never replaces `tpm` with `soft`.
+A provider opts in with `hsm_type = "soft"` or `hsm_type = "tpm"`. Without it
+nothing is enrolled or checked. All providers that set it must use the same
+value, and any other value is a configuration error.
 
-State, under the broker's `StateDirectory`: `offline/` (0700, records and
-`soft.key`), `uids` (one UID per issuer and subject, to be shared with userdb)
-and `logins` (lowercased login to provider and UID). A damaged `logins` file or
-record authenticates nobody (`AuthInfoUnavail`); a damaged `logins` file also
-stops enrolment until an administrator removes it.
+`tpm` seals the local password to the TPM (PCR 7, `/dev/tpmrm0`). It needs:
+
+- a broker built with the `tpm` feature (off by default);
+- the unit drop-in
+  [`tpm.conf.example`](../dist/systemd/tuna-idbroker.service.d/tpm.conf.example),
+  and on SELinux the current [`tuna-auth.cil`](../dist/selinux/tuna-auth.cil).
+
+Without the feature (also under `--check-config`) or without a reachable TPM the
+broker does not start. It never replaces `tpm` with `soft`. (A `soft` cache that
+fails to open is only logged: people still sign in online.)
+
+**A TPM password stops working when PCR 7 changes** (for example a Secure Boot
+key or `dbx` update) or the TPM is cleared. The lock screen still offers it, and
+no sign-in replaces it: an administrator removes the record, as for a forgotten
+password below.
+
+State, under the broker's `StateDirectory`: `offline/` (0700, `soft` records and
+`soft.key`), `offline-tpm/` (0700, `tpm` records, no key file), `uids` (one UID
+per issuer and subject, to be shared with userdb) and `logins` (lowercased login
+to provider and UID). A damaged `logins` file or record authenticates nobody
+(`AuthInfoUnavail`); a damaged `logins` file also stops enrolment until an
+administrator removes it.
+
+Changing `hsm_type` leaves everyone not enrolled: the lock screen offers web
+login, and the next online sign-in at the greeter asks for a new password. When
+the broker starts and has opened the cache for one `hsm_type`, it deletes the
+other's directory (for `tpm`, `soft.key` with it), so switching back revives no
+password. If it cannot delete it, the cache does not open: with `tpm` the broker
+does not start, with `soft` local-password unlock is unavailable. With no
+provider that sets `hsm_type`, the broker touches no record: the records stay,
+refusals and account removals in that time do not reach them, and setting the
+same `hsm_type` again brings them back.
 
 - **Enrolment** happens only after an online sign-in at the greeter that the
   provider's rules admit, when no password is enrolled. The broker asks for a
@@ -182,7 +209,8 @@ the lowercased login in hex, then the provider and the UID:
 ```sh
 printf %s 'alice@example.org' | od -An -v -tx1 | tr -d ' \n'; echo
 sudo cat /var/lib/tuna-idbroker/logins
-sudo rm /var/lib/tuna-idbroker/offline/<uid>.offline
+sudo rm /var/lib/tuna-idbroker/offline/<uid>.offline      # hsm_type = "soft"
+sudo rm /var/lib/tuna-idbroker/offline-tpm/<uid>.offline  # hsm_type = "tpm"
 ```
 
 With the record gone, the lock screen offers web login again, and the next
@@ -190,5 +218,9 @@ online sign-in at the greeter asks for a new local password.
 
 ## What remains
 
-- PIN and TPM, with `DeviceAllow` for `/dev/tpmrm0` in the broker's unit.
+- PIN in the broker: enrolment, and how the prompt offers it beside the
+  password (the conversation driver checks only the password when both are
+  enrolled).
 - Offline login at the greeter when the provider is unreachable.
+- Passkey, which needs its own issue and design
+  ([passkeys.md](passkeys.md)).

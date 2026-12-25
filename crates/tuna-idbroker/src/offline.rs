@@ -2,7 +2,11 @@
 //! login name. Secrets and policy are `tuna-auth-offline`'s.
 //!
 //! Under the state directory:
-//! - `offline/` (0700): [`OfflineAuth`]'s records and software key;
+//! - `offline/` (0700): [`OfflineAuth`]'s records and software key, for
+//!   `hsm_type = "soft"`;
+//! - `offline-tpm/` (0700): its records for `hsm_type = "tpm"`. Opening the
+//!   cache of one `hsm_type` deletes the other's directory, so after a change
+//!   nobody is enrolled, and changing back revives no password;
 //! - `uids`: [`UidStore`], one UID per `(issuer, sub)`;
 //! - `logins`: which provider and UID a lowercased login name last signed in
 //!   as, one `hex(login) provider uid` line each. An unlock finds its record
@@ -25,7 +29,14 @@ use crate::log;
 /// By lowercased login: provider id and UID.
 type Logins = BTreeMap<String, (String, u32)>;
 
-/// The offline cache with the software sealer (`hsm_type = "soft"`).
+fn record_dir(hsm_type: HsmType) -> &'static str {
+    match hsm_type {
+        HsmType::Soft => "offline",
+        HsmType::Tpm => "offline-tpm",
+    }
+}
+
+/// The offline cache, with the sealer that `hsm_type` selects.
 #[derive(Debug)]
 pub struct Offline {
     auth: OfflineAuth,
@@ -53,15 +64,37 @@ fn parse_line(line: &str) -> Option<(String, (String, u32))> {
 }
 
 impl Offline {
-    /// Open the cache in the broker's state directory, creating `offline/`.
+    /// Open the software-sealed cache: [`Offline::open_with`] for
+    /// [`HsmType::Soft`].
     pub fn open(state_dir: &Path) -> io::Result<Self> {
-        let dir = state_dir.join("offline");
+        Self::open_with(state_dir, HsmType::Soft, None)
+    }
+
+    /// Open the cache in the broker's state directory, creating the directory
+    /// for `hsm_type`. `tcti` is as in [`OfflineAuth::open`]: `None` is the
+    /// TPM's default device. A missing TPM is an error, never a reason to use
+    /// the software sealer.
+    ///
+    /// Once that cache is open, the other `hsm_type`'s directory is deleted:
+    /// nothing would keep its records revoked. Failing to is an error too.
+    pub fn open_with(state_dir: &Path, hsm_type: HsmType, tcti: Option<&str>) -> io::Result<Self> {
+        let dir = state_dir.join(record_dir(hsm_type));
         match DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
+        let auth = OfflineAuth::open(&dir, hsm_type, tcti).map_err(io::Error::other)?;
+        let other = state_dir.join(record_dir(match hsm_type {
+            HsmType::Soft => HsmType::Tpm,
+            HsmType::Tpm => HsmType::Soft,
+        }));
+        match fs::remove_dir_all(other) {
+            Ok(()) => File::open(state_dir)?.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         Ok(Offline {
-            auth: OfflineAuth::open(&dir, HsmType::Soft, None).map_err(io::Error::other)?,
+            auth,
             index: state_dir.join("logins"),
             uids: Mutex::new(UidStore::open(state_dir.join("uids")).map_err(io::Error::other)?),
         })

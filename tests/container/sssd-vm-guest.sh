@@ -343,6 +343,13 @@ system_u:object_r:net_conf_t:s0 file read
 system_u:object_r:cert_t:s0 file read
 system_u:object_r:tuna_idbroker_var_lib_t:s0 file create
 system_u:object_r:tuna_idbroker_var_lib_t:s0 file rename
+system_u:object_r:tuna_idbroker_var_lib_t:s0 file unlink
+system_u:object_r:tuna_idbroker_var_lib_t:s0 dir rmdir
+system_u:object_r:tpm_device_t:s0 chr_file getattr
+system_u:object_r:tpm_device_t:s0 chr_file open
+system_u:object_r:tpm_device_t:s0 chr_file read
+system_u:object_r:tpm_device_t:s0 chr_file write
+system_u:object_r:tpm_device_t:s0 chr_file ioctl
 ACCESS
 resolves "C5: $NAME still resolves beside the broker"
 

@@ -11,7 +11,8 @@
 //! allow = ["domain:example.org"]      # who may log in
 //! admin = ["user:alice@example.org"]  # mapped to wheel
 //! offline_max_days = 30
-//! hsm_type = "soft"                   # optional: local-password unlock
+//! hsm_type = "soft"                   # optional: local-password unlock;
+//!                                     # or "tpm" (the `tpm` feature)
 //! ```
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,
@@ -30,7 +31,7 @@ use std::path::Path;
 
 use serde::Deserialize;
 use tuna_auth_idtoken::Claims;
-use tuna_auth_offline::HsmType;
+use tuna_auth_offline::{HsmType, SealerError};
 use tuna_auth_policy::{DomainConflict, Rule};
 
 use crate::http::{UrlError, check_url};
@@ -249,13 +250,27 @@ impl Config {
                         "offline_max_days above {MAX_OFFLINE_MAX_DAYS}"
                     )));
                 }
-                // Only the software sealer so far. A TPM must never be
-                // replaced by it, so `tpm` is refused like any other value.
-                let hsm_type = match p.hsm_type.as_deref() {
-                    None => None,
-                    Some("soft") => Some(HsmType::Soft),
-                    Some(_) => return Err(err("hsm_type must be \"soft\", or absent".into())),
-                };
+                let hsm_type = p
+                    .hsm_type
+                    .as_deref()
+                    .map(str::parse::<HsmType>)
+                    .transpose()
+                    .map_err(|e| err(e.to_string()))?;
+                // One offline cache, so one sealer.
+                if let Some(t) = hsm_type
+                    && providers
+                        .iter()
+                        .any(|q: &Provider| q.hsm_type.is_some_and(|u| u != t))
+                {
+                    return Err(err(
+                        "providers that set hsm_type must use the same hsm_type".into(),
+                    ));
+                }
+                // Checked here so that `--check-config` sees it too. Never
+                // replaced by the software sealer.
+                if hsm_type == Some(HsmType::Tpm) && !cfg!(feature = "tpm") {
+                    return Err(err(SealerError::TpmNotBuilt.to_string()));
+                }
                 providers.push(Provider {
                     id: p.id,
                     kind: p.kind,
@@ -346,6 +361,11 @@ impl Config {
         } else {
             Err(ConfigError(DomainConflict { domains }.to_string()))
         }
+    }
+
+    /// The sealer that providers ask for; all that set one agree.
+    pub fn hsm_type(&self) -> Option<HsmType> {
+        self.providers.iter().find_map(|p| p.hsm_type)
     }
 
     /// The provider that owns a login name, by its domain: `alice@example.org`

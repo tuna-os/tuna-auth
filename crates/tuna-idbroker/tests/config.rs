@@ -1,7 +1,10 @@
 #![allow(clippy::unwrap_used)]
 
+use tuna_auth_offline::HsmType;
 use tuna_auth_policy::Rule;
 use tuna_idbroker::config::{Config, Kind};
+#[cfg(not(feature = "tpm"))]
+use tuna_idbroker::offline::Offline;
 
 const GOOD: &str = r#"
 [[provider]]
@@ -174,23 +177,76 @@ fn a_secret_needs_a_client_id() {
     assert!(err.contains("without client_id"), "{err}");
 }
 
-#[test]
-fn only_the_soft_hsm_type_is_accepted() {
-    let parse = |line: &str| {
-        let toml = format!(
-            "[[provider]]\nid = \"home\"\nkind = \"oidc\"\nissuer = \"https://idp.example/\"\n\
-             domains = [\"example.org\"]\nallow = [\"anyone\"]\n{line}"
-        );
-        tuna_idbroker::config::Config::from_sources([("t.toml", toml.as_str())])
-    };
-    assert_eq!(parse("").unwrap().providers[0].hsm_type, None);
-    let soft = parse("hsm_type = \"soft\"").unwrap();
-    assert_eq!(
-        soft.providers[0].hsm_type,
-        Some(tuna_auth_offline::HsmType::Soft)
+fn hsm(lines: &str) -> Result<Config, tuna_idbroker::config::ConfigError> {
+    let toml = format!(
+        "[[provider]]\nid = \"home\"\nkind = \"oidc\"\nissuer = \"https://idp.example/\"\n\
+         domains = [\"example.org\"]\nallow = [\"anyone\"]\n{lines}"
     );
-    for value in ["tpm", "Soft", "none", ""] {
-        let error = parse(&format!("hsm_type = \"{value}\"")).unwrap_err();
+    Config::from_sources([("t.toml", toml.as_str())])
+}
+
+/// `lines` for the first provider, then a second one with `other`.
+fn hsm_two(lines: &str, other: &str) -> Result<Config, tuna_idbroker::config::ConfigError> {
+    hsm(&format!(
+        "{lines}\n[[provider]]\nid = \"work\"\nkind = \"oidc\"\n\
+         issuer = \"https://work.example/\"\ndomains = [\"work.example\"]\n\
+         allow = [\"anyone\"]\n{other}"
+    ))
+}
+
+#[test]
+fn only_soft_and_tpm_hsm_types_are_accepted() {
+    assert_eq!(hsm("").unwrap().providers[0].hsm_type, None);
+    assert_eq!(hsm("").unwrap().hsm_type(), None);
+    let soft = hsm("hsm_type = \"soft\"").unwrap();
+    assert_eq!(soft.providers[0].hsm_type, Some(HsmType::Soft));
+    for value in ["Tpm", "Soft", "none", ""] {
+        let error = hsm(&format!("hsm_type = \"{value}\"")).unwrap_err();
         assert!(error.to_string().contains("hsm_type"), "{error}");
     }
+}
+
+#[test]
+fn providers_that_set_hsm_type_must_agree() {
+    let (soft, tpm) = ("hsm_type = \"soft\"", "hsm_type = \"tpm\"");
+    let error = hsm_two(soft, tpm).unwrap_err().to_string();
+    assert!(error.contains("same hsm_type"), "{error}");
+    hsm_two(tpm, soft).unwrap_err();
+    // Leaving it out is not a mix.
+    for (first, second) in [("", soft), (soft, ""), (soft, soft)] {
+        assert_eq!(
+            hsm_two(first, second).unwrap().hsm_type(),
+            Some(HsmType::Soft)
+        );
+    }
+}
+
+#[cfg(feature = "tpm")]
+#[test]
+fn tpm_is_accepted_with_the_feature() {
+    let tpm = "hsm_type = \"tpm\"";
+    assert_eq!(hsm(tpm).unwrap().hsm_type(), Some(HsmType::Tpm));
+    assert_eq!(hsm_two(tpm, tpm).unwrap().hsm_type(), Some(HsmType::Tpm));
+}
+
+/// Never replaced by the software sealer, and no key for it is made.
+#[cfg(not(feature = "tpm"))]
+#[test]
+fn tpm_without_the_feature_is_an_error_and_creates_no_key() {
+    let error = hsm("hsm_type = \"tpm\"").unwrap_err().to_string();
+    assert!(error.contains("not supported by this build"), "{error}");
+
+    let dir = std::path::Path::new(env!("CARGO_TARGET_TMPDIR"))
+        .join(format!("no-tpm-{}", std::process::id()));
+    let _ = std::fs::remove_dir_all(&dir);
+    std::fs::create_dir(&dir).unwrap();
+    let error = Offline::open_with(&dir, HsmType::Tpm, None).unwrap_err();
+    assert!(
+        error.to_string().contains("not supported by this build"),
+        "{error}"
+    );
+    for sub in ["offline", "offline-tpm"] {
+        assert!(!dir.join(sub).join("soft.key").exists(), "{sub}");
+    }
+    std::fs::remove_dir_all(dir).unwrap();
 }

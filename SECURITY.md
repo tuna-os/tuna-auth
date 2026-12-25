@@ -43,7 +43,8 @@ broker's authentication path reopens the gate for the parts it touches.
 2. **Credentials in transit through the stack:** passwords and PINs typed
    at a prompt, device codes, OAuth tokens, ID tokens.
 3. **The offline cache:** Argon2id hashes of local passwords and PINs,
-   sealed to the TPM where one exists.
+   sealed to the TPM (`hsm_type = "tpm"`) or with a key stored beside them
+   (`"soft"`).
 4. **User and group records** served through systemd userdb: a forged
    record could grant `wheel` (admin) membership.
 5. **The provider and allowlist configuration**, which decides who may log
@@ -217,16 +218,22 @@ For each reviewer in the gate above. Each item names where to look.
       `PolicyAuthValue`), so the TPM's dictionary-attack lockout counts PIN
       failures, and a lockout leaves the local password usable. swtpm CI covers
       round-trip, tampering, PCR-policy rejection and lockout. The layer
-      the broker will call exists (`crates/tuna-auth-offline/src/record.rs`):
+      for the broker (`crates/tuna-auth-offline/src/record.rs`):
       sealer selection without fallback to software, the per-user record,
       enrolment and checks. The record's timestamp and limiter counters are
       not authenticated; they rely on the broker's private state directory.
       `crates/tuna-auth-offline/src/store.rs` stores the record there,
       atomically and before a check's outcome is returned; it does not protect
       against someone who can write there or restore an old copy.
-      `tuna-idbroker` calls it for a local password with `hsm_type = "soft"`
-      only, where the key lies beside the records. What remains is PIN and TPM,
-      with the `/dev/tpmrm0` `DeviceAllow`.
+      `tuna-idbroker` calls it for a local password only: with
+      `hsm_type = "soft"`, where the key lies beside the records, or `"tpm"`
+      (the `tpm` feature, off by default), sealed to PCR 7 with no key on
+      disk and never replaced by `soft`. The TPM does not limit password
+      guesses; the record's limiter does. Device access is an opt-in unit
+      drop-in (`dist/systemd/tuna-idbroker.service.d/tpm.conf.example`).
+      What remains is PIN in the broker (and how the prompt offers it beside
+      the password), offline login at the greeter, and passkey, which needs
+      its own issue and design (`docs/passkeys.md`).
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:

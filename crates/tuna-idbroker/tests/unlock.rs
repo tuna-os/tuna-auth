@@ -2,9 +2,10 @@
 //! `Broker::serve` over a socket pair with the shim's side played here.
 #![allow(clippy::unwrap_used)]
 
-use std::fs;
+use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
+use std::os::unix::fs::DirBuilderExt;
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -250,6 +251,11 @@ struct Fixture {
 }
 
 fn fixture(idp: &Idp, dir: &Dir, extra: &str, seat: Seat) -> Fixture {
+    let offline = Offline::open(&dir.0).unwrap();
+    fixture_with(idp, dir, extra, seat, offline)
+}
+
+fn fixture_with(idp: &Idp, dir: &Dir, extra: &str, seat: Seat, offline: Offline) -> Fixture {
     let toml = format!(
         "[[provider]]\nid = \"home\"\nkind = \"oidc\"\nissuer = \"{}\"\n\
          client_id = \"mine\"\ndomains = [\"example.org\"]\n{extra}",
@@ -257,8 +263,7 @@ fn fixture(idp: &Idp, dir: &Dir, extra: &str, seat: Seat) -> Fixture {
     );
     let config = Config::from_sources([("t.toml", toml.as_str())]).unwrap();
     let registrar = Registrar::new(Client::new(), dir.0.clone());
-    let offline = Arc::new(Offline::open(&dir.0).unwrap());
-    let sessions = Sessions::new(Client::new(), registrar).with_offline(offline);
+    let sessions = Sessions::new(Client::new(), registrar).with_offline(Arc::new(offline));
     let sessions = Arc::new(sessions);
     let mut broker = Broker::new(config).with_oidc(sessions.clone());
     broker.logind = Box::new(seat);
@@ -648,5 +653,121 @@ fn removing_a_user_removes_the_local_password() {
         f.sessions
             .remove_user("Alice@Example.org", SystemTime::now());
         assert!(!dir.record().exists(), "restarted: {restarted}");
+    }
+}
+
+/// No password set under one `hsm_type` comes back after a change to the other
+/// and back: opening the cache discards the other's records.
+#[test]
+fn opening_the_cache_discards_the_records_of_the_other_hsm_type() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    // Readable by others: discarded all the same.
+    let other = dir.0.join("offline-tpm");
+    DirBuilder::new().mode(0o755).create(&other).unwrap();
+    fs::copy(dir.record(), other.join(format!("{}.offline", dir.uid()))).unwrap();
+
+    Offline::open(&dir.0).unwrap();
+    assert!(!other.exists());
+    assert!(dir.record().exists());
+}
+
+/// Records that cannot be discarded could come back, so the cache stays shut.
+#[test]
+fn a_cache_that_cannot_discard_the_other_records_does_not_open() {
+    let dir = Dir::new();
+    fs::write(dir.0.join("offline-tpm"), "").unwrap();
+    Offline::open(&dir.0).unwrap_err();
+}
+
+/// `hsm_type = "tpm"`, against swtpm:
+/// `TUNA_AUTH_TPM_TCTI=swtpm:host=127.0.0.1,port=2321 cargo test -p tuna-idbroker
+/// --features tpm --test unlock -- --ignored --test-threads=1`.
+#[cfg(feature = "tpm")]
+mod tpm {
+    use std::os::unix::fs::PermissionsExt;
+
+    use super::*;
+
+    const TPM: &str = "allow = [\"anyone\"]\nhsm_type = \"tpm\"\n";
+
+    fn swtpm() -> String {
+        let tcti = std::env::var("TUNA_AUTH_TPM_TCTI").expect("set TUNA_AUTH_TPM_TCTI");
+        assert!(tcti.starts_with("swtpm:"), "only against swtpm");
+        tcti
+    }
+
+    fn tpm_fixture(idp: &Idp, dir: &Dir, seat: Seat) -> Fixture {
+        let offline = Offline::open_with(&dir.0, HsmType::Tpm, Some(&swtpm())).unwrap();
+        fixture_with(idp, dir, TPM, seat, offline)
+    }
+
+    /// Sign in at the greeter and set the local password, sealed by the TPM.
+    fn tpm_enrol(idp: &Idp, dir: &Dir) {
+        let greeter = tpm_fixture(idp, dir, AWAY);
+        let pw = password(PW);
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+    }
+
+    fn tpm_record(dir: &Dir) -> PathBuf {
+        dir.0
+            .join("offline-tpm")
+            .join(format!("{}.offline", dir.uid()))
+    }
+
+    #[test]
+    #[ignore = "requires swtpm"]
+    fn enrols_and_unlocks_with_no_key_on_disk() {
+        let (idp, dir) = (idp(), Dir::new());
+        tpm_enrol(&idp, &dir);
+        let mode = fs::metadata(dir.0.join("offline-tpm")).unwrap();
+        assert_eq!(mode.permissions().mode() & 0o777, 0o700);
+        assert!(tpm_record(&dir).exists());
+
+        let locked = tpm_fixture(&idp, &dir, LOCKED);
+        let sent = idp.requests.lock().unwrap().len();
+        let (verdict, prompts) = talk(&locked, &[&password("not the pw")]);
+        assert_eq!(verdict, Some(Verdict::AuthErr));
+        assert!(!prompts[0].contains("eidp"), "{}", prompts[0]);
+        assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::Success));
+        assert_eq!(idp.requests.lock().unwrap().len(), sent);
+
+        assert!(!dir.0.join("offline-tpm/soft.key").exists());
+        assert!(!dir.0.join("offline").exists());
+    }
+
+    /// Not a password that could never unseal: web login, and enrolment. Nor
+    /// does the first password come back with the first `hsm_type`.
+    #[test]
+    #[ignore = "requires swtpm"]
+    fn changing_hsm_type_and_back_leaves_nobody_enrolled() {
+        let (idp, dir) = (idp(), Dir::new());
+        enrol(&idp, &dir);
+        let locked = tpm_fixture(&idp, &dir, LOCKED);
+        let (verdict, prompts) = talk(&locked, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert!(prompts[0].contains("eidp"), "{}", prompts[0]);
+        assert!(!dir.record().exists());
+
+        tpm_enrol(&idp, &dir);
+        let locked = fixture(&idp, &dir, SOFT, LOCKED);
+        let (verdict, prompts) = talk(&locked, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert!(prompts[0].contains("eidp"), "{}", prompts[0]);
+        assert!(!tpm_record(&dir).exists());
+    }
+
+    /// A `tpm` that does not work costs nobody their `soft` password.
+    #[test]
+    fn an_unreachable_tpm_is_an_error_and_changes_no_records() {
+        let (idp, dir) = (idp(), Dir::new());
+        enrol(&idp, &dir);
+        let error = Offline::open_with(&dir.0, HsmType::Tpm, Some("device:/nonexistent"));
+        let error = error.unwrap_err().to_string();
+        assert!(error.contains("no TPM is reachable"), "{error}");
+        assert!(dir.record().exists());
+        assert!(!dir.0.join("offline-tpm/soft.key").exists());
     }
 }

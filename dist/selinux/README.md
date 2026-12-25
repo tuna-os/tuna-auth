@@ -25,6 +25,9 @@ provider on a reserved port of another type is refused. Its state directory,
 in online under SELinux yet: the VM jobs only ask the loaded policy for the main
 permissions.
 
+With `hsm_type = "tpm"` it may read and write the TPM (`tpm_device_t`). No CI job
+runs the broker with a TPM under SELinux.
+
 For other confined programs that call PAM it changes nothing.
 
 ## Install
