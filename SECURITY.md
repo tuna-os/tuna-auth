@@ -235,8 +235,8 @@ For each reviewer in the gate above. Each item names where to look.
       ASCII digits. For reviewers: that is at most 11,000,000 values, so the
       PIN relies on the TPM's dictionary-attack lockout, whose limits are the
       TPM's own settings (the record's limiter can be rolled back, see above).
-      What remains is offline login at the greeter; the passkey helper has its
-      own items below.
+      The password also signs in at the greeter (see "Offline greeter
+      login" below); the passkey helper has its own items below.
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
@@ -251,6 +251,19 @@ For each reviewer in the gate above. Each item names where to look.
       (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
       policy, the lockout and the sealer to the stored record. The driver can
       also offer a passkey and map its check (`on_passkey`).
+- [ ] Offline greeter login (`Outcome::Unreachable`;
+      `crates/tuna-idbroker/src/oidc.rs`, `pam.rs`;
+      [`docs/offline-policy.md`](docs/offline-policy.md#offline-login-at-the-greeter)):
+      on for every provider with `hsm_type`, with the local password only.
+      Unreachable is a DNS, connection, TLS (certificate failures included) or
+      timeout failure with no byte of an answer, and not a reset or a request
+      that could not be sent whole, either of which may hide one
+      (`crates/tuna-idbroker/src/http.rs`), during discovery, client
+      registration or the device authorization request. Anyone who can block or
+      intercept the network can therefore force it. `allow` rules are not
+      applied offline, and a disabled account the broker has not heard of can
+      still sign in until `offline_max_days` ends. A failed logind lookup makes
+      an unlock count as a login, which then takes this path.
 - [ ] Passkey unlock (`crates/tuna-idbroker/src/pam.rs`, `idfido.rs`), off
       unless a provider sets `offline_passkey`: probe, a fresh challenge per
       attempt, the limiter asked before the PIN is sent, verification through

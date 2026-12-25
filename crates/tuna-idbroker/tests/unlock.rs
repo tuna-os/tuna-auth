@@ -52,7 +52,9 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// The provider. Refresh grants fail once `disabled` is set. `denied` answers
+/// The provider. `fault` spoils the answer to requests that start with its
+/// text; `moved` names an endpoint that discovery puts at another URL.
+/// Refresh grants fail once `disabled` is set. `denied` answers
 /// the device grant with `access_denied`, `unverified` leaves the email
 /// unverified, and a stream in `hang_up` is shut down at the token request.
 struct Idp {
@@ -62,6 +64,16 @@ struct Idp {
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
     disabled: Arc<AtomicBool>,
+    fault: Arc<Mutex<Option<(&'static str, Fault)>>>,
+    moved: Arc<Mutex<Option<(&'static str, String)>>>,
+}
+
+#[derive(Clone, Copy, Debug)]
+enum Fault {
+    /// A complete error answer.
+    Status(u16),
+    /// The status and the headers, then the connection closes mid-body.
+    Cut(u16),
 }
 
 fn read_request(s: &mut TcpStream) -> String {
@@ -96,6 +108,9 @@ fn idp() -> Idp {
     let unverified = Arc::new(AtomicBool::new(false));
     let hang_up = Arc::new(Mutex::new(None::<UnixStream>));
     let (deny, unverify, hang) = (denied.clone(), unverified.clone(), hang_up.clone());
+    let fault = Arc::new(Mutex::new(None::<(&str, Fault)>));
+    let moved = Arc::new(Mutex::new(None::<(&str, String)>));
+    let (failing, moving) = (fault.clone(), moved.clone());
     let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
     thread::spawn(move || {
@@ -135,16 +150,26 @@ fn idp() -> Idp {
                     "x": b64(key.public_key().as_ref())});
                 (200, json!({"keys": [jwk]}))
             } else {
-                let body = json!({"issuer": b, "token_endpoint": format!("{b}/token"),
+                let mut body = json!({"issuer": b, "token_endpoint": format!("{b}/token"),
                     "device_authorization_endpoint": format!("{b}/device"),
+                    "registration_endpoint": format!("{b}/register"),
                     "jwks_uri": format!("{b}/jwks")});
+                if let Some((endpoint, url)) = moving.lock().unwrap().clone() {
+                    body[endpoint] = url.into();
+                }
                 (200, body)
+            };
+            let fault = failing.lock().unwrap().filter(|f| request.starts_with(f.0));
+            let (status, body, missing) = match fault {
+                None => (status, body, 0),
+                Some((_, Fault::Status(e))) => (e, json!({"error": "invalid_client"}), 0),
+                Some((_, Fault::Cut(e))) => (e, json!({}), 100),
             };
             let body = body.to_string();
             let _ = write!(
                 s,
                 "HTTP/1.1 {status} X\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
+                body.len() + missing
             );
         }
     });
@@ -155,6 +180,8 @@ fn idp() -> Idp {
         denied,
         unverified,
         hang_up,
+        fault,
+        moved,
     }
 }
 
@@ -551,6 +578,177 @@ fn a_refusal_removes_the_record_although_the_shim_is_gone() {
     });
     assert!(idp.hang_up.lock().unwrap().is_none());
     assert!(!dir.record().exists());
+}
+
+/// A loopback URL where nothing listens.
+fn nowhere() -> String {
+    let port = TcpListener::bind("127.0.0.1:0").unwrap();
+    format!("http://{}", port.local_addr().unwrap())
+}
+
+/// The same provider, with nothing listening where it was.
+fn unreachable(idp: Idp) -> Idp {
+    Idp {
+        base: nowhere(),
+        ..idp
+    }
+}
+
+#[test]
+fn greeter_login_with_the_local_password_while_the_provider_is_unreachable() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let greeter = fixture(&unreachable(idp), &dir, SOFT, AWAY);
+    let record = fs::read(dir.record()).unwrap();
+    let (verdict, prompts) = talk(&greeter, &[&password(PW)]);
+    assert_eq!(verdict, Some(Verdict::Success), "{prompts:?}");
+    assert_eq!(prompts.len(), 1);
+    assert!(prompts[0].contains("password"), "{}", prompts[0]);
+    assert!(!prompts[0].contains("eidp"), "{}", prompts[0]);
+    // Not an online check: the offline period is not renewed.
+    assert_eq!(fs::read(dir.record()).unwrap()[..14], record[..14]);
+    assert_eq!(greeter.sessions.user(USER), None);
+
+    // Wrong guesses are limited.
+    let (verdict, _) = talk(&greeter, &[&password("wrong password")]);
+    assert_eq!(verdict, Some(Verdict::AuthErr));
+    assert_ne!(fs::read(dir.record()).unwrap(), record);
+}
+
+#[test]
+fn an_expired_offline_period_denies_a_greeter_login_and_keeps_the_record() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    dir.auth().record_online(dir.uid(), UNIX_EPOCH).unwrap();
+    let greeter = fixture(&unreachable(idp), &dir, SOFT, AWAY);
+    let (verdict, _) = talk(&greeter, &[&password(PW)]);
+    assert_eq!(verdict, Some(Verdict::PermDenied));
+    assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+}
+
+#[test]
+fn a_known_disabled_account_gets_no_offline_greeter_login() {
+    let (idp, dir) = (idp(), Dir::new());
+    let mut f = fixture(&idp, &dir, SOFT, AWAY);
+    let pw = password(PW);
+    talk(&f, &[PICK_EIDP, &pw, &pw]);
+    let (sessions, record) = (f.sessions.clone(), dir.record());
+    let disabled = idp.disabled.clone();
+    // New sign-ins cannot reach the provider; the session's refresh can, and
+    // is refused while the greeter is asking.
+    f.broker.config = fixture(&unreachable(idp), &dir, SOFT, AWAY).broker.config;
+    let (verdict, _) = run(&f, &[&pw], |_| {
+        disabled.store(true, Ordering::SeqCst);
+        sessions.tick(SystemTime::now() + Duration::from_secs(2 * 3600));
+    });
+    assert_eq!(verdict, Some(Verdict::PermDenied));
+    assert!(!record.exists());
+}
+
+#[test]
+fn an_unreachable_provider_without_a_local_password_is_unavailable() {
+    for extra in [SOFT, "allow = [\"anyone\"]\n"] {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = fixture(&unreachable(idp), &dir, extra, AWAY);
+        let got = talk(&greeter, &[]);
+        assert_eq!(got, (Some(Verdict::AuthInfoUnavail), vec![]), "{extra}");
+    }
+}
+
+/// The requests a greeter login makes before anything is shown.
+const DISCOVERY: &str = "GET /.well-known/";
+const REGISTRATION: &str = "POST /register ";
+const DEVICE: &str = "POST /device ";
+
+/// A greeter for an enrolled user. For registration, it has no `client_id`
+/// and has to get one.
+fn enrolled_greeter(idp: &Idp, dir: &Dir, step: &str) -> Fixture {
+    enrol(idp, dir);
+    let mut greeter = fixture(idp, dir, SOFT, AWAY);
+    if step == REGISTRATION {
+        greeter.broker.config.providers[0].client_id = None;
+    }
+    greeter
+}
+
+/// An answer, whatever it says and however it ends, is not an unreachable
+/// provider.
+#[test]
+fn a_provider_that_answers_never_falls_back_to_the_cache() {
+    for step in [DISCOVERY, REGISTRATION, DEVICE] {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = enrolled_greeter(&idp, &dir, step);
+        let errors = [400, 401, 403, 404, 429, 500, 503].map(Fault::Status);
+        for fault in errors
+            .into_iter()
+            .chain([200, 401, 403, 503].map(Fault::Cut))
+        {
+            *idp.fault.lock().unwrap() = Some((step, fault));
+            idp.requests.lock().unwrap().clear();
+            let got = talk(&greeter, &[&password(PW)]);
+            let want = (Some(Verdict::AuthInfoUnavail), vec![]);
+            assert_eq!(got, want, "{step}{fault:?}");
+            let requests = idp.requests.lock().unwrap();
+            assert!(
+                requests.last().unwrap().starts_with(step),
+                "{step}{fault:?}"
+            );
+        }
+        assert!(dir.record().exists());
+    }
+}
+
+/// A loopback URL that refuses every connection with a complete 403, and
+/// closes it without reading the request.
+fn rude() -> String {
+    let l = TcpListener::bind("127.0.0.1:0").unwrap();
+    let url = format!("http://{}", l.local_addr().unwrap());
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let refusal = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}";
+            let _ = s.unwrap().write_all(refusal);
+        }
+    });
+    url
+}
+
+#[test]
+fn a_refusal_of_an_unread_request_never_falls_back_to_the_cache() {
+    for (step, endpoint) in [
+        (DISCOVERY, None),
+        (REGISTRATION, Some("registration_endpoint")),
+        (DEVICE, Some("device_authorization_endpoint")),
+    ] {
+        let (idp, dir) = (idp(), Dir::new());
+        let mut greeter = enrolled_greeter(&idp, &dir, step);
+        match endpoint {
+            Some(endpoint) => *idp.moved.lock().unwrap() = Some((endpoint, rude())),
+            None => greeter.broker.config.providers[0].issuer = rude(),
+        }
+        // A race, so more than once.
+        for _ in 0..20 {
+            let got = talk(&greeter, &[&password(PW)]);
+            let want = (Some(Verdict::AuthInfoUnavail), vec![]);
+            assert_eq!(got, want, "{step}");
+        }
+    }
+}
+
+/// Discovery answers, then the next request finds no connection. Discovery
+/// itself is covered by the tests above.
+#[test]
+fn an_endpoint_that_is_unreachable_after_discovery_uses_the_cache() {
+    for (step, endpoint) in [
+        (REGISTRATION, "registration_endpoint"),
+        (DEVICE, "device_authorization_endpoint"),
+    ] {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = enrolled_greeter(&idp, &dir, step);
+        *idp.moved.lock().unwrap() = Some((endpoint, nowhere()));
+        let (verdict, prompts) = talk(&greeter, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success), "{step}{prompts:?}");
+        assert_eq!(prompts.len(), 1);
+    }
 }
 
 /// The administrator's step for a forgotten password, in

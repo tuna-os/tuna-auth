@@ -264,14 +264,89 @@ fn a_silent_server_times_out() {
 }
 
 #[test]
-fn a_trickled_body_times_out() {
+fn a_trickled_body_is_an_answer_cut_short() {
     let (url, _rx) = serve(|s| {
         let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 1000\r\n\r\n");
         while s.write_all(b"x").is_ok() {
             thread::sleep(Duration::from_millis(50));
         }
     });
-    times_out(&url);
+    let start = Instant::now();
+    let e = short().get(&url, None).expect_err("timeout");
+    assert_eq!(e, Error::CutShort);
+    assert!(!e.is_unreachable());
+    assert!(start.elapsed() < Duration::from_secs(3));
+}
+
+/// A provider that sent anything has been reached, however the answer ends.
+#[test]
+fn an_answer_that_breaks_off_is_not_unreachable() {
+    for (sent, stall) in [
+        ("H", false),
+        ("HTTP/1.1 403 Forbidden\r\n", false),
+        ("HTTP/1.1 403 Forbidden\r\nContent-Len", true),
+        (
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n{}",
+            false,
+        ),
+        (
+            "HTTP/1.1 403 Forbidden\r\nContent-Length: 100\r\n\r\n{}",
+            true,
+        ),
+    ] {
+        let (url, _rx) = serve(move |s| {
+            let _ = s.write_all(sent.as_bytes());
+            if stall {
+                thread::sleep(Duration::from_secs(5));
+            }
+        });
+        let e = short().post_form(&url, "a=1", None).expect_err(sent);
+        assert_eq!(e, Error::CutShort, "{sent:?} {stall}");
+        assert!(!e.is_unreachable());
+    }
+
+    // Closed without a byte: no answer. Also on a thread that just had one.
+    let (url, _rx) = serve(|_| {});
+    let e = short().get(&url, None).expect_err("closed");
+    assert_eq!(e, Error::Connect);
+    assert!(e.is_unreachable());
+}
+
+const REFUSAL: &[u8] = b"HTTP/1.1 403 Forbidden\r\nContent-Length: 2\r\n\r\n{}";
+
+/// The answer can be there although sending the request then fails.
+#[test]
+fn a_refusal_before_the_request_is_read_is_not_unreachable() {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", l.local_addr().expect("address"));
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let _ = s.expect("accept").write_all(REFUSAL);
+        }
+    });
+    // A race, so more than once, and with bodies of several sizes.
+    for len in [3, 4096, MAX_RESPONSE_BYTES] {
+        for _ in 0..50 {
+            match short().post_form(&url, &"a".repeat(len), None) {
+                Ok(r) => assert_eq!(r.status, 403),
+                Err(e) => assert!(!e.is_unreachable(), "{len}: {e:?}"),
+            }
+        }
+    }
+}
+
+/// A reset may have taken an answer with it: the provider was reached.
+#[test]
+fn a_connection_reset_under_the_request_is_not_unreachable() {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let url = format!("http://{}", l.local_addr().expect("address"));
+    thread::spawn(move || {
+        let (mut s, _) = l.accept().expect("accept");
+        // Closing with the rest unread resets the connection.
+        let _ = s.read(&mut [0; 1]);
+    });
+    let e = short().post_form(&url, "a=1", None).expect_err("reset");
+    assert_eq!(e, Error::CutShort);
 }
 
 #[test]
