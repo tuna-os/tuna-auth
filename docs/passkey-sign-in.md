@@ -2,10 +2,10 @@
 
 **Status: proposed design; only [slices 1 and 2](#implementation-slices), the
 `tuna-auth-passkey` crate and the passkey in the offline record, part of
-slice 3, the `tuna-idfido` helper without a CTAP backend, and part of slice 4,
-the conversation driver and the broker's unlock, are implemented. Nothing
-enrols a passkey and the helper has no backend, so no passkey can be used yet.
-Not enabled in any image.** For
+slice 3, the `tuna-idfido` helper without a CTAP backend, and slice 4, the
+conversation driver and the broker's enrolment and unlock, are implemented. The
+helper still has no CTAP backend, so no real key works yet. Not enabled in any
+image.** For
 [#113](https://github.com/tuna-os/tuna-auth/issues/113). Passkeys for apps and
 browsers are a separate matter ([passkeys.md](passkeys.md)).
 
@@ -278,11 +278,11 @@ This changes the broker's authentication path, so it reopens the
    use up a retry), the
    units, the udev rule, the SELinux domain and a fuzz target for the decoders
    (it needs a new entry in the fuzz workflow).
-4. **Partly implemented.** Conversation driver, broker enrolment and unlock,
-   tested in CI against a scripted helper. Done: the driver, and the broker's
-   probe, helper connection and unlock. Remaining: enrolment. Tests: with the floor found by the enrolment probe no
-   `passkey` mechanism is sent, with it found after the PIN was typed the PIN is
-   not tried, and both show the message and end in `Success`.
+4. **Implemented.** Conversation driver, broker enrolment and unlock, tested in
+   CI against the helper's server with a fake key. With the floor found by the
+   enrolment probe no `passkey` mechanism is sent, with it found after the PIN
+   was typed the PIN is not tried, and both show the message and end in
+   `Success`.
 5. Greeter login, after offline greeter login exists.
 
 Before slice 4 ships, check by hand with real keys and GDM: the second prompt at

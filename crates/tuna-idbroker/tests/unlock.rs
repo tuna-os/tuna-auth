@@ -274,7 +274,8 @@ const SOFT: &str = "allow = [\"anyone\"]\nhsm_type = \"soft\"\n";
 
 /// One transaction. `replies` answer the CustomJSON prompts in turn; when
 /// they run out the shim hangs up. `before_reply` runs before each answer.
-/// Gives the verdict and the prompts, with error messages as `error: ...`.
+/// Gives the verdict and the prompts, with messages as `error: ...` and
+/// `info: ...`.
 fn run(
     f: &Fixture,
     replies: &[&str],
@@ -311,6 +312,11 @@ fn run(
                     }
                     BrokerMsg::Prompt(Prompt::Error(text)) => {
                         prompts.push(format!("error: {text}"));
+                        let reply = ClientMsg::Reply(Reply::None);
+                        proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+                    }
+                    BrokerMsg::Prompt(Prompt::Info(text)) => {
+                        prompts.push(format!("info: {text}"));
                         let reply = ClientMsg::Reply(Reply::None);
                         proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
                     }
@@ -858,7 +864,7 @@ mod tpm {
     }
 }
 
-/// Passkey unlock against the real `tuna-idfido` server with a fake key, which
+/// Passkey enrolment and unlock against the real `tuna-idfido` server with a fake key, which
 /// signs in software.
 mod passkey {
     use std::os::unix::net::UnixListener;
@@ -886,9 +892,15 @@ mod passkey {
         forge: bool,
         /// Wait for a touch that never comes.
         no_touch: bool,
+        /// The key has no client PIN.
+        no_pin: bool,
+        /// Make a credential without user verification.
+        unverified: bool,
         asked_retries: AtomicUsize,
         connections: AtomicUsize,
         cancelled: AtomicBool,
+        /// The user handle of every credential made.
+        handles: Mutex<Vec<Vec<u8>>>,
         /// `clientDataHash` of every PIN tried.
         tried: Mutex<Vec<[u8; 32]>>,
     }
@@ -909,7 +921,7 @@ mod passkey {
             Ok(self.state.keys)
         }
         fn pin_set(&self) -> Result<bool, Failure> {
-            Ok(true)
+            Ok(!self.state.no_pin)
         }
         fn pin_retries(&self) -> Result<u8, Failure> {
             let (first, then) = self.state.retries;
@@ -919,8 +931,27 @@ mod passkey {
         fn has_credential(&self, id: &[u8]) -> Result<bool, Failure> {
             Ok(id == ID)
         }
-        fn make_credential(&self, _: &Secret, _: &[u8], _: &[u8; 32]) -> Result<Vec<u8>, Failure> {
-            Err(Failure::Other)
+        fn make_credential(
+            &self,
+            pin: &Secret,
+            user_handle: &[u8],
+            hash: &[u8; 32],
+        ) -> Result<Vec<u8>, Failure> {
+            self.state
+                .handles
+                .lock()
+                .unwrap()
+                .push(user_handle.to_vec());
+            self.try_pin(pin, hash)?;
+            // UP, UV (unless not) and attested credential data.
+            let mut data = self.auth_data(if self.state.unverified { 0x41 } else { 0x45 }, 5);
+            data.extend_from_slice(&[0; 16]);
+            data.extend_from_slice(&u16::try_from(ID.len()).unwrap().to_be_bytes());
+            data.extend_from_slice(&ID);
+            // COSE: kty OKP, alg EdDSA, crv Ed25519, x.
+            data.extend_from_slice(&[0xa4, 1, 1, 3, 0x27, 0x20, 6, 0x21, 0x58, 32]);
+            data.extend_from_slice(self.pair.public_key().as_ref());
+            Ok(data)
         }
         fn get_assertion(
             &self,
@@ -928,22 +959,8 @@ mod passkey {
             id: &[u8],
             hash: &[u8; 32],
         ) -> Result<Assertion, Failure> {
-            self.state.tried.lock().unwrap().push(*hash);
-            if pin.expose() != PIN.as_bytes() {
-                return Err(Failure::WrongPin);
-            }
-            if self.state.no_touch {
-                for _ in 0..1000 {
-                    if self.state.cancelled.load(Ordering::SeqCst) {
-                        return Err(Failure::Cancelled);
-                    }
-                    thread::sleep(Duration::from_millis(10));
-                }
-                return Err(Failure::TouchTimeout);
-            }
-            let mut data = digest(&SHA256, RP_ID.as_bytes()).as_ref().to_vec();
-            data.push(0x05);
-            data.extend_from_slice(&self.state.counter.to_be_bytes());
+            self.try_pin(pin, hash)?;
+            let data = self.auth_data(0x05, self.state.counter);
             let pair = if self.state.forge {
                 &self.other
             } else {
@@ -958,6 +975,33 @@ mod passkey {
         }
         fn cancel(&self) {
             self.state.cancelled.store(true, Ordering::SeqCst);
+        }
+    }
+
+    impl FakeKey {
+        /// Take the PIN and wait for the touch.
+        fn try_pin(&self, pin: &Secret, hash: &[u8; 32]) -> Result<(), Failure> {
+            self.state.tried.lock().unwrap().push(*hash);
+            if pin.expose() != PIN.as_bytes() {
+                return Err(Failure::WrongPin);
+            }
+            if self.state.no_touch {
+                for _ in 0..1000 {
+                    if self.state.cancelled.load(Ordering::SeqCst) {
+                        return Err(Failure::Cancelled);
+                    }
+                    thread::sleep(Duration::from_millis(10));
+                }
+                return Err(Failure::TouchTimeout);
+            }
+            Ok(())
+        }
+
+        fn auth_data(&self, flags: u8, counter: u32) -> Vec<u8> {
+            let mut data = digest(&SHA256, RP_ID.as_bytes()).as_ref().to_vec();
+            data.push(flags);
+            data.extend_from_slice(&counter.to_be_bytes());
+            data
         }
     }
 
@@ -1025,7 +1069,11 @@ mod passkey {
         }
 
         fn locked(&self, idp: &Idp, dir: &Dir, extra: &str) -> Fixture {
-            let mut f = fixture(idp, dir, extra, LOCKED);
+            self.seated(idp, dir, extra, LOCKED)
+        }
+
+        fn seated(&self, idp: &Idp, dir: &Dir, extra: &str, seat: Seat) -> Fixture {
+            let mut f = fixture(idp, dir, extra, seat);
             f.broker.idfido_socket = self.socket.clone();
             f
         }
@@ -1154,15 +1202,10 @@ mod passkey {
         assert_eq!(helper.key.state.connections.load(Ordering::SeqCst), 0);
     }
 
-    #[test]
-    fn a_shim_that_hangs_up_cancels_the_key() {
-        let (idp, dir) = (idp(), Dir::new());
-        let helper = Helper::new(|s| s.no_touch = true);
-        helper.enrol(&idp, &dir);
-        let locked = helper.locked(&idp, &dir, ON);
+    /// Answer the prompts with `replies`, and hang up once the key has a PIN.
+    fn hang_up_at_the_touch(f: &Fixture, helper: &Helper, replies: &[&str]) {
         let (mut a, mut b) = UnixStream::pair().unwrap();
         thread::scope(|s| {
-            let helper = &helper;
             s.spawn(move || {
                 let begin = Begin {
                     op: PamOp::Authenticate,
@@ -1176,16 +1219,22 @@ mod passkey {
                 };
                 let begin = ClientMsg::Begin(begin).encode().unwrap();
                 proto::write_frame(&mut b, &begin).unwrap();
-                proto::read_frame(&mut b).unwrap();
-                let reply = ClientMsg::Reply(Reply::Json(Secret::from(pin(PIN).as_str())));
-                proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
-                while helper.tried() == 0 {
+                for reply in replies {
+                    proto::read_frame(&mut b).unwrap();
+                    let reply = ClientMsg::Reply(Reply::Json(Secret::from(*reply)));
+                    proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+                }
+                for _ in 0..500 {
+                    if helper.tried() > 0 {
+                        break;
+                    }
                     thread::sleep(Duration::from_millis(10));
                 }
                 drop(b);
             });
-            assert!(locked.broker.serve(&mut a).is_err());
+            assert!(f.broker.serve(&mut a).is_err());
         });
+        assert_eq!(helper.tried(), 1);
         for _ in 0..500 {
             if helper.key.state.cancelled.load(Ordering::SeqCst) {
                 return;
@@ -1193,5 +1242,168 @@ mod passkey {
             thread::sleep(Duration::from_millis(10));
         }
         panic!("the key was not cancelled");
+    }
+
+    #[test]
+    fn a_shim_that_hangs_up_cancels_the_key() {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|s| s.no_touch = true);
+        helper.enrol(&idp, &dir);
+        let locked = helper.locked(&idp, &dir, ON);
+        hang_up_at_the_touch(&locked, &helper, &[&pin(PIN)]);
+    }
+
+    /// A first sign-in at the greeter that sets the password and answers the
+    /// passkey prompt, if one comes, with `typed`.
+    fn sign_in(change: impl FnOnce(&mut State), typed: &str) -> (Vec<String>, Idp, Dir, Helper) {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(change);
+        let greeter = helper.seated(&idp, &dir, ON, AWAY);
+        let (pw, typed) = (password(PW), pin(typed));
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw, &typed]);
+        assert_eq!(verdict, Some(Verdict::Success), "{prompts:?}");
+        assert!(greeter.sessions.user(USER).is_some());
+        (prompts, idp, dir, helper)
+    }
+
+    fn enrolled(dir: &Dir) -> bool {
+        dir.auth().enrolled(dir.uid()).unwrap().passkey
+    }
+
+    #[test]
+    fn a_passkey_enrolled_at_sign_in_unlocks() {
+        let (prompts, idp, dir, helper) = sign_in(|_| {}, PIN);
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+        let asked: serde_json::Value = serde_json::from_str(&prompts[3]).unwrap();
+        let offered = &asked["authSelection"]["mechanisms"]["passkey"];
+        assert_eq!(offered["keyConnected"], true, "{asked}");
+        assert_eq!(offered["pinAttempts"], 8);
+        let text = offered["pinPrompt"].as_str().unwrap();
+        for part in ["PIN", "empty to skip", "touch", "Cancel ends the sign-in"] {
+            assert!(text.contains(part), "{text}");
+        }
+        assert!(enrolled(&dir));
+        let locked = helper.locked(&idp, &dir, ON);
+        let (verdict, _) = talk(&locked, &[&pin(PIN)]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        // A fresh challenge and user handle each time.
+        let (_, _, _, other) = sign_in(|_| {}, PIN);
+        let first = |h: &Helper| {
+            let tried = h.key.state.tried.lock().unwrap()[0];
+            (tried, h.key.state.handles.lock().unwrap()[0].clone())
+        };
+        assert_ne!(first(&helper).0, first(&other).0);
+        assert_ne!(first(&helper).1, first(&other).1);
+    }
+
+    /// No passkey is enrolled, and the helper is not asked.
+    #[test]
+    fn enrolment_leaves_the_helper_alone_unless_everything_holds() {
+        let (pw, empty, typed) = (password(PW), password(""), pin(PIN));
+        // Option off.
+        let (idp_, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|_| {});
+        let greeter = helper.seated(&idp_, &dir, SOFT, AWAY);
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw, &typed]);
+        assert_eq!((verdict, prompts.len()), (Some(Verdict::Success), 3));
+        assert_eq!(helper.key.state.connections.load(Ordering::SeqCst), 0);
+        // No password set.
+        let (idp_, dir) = (idp(), Dir::new());
+        let greeter = helper.seated(&idp_, &dir, ON, AWAY);
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &empty, &typed]);
+        assert_eq!((verdict, prompts.len()), (Some(Verdict::Success), 2));
+        assert_eq!(helper.key.state.connections.load(Ordering::SeqCst), 0);
+        // Lock screen.
+        let (idp_, dir) = (idp(), Dir::new());
+        let locked = helper.locked(&idp_, &dir, ON);
+        let (verdict, prompts) = talk(&locked, &[PICK_EIDP, &pw, &pw, &typed]);
+        assert_eq!((verdict, prompts.len()), (Some(Verdict::Success), 1));
+        assert_eq!(helper.key.state.connections.load(Ordering::SeqCst), 0);
+        // Already enrolled.
+        let (idp_, dir) = (idp(), Dir::new());
+        helper.enrol(&idp_, &dir);
+        let greeter = helper.seated(&idp_, &dir, ON, AWAY);
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &typed]);
+        assert_eq!((verdict, prompts.len()), (Some(Verdict::Success), 1));
+        assert_eq!(helper.key.state.connections.load(Ordering::SeqCst), 0);
+    }
+
+    /// A password that was already there is enough.
+    #[test]
+    fn a_passkey_is_enrolled_at_a_later_sign_in() {
+        let (idp, dir) = (idp(), Dir::new());
+        enrol(&idp, &dir);
+        let helper = Helper::new(|_| {});
+        let greeter = helper.seated(&idp, &dir, ON, AWAY);
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pin(PIN)]);
+        assert_eq!((verdict, prompts.len()), (Some(Verdict::Success), 2));
+        assert!(enrolled(&dir));
+    }
+
+    #[test]
+    fn a_key_that_the_probe_refuses_gets_a_message_and_no_prompt() {
+        type Change = fn(&mut State);
+        let cases: [(Change, &str); 4] = [
+            (|s| s.retries = (3, 3), "too few PIN attempts"),
+            (|s| s.retries = (0, 0), "blocked"),
+            (|s| s.keys = 2, "more than one"),
+            (|s| s.no_pin = true, "has no PIN"),
+        ];
+        for (change, text) in cases {
+            let (prompts, _, dir, helper) = sign_in(change, PIN);
+            assert_eq!(prompts.len(), 4, "{prompts:?}");
+            assert!(prompts[3].starts_with("info: "), "{}", prompts[3]);
+            assert!(prompts[3].contains(text), "{}", prompts[3]);
+            assert_eq!(helper.tried(), 0);
+            assert!(!enrolled(&dir));
+        }
+        // No key: nothing to say.
+        let (prompts, _, dir, _) = sign_in(|s| s.keys = 0, PIN);
+        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        assert!(!enrolled(&dir));
+    }
+
+    #[test]
+    fn a_floor_found_at_enrolment_after_the_pin_was_typed_tries_nothing() {
+        let (prompts, _, dir, helper) = sign_in(|s| s.retries = (8, 3), PIN);
+        assert_eq!(prompts.len(), 5, "{prompts:?}");
+        assert!(
+            prompts[4].contains("too few PIN attempts"),
+            "{}",
+            prompts[4]
+        );
+        assert_eq!(helper.tried(), 0);
+        assert!(!enrolled(&dir));
+    }
+
+    #[test]
+    fn a_failed_enrolment_still_logs_in() {
+        // Skipped: nothing is said, and the key is not asked.
+        let (prompts, _, dir, helper) = sign_in(|_| {}, "");
+        assert_eq!((prompts.len(), helper.tried()), (4, 0), "{prompts:?}");
+        assert!(!enrolled(&dir));
+
+        type Change = fn(&mut State);
+        let cases: [(Change, &str); 2] = [(|_| {}, "9999"), (|s| s.unverified = true, PIN)];
+        for (change, typed) in cases {
+            let (prompts, _, dir, helper) = sign_in(change, typed);
+            assert_eq!(prompts.len(), 5, "{prompts:?}");
+            assert_eq!(prompts[4], "info: No passkey was set up.");
+            // A wrong PIN is not asked for again.
+            assert_eq!(helper.tried(), 1);
+            assert!(!enrolled(&dir));
+        }
+    }
+
+    #[test]
+    fn a_shim_that_hangs_up_at_enrolment_cancels_the_key() {
+        let (idp, dir) = (idp(), Dir::new());
+        let helper = Helper::new(|s| s.no_touch = true);
+        let greeter = helper.seated(&idp, &dir, ON, AWAY);
+        let pw = password(PW);
+        hang_up_at_the_touch(&greeter, &helper, &[PICK_EIDP, &pw, &pw, &pin(PIN)]);
+        assert_eq!(greeter.sessions.user(USER), None);
+        assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
+        assert!(!enrolled(&dir));
     }
 }

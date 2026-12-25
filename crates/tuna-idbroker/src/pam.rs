@@ -45,6 +45,47 @@ const ATTEMPTS: usize = 3;
 /// What is said when the key refuses until it is reinserted.
 const REPLUG_MESSAGE: &str = "Remove the security key and insert it again, or use your password.";
 
+/// The question of the `passkey` prompt at enrolment. Cancel ends the whole
+/// transaction, so it says so.
+const PASSKEY_ENROL_PROMPT: &str = "To unlock with your security key too, enter its PIN, \
+then touch it (empty to skip). Cancel ends the sign-in.";
+
+/// What is said after any other failure to enrol a passkey.
+const NO_PASSKEY: &str = "No passkey was set up.";
+
+/// Why no passkey was set up, where the person can do something about it.
+/// `None`: there is nothing to tell them beyond [`NO_PASSKEY`].
+fn passkey_refusal(failure: KeyFailure) -> Option<&'static str> {
+    Some(match failure {
+        KeyFailure::NoPin => {
+            "No passkey was set up: the security key has no PIN. Set one, for example in your \
+             browser's security key settings, then sign in again."
+        }
+        KeyFailure::PinFloor => {
+            "No passkey was set up: the security key has too few PIN attempts left. To restore \
+             them after signing in, enter the key's PIN in another program that checks it, such \
+             as your browser's security key settings."
+        }
+        KeyFailure::Blocked => {
+            "No passkey was set up: the security key is blocked. Only a reset recovers it, which \
+             erases its passkeys."
+        }
+        KeyFailure::MultipleKeys => {
+            "No passkey was set up: more than one security key is connected."
+        }
+        KeyFailure::ReplugNeeded => {
+            "No passkey was set up. After signing in has finished, remove the security key and \
+             insert it again."
+        }
+        KeyFailure::NoKey
+        | KeyFailure::WrongPin
+        | KeyFailure::TouchTimeout
+        | KeyFailure::Busy
+        | KeyFailure::Cancelled
+        | KeyFailure::Other => return None,
+    })
+}
+
 /// Only root may speak to the PAM socket. The socket's mode already says
 /// so; this is the second check, on the connected peer's credentials.
 pub fn peer_allowed(uid: u32) -> bool {
@@ -350,7 +391,7 @@ pub struct Broker {
     /// Tells an unlock from a login, for providers with `hsm_type`.
     pub logind: Box<dyn Logind + Send + Sync>,
     /// The security-key helper's socket, for providers with
-    /// `offline_passkey`.
+    /// `offline_passkey`: enrolment and unlock.
     pub idfido_socket: PathBuf,
 }
 
@@ -713,12 +754,14 @@ impl Broker {
     }
 
     /// After an online login: note it, and offer to set a local password if
-    /// there is none, then, with `tpm`, a PIN if there is none. Nothing here
-    /// fails the login, except a shim that is gone.
+    /// there is none, then, with `tpm`, a PIN if there is none, then, with
+    /// `offline_passkey` at the greeter, a passkey if there is none. Nothing
+    /// here fails the login, except a shim that is gone.
     fn enrol(
         &self,
         offline: &Offline,
         provider: &Provider,
+        begin: &Begin,
         who: &Identity,
         conv: &mut Conversation<'_>,
     ) -> io::Result<()> {
@@ -756,7 +799,134 @@ impl Broker {
                 auth.enroll_pin(uid, pin).map_err(|e| failed(&e)).is_ok()
             })?;
         }
+        // Last, as Cancel or a replugged key ends the login from here on.
+        if password
+            && !enrolled.passkey
+            && provider.offline_passkey
+            && begin.service == SWITCHABLE_SERVICE
+        {
+            self.enrol_passkey(offline, provider, uid, conv)?;
+        }
         Ok(())
+    }
+
+    /// Offer to enrol the connected security key, if it may be tried. Fails
+    /// only when the shim is gone.
+    fn enrol_passkey(
+        &self,
+        offline: &Offline,
+        provider: &Provider,
+        uid: u32,
+        conv: &mut Conversation<'_>,
+    ) -> io::Result<()> {
+        let warn = |what: &dyn fmt::Display| {
+            log::warn(&format!(
+                "provider {}: passkey enrolment: {what}",
+                provider.id
+            ));
+        };
+        let call = |request: &Request, wait, conv: &mut Conversation<'_>| {
+            idfido::call(&self.idfido_socket, request, wait, &mut || {
+                conv.idle(Duration::ZERO)
+            })
+        };
+        let probe = Request::Probe {
+            credential_id: None,
+        };
+        let refused = match call(&probe, idfido::PROBE_WAIT, conv) {
+            Ok(KeyReply::Probed { pin_retries }) => match pin_retries {
+                0 => Err(KeyFailure::Blocked),
+                n if n < MIN_PIN_RETRIES => Err(KeyFailure::PinFloor),
+                n => Ok(n),
+            },
+            Ok(KeyReply::Failed(failure)) => Err(failure),
+            Ok(KeyReply::Made { .. } | KeyReply::Assertion(_)) => {
+                warn(&"unexpected reply to the probe");
+                return Ok(());
+            }
+            Err(CallError::Shim(e)) => return Err(e),
+            Err(CallError::Connect(e) | CallError::Helper(e)) => {
+                warn(&e);
+                return Ok(());
+            }
+        };
+        let pin_attempts = match refused {
+            Ok(n) => u32::from(n),
+            Err(failure) => {
+                warn(&format_args!("{failure:?}"));
+                return match passkey_refusal(failure) {
+                    Some(why) => conv.info(why),
+                    None => Ok(()),
+                };
+            }
+        };
+        let json = build_request(&[Mechanism::Passkey {
+            name: "Passkey".into(),
+            init_instruction: "Insert your security key".into(),
+            key_connected: true,
+            pin_request: true,
+            pin_attempts,
+            pin_prompt: PASSKEY_ENROL_PROMPT.into(),
+            touch_instruction: "Touch the security key".into(),
+            kerberos: false,
+            crypto_challenge: String::new(),
+        }]);
+        let reply = ask_json(conv, json)?;
+        let answer = reply
+            .as_ref()
+            .and_then(|r| std::str::from_utf8(r.expose()).ok())
+            .and_then(|r| parse_reply(r).ok())
+            .filter(|r| r.status == "Ok")
+            .and_then(|r| r.answer);
+        let Some(Answer::Passkey { pin, .. }) = answer else {
+            return conv.info(NO_PASSKEY);
+        };
+        if pin.expose().is_empty() {
+            return Ok(());
+        }
+        let random = SystemRandom::new();
+        let (mut client_data_hash, mut user_handle) = ([0; 32], vec![0; 32]);
+        if random.fill(&mut client_data_hash).is_err() || random.fill(&mut user_handle).is_err() {
+            warn(&"no randomness");
+            return conv.info(NO_PASSKEY);
+        }
+        let request = Request::MakeCredential {
+            pin,
+            user_handle,
+            client_data_hash,
+        };
+        let message = match call(&request, idfido::TOUCH_WAIT, conv) {
+            Ok(KeyReply::Made { authenticator_data }) => {
+                let stored = tuna_auth_passkey::check_enrolment(&authenticator_data)
+                    .map_err(|e| e.to_string())
+                    .and_then(|credential| {
+                        let auth = offline.auth();
+                        auth.enroll_passkey(uid, &credential)
+                            .map_err(|e| e.to_string())
+                    });
+                match stored {
+                    Ok(()) => return Ok(()),
+                    Err(e) => {
+                        warn(&e);
+                        NO_PASSKEY
+                    }
+                }
+            }
+            Ok(KeyReply::Failed(failure)) => {
+                warn(&format_args!("{failure:?}"));
+                passkey_refusal(failure).unwrap_or(NO_PASSKEY)
+            }
+            Ok(KeyReply::Probed { .. } | KeyReply::Assertion(_)) => {
+                warn(&"unexpected reply");
+                NO_PASSKEY
+            }
+            Err(CallError::Shim(e)) => return Err(e),
+            Err(CallError::Connect(e) | CallError::Helper(e)) => {
+                warn(&e);
+                NO_PASSKEY
+            }
+        };
+        conv.info(message)
     }
 
     /// The provider's rules, applied to a verified identity at every login.
@@ -784,7 +954,7 @@ impl Broker {
             .and(self.sessions.as_ref())
             .map(|sessions| sessions.hold(&who.login));
         if let Some(offline) = enrol {
-            self.enrol(offline, provider, who, conv)?;
+            self.enrol(offline, provider, begin, who, conv)?;
             conv.idle(Duration::ZERO)?;
         }
         if let Some(sessions) = &self.sessions {

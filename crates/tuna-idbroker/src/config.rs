@@ -87,7 +87,7 @@ pub struct Provider {
     pub offline_max_days: u32,
     /// `None`: no local password is kept or checked.
     pub hsm_type: Option<HsmType>,
-    /// Whether an enrolled passkey is offered at an unlock.
+    /// Whether a passkey is enrolled at sign-in and offered at an unlock.
     pub offline_passkey: bool,
 }
 
