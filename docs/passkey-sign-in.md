@@ -273,19 +273,18 @@ This changes the broker's authentication path, so it reopens the
    `OfflineAuth` calls. Tests: a version 1 record
    loads with its password and limiter state, and a record without a passkey
    is still written as version 1.
-3. **Partly implemented.** `tuna-idfido`, its units, udev rule and SELinux
-   domain. Done: the units (`dist/systemd/tuna-idfido.socket` and
+3. **Implemented**, unverified with hardware. `tuna-idfido`, its units, udev
+   rule and SELinux domain: the units (`dist/systemd/tuna-idfido.socket` and
    `tuna-idfido@.service`), the udev rule (`dist/udev/71-tuna-idfido.rules`),
-   the protocol, the PIN-attempt rules and lock, the server,
-   tested against a fake key, and the CTAP backend (feature `ctap`), over
-   `ctap-hid-fido2`
+   the domain (`dist/selinux/tuna-auth.cil`), the protocol and a fuzz target
+   for its decoders, the PIN-attempt rules and lock, the server, tested against
+   a fake key, and the CTAP backend (feature `ctap`), over `ctap-hid-fido2`
    ([audit](reviews/2026-12-25-ctap-hid-fido2-3.6.1.md)). Its tests cover what
    needs no key: the requests it builds, the key's status codes, the PIN
    minimum of 4 code points and cancelling. The PIN lock is
-   `/run/tuna-idfido-lock/pin.lock`. Remaining: the SELinux domain, a fuzz
-   target for the decoders (it needs a new entry in the fuzz workflow) and a
-   run against real keys and GDM; the units and the udev rule are unverified
-   with hardware.
+   `/run/tuna-idfido-lock/pin.lock`. Remaining: a run against real keys and
+   GDM. Until then the units, the udev rule and the SELinux domain are
+   unverified.
 4. **Implemented.** Conversation driver, broker enrolment and unlock, tested in
    CI against the helper's server with a fake key. With the floor found by the
    enrolment probe no `passkey` mechanism is sent, with it found after the PIN

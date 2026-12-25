@@ -142,3 +142,77 @@
 ; hsm_type = "tpm": the local password is sealed to the TPM, /dev/tpmrm0. The
 ; unit must allow the device too (tuna-idbroker.service.d/tpm.conf.example).
 (allow tuna_idbroker_t tpm_device_t (chr_file (getattr open read write ioctl)))
+
+; ---- tuna-idfido, the security-key helper (tuna-idfido.socket and
+; tuna-idfido@.service). Type names are those of Fedora's targeted policy. These
+; rules have never run with a real helper or key. None is for a network.
+
+; The socket's directory and the PIN lock's, with the attributes of
+; tuna_auth_runtime_t above. login_pgm gets no rule for either.
+(type tuna_idfido_runtime_t)
+(roletype object_r tuna_idfido_runtime_t)
+(typeattributeset file_type (tuna_idfido_runtime_t))
+(typeattributeset non_security_file_type (tuna_idfido_runtime_t))
+(typeattributeset non_auth_file_type (tuna_idfido_runtime_t))
+(typeattributeset pidfile (tuna_idfido_runtime_t))
+(filecon "/run/tuna-idfido(/.*)?" any (system_u object_r tuna_idfido_runtime_t ((s0) (s0))))
+
+(type tuna_idfido_lock_t)
+(roletype object_r tuna_idfido_lock_t)
+(typeattributeset file_type (tuna_idfido_lock_t))
+(typeattributeset non_security_file_type (tuna_idfido_lock_t))
+(typeattributeset non_auth_file_type (tuna_idfido_lock_t))
+(typeattributeset pidfile (tuna_idfido_lock_t))
+(filecon "/run/tuna-idfido-lock(/.*)?" any (system_u object_r tuna_idfido_lock_t ((s0) (s0))))
+
+(type tuna_idfido_t)
+(roletype system_r tuna_idfido_t)
+(typeattributeset domain (tuna_idfido_t))
+(typeattributeset daemon (tuna_idfido_t))
+
+(type tuna_idfido_exec_t)
+(roletype object_r tuna_idfido_exec_t)
+(typeattributeset file_type (tuna_idfido_exec_t))
+(typeattributeset non_security_file_type (tuna_idfido_exec_t))
+(typeattributeset non_auth_file_type (tuna_idfido_exec_t))
+(typeattributeset exec_type (tuna_idfido_exec_t))
+(filecon "/usr/libexec/tuna-idfido" file (system_u object_r tuna_idfido_exec_t ((s0) (s0))))
+
+; systemd starts it, under NoNewPrivileges and mount options.
+(typetransition init_t tuna_idfido_exec_t process tuna_idfido_t)
+(allow init_t tuna_idfido_exec_t (file (getattr open read execute map ioctl)))
+(allow init_t tuna_idfido_t (process (transition)))
+(allow init_t tuna_idfido_t (process2 (nnp_transition nosuid_transition)))
+(allow tuna_idfido_t tuna_idfido_exec_t (file (entrypoint getattr open read execute map ioctl)))
+
+; Only the broker connects. The helper gets the accepted connection from systemd
+; and creates no socket of its own.
+(allow tuna_idbroker_t tuna_idfido_runtime_t (dir (getattr search)))
+(allow tuna_idbroker_t tuna_idfido_runtime_t (sock_file (getattr write)))
+(allow tuna_idbroker_t tuna_idfido_t (unix_stream_socket (connectto)))
+(allow tuna_idfido_t self (unix_stream_socket (getattr getopt setopt read write shutdown)))
+
+; RuntimeDirectory=tuna-idfido-lock: systemd creates it, gives it to the helper's
+; user and mounts it into the unit's namespace. The helper creates and locks
+; pin.lock in it.
+(allow init_t tuna_idfido_lock_t (dir (getattr setattr search open read write add_name remove_name create relabelfrom relabelto mounton)))
+(allow init_t tuna_idfido_lock_t (file (getattr setattr relabelfrom relabelto)))
+(allow tuna_idfido_t var_run_t (dir (getattr search)))
+(allow tuna_idfido_t tuna_idfido_lock_t (dir (getattr search open write add_name)))
+(allow tuna_idfido_t tuna_idfido_lock_t (file (create getattr open write lock)))
+
+; The security key. Fedora gives /dev/hidraw* the type of other raw USB devices,
+; usb_device_t: SELinux cannot tell a FIDO token from a keyboard. The udev rule
+; (dist/udev) does that.
+(allow tuna_idfido_t device_t (dir (getattr search open read)))
+(allow tuna_idfido_t usb_device_t (chr_file (getattr open read write ioctl)))
+
+; libudev lists the hidraw devices from sysfs and the udev database.
+(allow tuna_idfido_t sysfs_t (dir (getattr search open read)))
+(allow tuna_idfido_t sysfs_t (file (getattr open read)))
+(allow tuna_idfido_t sysfs_t (lnk_file (getattr read)))
+(allow tuna_idfido_t udev_var_run_t (dir (getattr search open read)))
+(allow tuna_idfido_t udev_var_run_t (file (getattr open read)))
+
+; --peer-user: the broker's UID, from /etc/passwd or /usr/lib/passwd.
+(allow tuna_idfido_t passwd_file_t (file (getattr open read)))

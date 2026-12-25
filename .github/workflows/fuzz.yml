@@ -32,6 +32,7 @@ jobs:
           - decode_broker
           - decode_client
           - frame_stream
+          - idfido_protocol
           - idtoken_split
           - passkey_parse
           - userdb_serve
