@@ -32,9 +32,15 @@ esac
 
 phase "install QEMU"
 # The virtio GPU is a device module, which qemu-system-x86-core does not need.
-timeout -k 10 180 dnf -y --setopt=install_weak_deps=False install qemu-system-x86-core qemu-device-display-virtio-gpu-pci \
-  qemu-img xorriso iproute >/tmp/dnf.log 2>&1 ||
-  { cat /tmp/dnf.log; die "cannot install QEMU (or not within 180 s)"; }
+# A mirror that has not caught up yet serves metadata that fails its checksum, so
+# try again, within the same time limit, with metadata asked for anew.
+# shellcheck disable=SC2016 # for the inner shell to expand
+timeout -k 10 180 bash -c 'for try in 1 2 3; do
+    [ "$try" = 1 ] || sleep 15
+    dnf -y --refresh --setopt=install_weak_deps=False install "$@" && exit 0
+  done
+  exit 1' _ qemu-system-x86-core qemu-device-display-virtio-gpu-pci qemu-img xorriso iproute \
+  >/tmp/dnf.log 2>&1 || { cat /tmp/dnf.log; die "cannot install QEMU (or not within 180 s)"; }
 # This container's address, which the server sees as the guest's: see the guest's
 # script.
 CLIENT_IP=$(ip -4 -o route get "$SERVER_IP" | sed -nE 's/.* src ([0-9.]+).*/\1/p')
