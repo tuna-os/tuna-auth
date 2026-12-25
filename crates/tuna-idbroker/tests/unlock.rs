@@ -4,7 +4,7 @@
 
 use std::fs;
 use std::io::{Read, Write};
-use std::net::{TcpListener, TcpStream};
+use std::net::{Shutdown, TcpListener, TcpStream};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -50,8 +50,13 @@ fn b64(bytes: &[u8]) -> String {
     out
 }
 
-/// The provider. Refresh grants fail once `disabled` is set.
+/// The provider. Refresh grants fail once `disabled` is set. `denied` answers
+/// the device grant with `access_denied`, `unverified` leaves the email
+/// unverified, and a stream in `hang_up` is shut down at the token request.
 struct Idp {
+    denied: Arc<AtomicBool>,
+    unverified: Arc<AtomicBool>,
+    hang_up: Arc<Mutex<Option<UnixStream>>>,
     base: String,
     requests: Arc<Mutex<Vec<String>>>,
     disabled: Arc<AtomicBool>,
@@ -85,6 +90,10 @@ fn idp() -> Idp {
     let requests = Arc::new(Mutex::new(Vec::new()));
     let disabled = Arc::new(AtomicBool::new(false));
     let (b, seen, off) = (base.clone(), requests.clone(), disabled.clone());
+    let denied = Arc::new(AtomicBool::new(false));
+    let unverified = Arc::new(AtomicBool::new(false));
+    let hang_up = Arc::new(Mutex::new(None::<UnixStream>));
+    let (deny, unverify, hang) = (denied.clone(), unverified.clone(), hang_up.clone());
     let der = Ed25519KeyPair::generate_pkcs8(&SystemRandom::new()).unwrap();
     let key = Ed25519KeyPair::from_pkcs8(der.as_ref()).unwrap();
     thread::spawn(move || {
@@ -100,11 +109,17 @@ fn idp() -> Idp {
                     "expires_in": 300, "interval": 1});
                 (200, body)
             } else if request.starts_with("POST /token ") {
-                if off.load(Ordering::SeqCst) {
+                if let Some(shim) = hang.lock().unwrap().take() {
+                    shim.shutdown(Shutdown::Both).unwrap();
+                }
+                if deny.load(Ordering::SeqCst) {
+                    (400, json!({"error": "access_denied"}))
+                } else if off.load(Ordering::SeqCst) {
                     (400, json!({"error": "invalid_grant"}))
                 } else {
                     let claims = json!({"iss": b, "sub": "u1", "aud": "mine", "iat": now,
-                        "exp": now + 600, "email": USER, "email_verified": true});
+                        "exp": now + 600, "email": USER, 
+                        "email_verified": !unverify.load(Ordering::SeqCst)});
                     let head = b64(br#"{"alg":"EdDSA","kid":"k1"}"#);
                     let signed = format!("{head}.{}", b64(claims.to_string().as_bytes()));
                     let id_token =
@@ -135,6 +150,9 @@ fn idp() -> Idp {
         base,
         requests,
         disabled,
+        denied,
+        unverified,
+        hang_up,
     }
 }
 
@@ -405,6 +423,65 @@ fn a_refused_sign_in_removes_the_record() {
     let (verdict, _) = talk(&greeter, &[PICK_EIDP]);
     assert_eq!(verdict, Some(Verdict::PermDenied));
     assert!(!dir.record().exists());
+}
+
+#[test]
+fn a_refusal_from_the_online_sign_in_removes_the_record() {
+    for refusal in ["access_denied", "unverified email"] {
+        let (idp, dir) = (idp(), Dir::new());
+        enrol(&idp, &dir);
+        let flag = match refusal {
+            "access_denied" => &idp.denied,
+            _ => &idp.unverified,
+        };
+        flag.store(true, Ordering::SeqCst);
+        let greeter = fixture(&idp, &dir, SOFT, AWAY);
+        let (verdict, _) = talk(&greeter, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::PermDenied), "{refusal}");
+        assert!(!dir.record().exists(), "{refusal}");
+    }
+}
+
+#[test]
+fn a_refusal_removes_the_record_although_the_shim_is_gone() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let extra = "allow = [\"user:bob@example.org\"]\nhsm_type = \"soft\"\n";
+    let greeter = fixture(&idp, &dir, extra, AWAY);
+    let (mut a, mut b) = UnixStream::pair().unwrap();
+    *idp.hang_up.lock().unwrap() = Some(b.try_clone().unwrap());
+    thread::scope(|s| {
+        s.spawn(move || {
+            let begin = Begin {
+                op: PamOp::Authenticate,
+                flags: 0,
+                caps: caps::GDM_CUSTOM_JSON,
+                service: "gdm-switchable-auth".into(),
+                user: USER.into(),
+                rhost: String::new(),
+                ruser: String::new(),
+                tty: String::new(),
+            };
+            let begin = ClientMsg::Begin(begin).encode().unwrap();
+            proto::write_frame(&mut b, &begin).unwrap();
+            proto::read_frame(&mut b).unwrap();
+            let reply = ClientMsg::Reply(Reply::Json(Secret::from(PICK_EIDP)));
+            proto::write_frame(&mut b, &reply.encode().unwrap()).unwrap();
+        });
+        let _ = greeter.broker.serve(&mut a);
+    });
+    assert!(idp.hang_up.lock().unwrap().is_none());
+    assert!(!dir.record().exists());
+}
+
+/// The administrator's step for a forgotten password, in
+/// docs/offline-policy.md: no sign-in replaces one.
+#[test]
+fn removing_the_record_lets_a_new_password_be_set() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    fs::remove_file(dir.record()).unwrap();
+    enrol(&idp, &dir);
 }
 
 #[test]

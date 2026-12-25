@@ -154,14 +154,31 @@ stops enrolment until an administrator removes it.
   nobody is stranded.
 - **Keeping it current:** a successful token refresh counts as an online check.
   A refused refresh grant, a removed account, or an online sign-in that the
-  broker answers with `PermDenied` removes that login's local password, also
-  when the person refused approved with another account. An `allow` change
+  broker answers with `PermDenied` removes that login's local password. That
+  covers a login the provider's rules here refuse, an ID token without a
+  verified email, and a device grant answered `access_denied`, also when the
+  person who approved or denied it used another account. An `allow` change
   takes effect on the local password only at the next online sign-in.
 
 Once a password is enrolled, a forgotten password or an expired
 `offline_max_days` cannot be repaired from that lock screen. Refreshes keep the
 record current only while the broker holds the session, which a restart of the
 broker ends.
+
+**No sign-in replaces a forgotten password.** An admitted online sign-in at the
+greeter renews the offline period but keeps the password, so every later lock
+screen still asks for the old one. Choosing a new one is left to a later slice.
+Until then an administrator removes the user's record. The `logins` file lists
+the lowercased login in hex, then the provider and the UID:
+
+```sh
+printf %s 'alice@example.org' | od -An -v -tx1 | tr -d ' \n'; echo
+sudo cat /var/lib/tuna-idbroker/logins
+sudo rm /var/lib/tuna-idbroker/offline/<uid>.offline
+```
+
+With the record gone, the lock screen offers web login again, and the next
+online sign-in at the greeter asks for a new local password.
 
 ## What remains
 

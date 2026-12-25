@@ -321,16 +321,22 @@ impl Broker {
                     Kind::Oidc => &self.oidc,
                     Kind::Matrix => &self.matrix,
                 };
-                Ok(match backend.authenticate(provider, begin, conv)? {
+                let verdict = match backend.authenticate(provider, begin, conv)? {
                     Outcome::Verified(who) => {
-                        // Record nothing for a login that nobody waits for.
-                        conv.idle(Duration::ZERO)?;
                         // Nothing is enrolled from a lock screen.
                         let enrol = offline.filter(|_| !unlock);
                         self.admit(provider, begin, &who, enrol, conv)?
                     }
                     Outcome::Failed(f) => f.into(),
-                })
+                };
+                // A refused online sign-in keeps no local password, whether
+                // the provider refused it or the provider's rules here did.
+                if verdict == Verdict::PermDenied
+                    && let Some(offline) = self.sessions.as_ref().and_then(|s| s.offline(provider))
+                {
+                    offline.invalidate(provider, &begin.user);
+                }
+                Ok(verdict)
             }
             // Until the userdb slice provisions users, nobody is ours yet.
             PamOp::AcctMgmt | PamOp::OpenSession | PamOp::CloseSession | PamOp::SetCred => {
@@ -493,12 +499,10 @@ impl Broker {
         if who.login.to_lowercase() != begin.user.to_lowercase()
             || !provider.allows(&who.login, &who.claims, owner)
         {
-            // A refused login keeps no local password.
-            if let Some(offline) = self.sessions.as_ref().and_then(|s| s.offline(provider)) {
-                offline.invalidate(provider, &begin.user);
-            }
             return Ok(Verdict::PermDenied);
         }
+        // Record nothing for a login that nobody waits for.
+        conv.idle(Duration::ZERO)?;
         let admin = provider.is_admin(&who.login, &who.claims, owner);
         self.admissions.admitted(&who.login, admin);
         if let Some(offline) = enrol {
