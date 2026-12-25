@@ -222,5 +222,5 @@ online sign-in at the greeter asks for a new local password.
   password (the conversation driver checks only the password when both are
   enrolled).
 - Offline login at the greeter when the provider is unreachable.
-- Passkey, which needs its own issue and design
-  ([passkeys.md](passkeys.md)).
+- Passkey: proposed design in [passkey-sign-in.md](passkey-sign-in.md), not
+  implemented.
