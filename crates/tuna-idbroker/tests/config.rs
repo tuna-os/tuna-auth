@@ -263,3 +263,12 @@ fn offline_passkey_is_off_by_default_and_needs_hsm_type() {
     let error = passkey("offline_passkey = true").unwrap_err().to_string();
     assert!(error.contains("offline_passkey needs hsm_type"), "{error}");
 }
+
+#[test]
+fn offline_reset_is_off_by_default_and_needs_hsm_type() {
+    let reset = |lines: &str| hsm(lines).map(|c| c.providers[0].offline_reset);
+    assert_eq!(reset("hsm_type = \"soft\""), Ok(false));
+    assert_eq!(reset("hsm_type = \"soft\"\noffline_reset = true"), Ok(true));
+    let error = reset("offline_reset = true").unwrap_err().to_string();
+    assert!(error.contains("offline_reset needs hsm_type"), "{error}");
+}

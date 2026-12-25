@@ -169,6 +169,16 @@ impl OfflineAuth {
         Ok(self.store.enroll_pin(uid, &self.sealer, pin)?)
     }
 
+    /// [`OfflineStore::replace_password`].
+    pub fn replace_password(&self, uid: u32, password: &[u8]) -> Result<(), OfflineAuthError> {
+        Ok(self.store.replace_password(uid, &self.sealer, password)?)
+    }
+
+    /// [`OfflineStore::replace_pin`].
+    pub fn replace_pin(&self, uid: u32, pin: &[u8]) -> Result<(), OfflineAuthError> {
+        Ok(self.store.replace_pin(uid, &self.sealer, pin)?)
+    }
+
     /// [`OfflineStore::enroll_passkey`].
     pub fn enroll_passkey(
         &self,

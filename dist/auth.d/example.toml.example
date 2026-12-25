@@ -19,3 +19,6 @@ offline_max_days = 30
 # Optional, needs hsm_type: also offer an enrolled security key at an unlock.
 # Nothing enrols one yet.
 # offline_passkey = false
+# Optional, needs hsm_type: after an online sign-in at the greeter, offer to
+# replace a forgotten local password or PIN.
+# offline_reset = false

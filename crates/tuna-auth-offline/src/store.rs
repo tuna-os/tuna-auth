@@ -260,6 +260,28 @@ impl OfflineStore {
         self.enroll(uid, |r| r.enroll_pin(sealer, pin))
     }
 
+    /// [`OfflineRecord::replace_password`] on the stored record, which must
+    /// exist. On an error the stored record is unchanged.
+    pub fn replace_password(
+        &self,
+        uid: u32,
+        sealer: &OfflineSealer,
+        password: &[u8],
+    ) -> Result<(), StoreError> {
+        self.enroll(uid, |r| r.replace_password(sealer, password))
+    }
+
+    /// [`OfflineRecord::replace_pin`] on the stored record, which must exist.
+    /// On an error the stored record is unchanged.
+    pub fn replace_pin(
+        &self,
+        uid: u32,
+        sealer: &OfflineSealer,
+        pin: &[u8],
+    ) -> Result<(), StoreError> {
+        self.enroll(uid, |r| r.replace_pin(sealer, pin))
+    }
+
     /// [`OfflineRecord::enroll_passkey`] on the stored record, which must
     /// exist. On an error the stored record is unchanged.
     pub fn enroll_passkey(

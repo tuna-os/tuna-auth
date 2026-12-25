@@ -522,6 +522,27 @@ impl OfflineRecord {
         Ok(())
     }
 
+    /// [`OfflineRecord::enroll_password`] that also clears the password's
+    /// limiter: the guesses it counted were at the old password. Only for a
+    /// caller that has just verified the person online.
+    pub fn replace_password(
+        &mut self,
+        sealer: &OfflineSealer,
+        password: &[u8],
+    ) -> Result<(), EnrollError> {
+        self.enroll_password(sealer, password)?;
+        self.password_limiter = Limiter::new();
+        Ok(())
+    }
+
+    /// [`OfflineRecord::replace_password`] for the PIN. The TPM's own
+    /// lockout is not touched.
+    pub fn replace_pin(&mut self, sealer: &OfflineSealer, pin: &[u8]) -> Result<(), EnrollError> {
+        self.enroll_pin(sealer, pin)?;
+        self.pin_limiter = Limiter::new();
+        Ok(())
+    }
+
     /// Check the local password: access policy, then the limiter, then unseal
     /// and verify. Store the record afterwards, whatever the outcome.
     pub fn check_password(

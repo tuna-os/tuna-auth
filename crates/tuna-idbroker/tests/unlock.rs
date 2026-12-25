@@ -556,6 +556,76 @@ fn removing_the_record_lets_a_new_password_be_set() {
     enrol(&idp, &dir);
 }
 
+const RESET: &str = "allow = [\"anyone\"]\nhsm_type = \"soft\"\noffline_reset = true\n";
+
+/// A forgotten password, guessed at until the limiter makes the person wait,
+/// is replaced at the greeter, and the new one unlocks at once.
+#[test]
+fn offline_reset_replaces_a_forgotten_password_at_the_greeter() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let locked = fixture(&idp, &dir, RESET, LOCKED);
+    for _ in 0..4 {
+        talk(&locked, &[&password("forgotten")]);
+    }
+    assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::AuthErr));
+
+    let greeter = fixture(&idp, &dir, RESET, AWAY);
+    let new = password("another local pw");
+    let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &new, &new]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[1].contains("empty to keep"), "{}", prompts[1]);
+    assert_eq!(talk(&locked, &[&new]).0, Some(Verdict::Success));
+    assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::AuthErr));
+}
+
+#[test]
+fn offline_reset_keeps_the_password_unless_a_new_one_is_typed_twice() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let greeter = fixture(&idp, &dir, RESET, AWAY);
+    let locked = fixture(&idp, &dir, RESET, LOCKED);
+    let (empty, short) = (password(""), password("short"));
+    let (new, other) = (password("another local pw"), password("a third local pw"));
+    for replies in [
+        vec![PICK_EIDP, &empty],
+        vec![PICK_EIDP, &new, &other],
+        vec![PICK_EIDP, &short, &short, &short],
+        vec![PICK_EIDP, "nonsense"],
+    ] {
+        let (verdict, prompts) = talk(&greeter, &replies);
+        assert_eq!(verdict, Some(Verdict::Success));
+        let kept = replies.last() == Some(&empty.as_str());
+        let told = prompts
+            .iter()
+            .filter(|p| *p == "error: The local password was not changed.");
+        assert_eq!(told.count(), usize::from(!kept), "{prompts:?}");
+        assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::Success));
+    }
+}
+
+/// Nothing is replaced from a lock screen, nor when logind cannot say that
+/// this is not one.
+#[test]
+fn offline_reset_is_offered_only_when_logind_rules_out_a_lock_screen() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let mut f = fixture(&idp, &dir, RESET, LOCKED);
+    let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+    assert_eq!(verdict, Some(Verdict::AuthErr));
+    assert_eq!(prompts.len(), 1);
+    for unknown in [
+        Box::new(Seat(None)) as Box<dyn Logind + Send + Sync>,
+        Box::new(Seated(None)),
+    ] {
+        f.broker.logind = unknown;
+        let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+    }
+}
+
 #[test]
 fn damaged_state_authenticates_nobody() {
     for damaged in ["record", "logins"] {
@@ -801,6 +871,30 @@ mod tpm {
         assert_eq!(verdict, Some(Verdict::Success));
         assert_eq!(prompts.len(), 1);
         assert!(!prompts[0].contains("PIN"), "{}", prompts[0]);
+    }
+
+    #[test]
+    #[ignore = "requires swtpm"]
+    fn offline_reset_replaces_the_password_and_the_pin() {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = tpm_fixture(&idp, &dir, AWAY);
+        let (pw, pin) = (password(PW), password(PIN));
+        talk(&greeter, &[PICK_EIDP, &pw, &pw, &pin, &pin]);
+
+        let offline = Offline::open_with(&dir.0, HsmType::Tpm, Some(&swtpm())).unwrap();
+        let reset = format!("{TPM}offline_reset = true\n");
+        let greeter = fixture_with(&idp, &dir, &reset, AWAY, offline);
+        let (new_pw, new_pin) = (password("another local pw"), password("975310"));
+        let replies = [PICK_EIDP, &new_pw, &new_pw, &new_pin, &new_pin];
+        let (verdict, prompts) = talk(&greeter, &replies);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 5, "{prompts:?}");
+
+        let locked = tpm_fixture(&idp, &dir, LOCKED);
+        assert_eq!(talk(&locked, &[&new_pin]).0, Some(Verdict::Success));
+        assert_eq!(talk(&locked, &[&new_pw]).0, Some(Verdict::Success));
+        assert_eq!(talk(&locked, &[&pin]).0, Some(Verdict::AuthErr));
+        assert_eq!(talk(&locked, &[&pw]).0, Some(Verdict::AuthErr));
     }
 
     fn tpm_record(dir: &Dir) -> PathBuf {
