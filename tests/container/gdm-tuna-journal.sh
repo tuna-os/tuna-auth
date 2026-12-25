@@ -39,31 +39,29 @@ gdm_with_error() { # REASON LOG
   echo "$1${line:+; $line}"
 }
 
-# How far the enrolment of a local password got, from the journal since just
-# before "Done" of the web login: the first answer in it is that one.
-gdm_enrol_stopped_at() { # USER
-  local log asked answered why verdict
+# How far an enrolment got, from the journal since just before "Done" of the web
+# login: the first answer in it is that one. PROMPTS: 2 for a local password, the
+# default, and 4 for a password and a PIN.
+gdm_enrol_stopped_at() { # USER [PROMPTS]
+  local log asked answered why verdict wanted=${2:-2} noun=password
+  local nth=(no first second third fourth)
+  [ "$wanted" = 2 ] || noun=enrolment
   log=$(cat)
   asked=$(grep -c -F -- "$GDM_ASKED" <<<"$log")
   answered=$(grep -c -F -- "$GDM_ANSWERED" <<<"$log")
-  case $asked in
-    0)
-      if grep -q '^GET /jwks 200' <<<"$log"; then
-        why="the broker fetched the provider's keys, but no password prompt was sent"
-      else
-        why="the broker did not fetch the provider's keys, and no password prompt was sent"
-      fi
-      ;;
-    1)
-      if [ "$answered" -lt 2 ]; then why="the first password prompt was sent, and not answered"
-      else why="the first password prompt was answered, and no second one was sent"; fi
-      ;;
-    2)
-      if [ "$answered" -lt 3 ]; then why="the second password prompt was sent, and not answered"
-      else why="both password prompts were answered"; fi
-      ;;
-    *) why="$asked password prompts were sent, not 2" ;;
-  esac
+  if [ "$asked" = 0 ]; then
+    if grep -q '^GET /jwks 200' <<<"$log"; then
+      why="the broker fetched the provider's keys, but no password prompt was sent"
+    else
+      why="the broker did not fetch the provider's keys, and no password prompt was sent"
+    fi
+  elif [ "$asked" -gt "$wanted" ]; then why="$asked $noun prompts were sent, not $wanted"
+  elif [ "$answered" -le "$asked" ]; then why="the ${nth[asked]} $noun prompt was sent, and not answered"
+  elif [ "$asked" -lt "$wanted" ]; then
+    why="the ${nth[asked]} $noun prompt was answered, and no ${nth[asked + 1]} one was sent"
+  elif [ "$wanted" = 2 ]; then why="both password prompts were answered"
+  else why="all $wanted enrolment prompts were answered"
+  fi
   ! verdict=$(gdm_verdict "$1" "$log") || why="$why; $verdict"
   gdm_with_error "$why" "$log"
 }

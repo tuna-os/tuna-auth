@@ -324,34 +324,36 @@ struct Choice {
     fits: fn(&[u8]) -> bool,
 }
 
+// The texts are short because gnome-shell 51 shows a prompt as the placeholder
+// of its entry, and cuts off a longer one.
 const PASSWORD: Choice = Choice {
     name: "Local password",
-    ask: "Set a local password of at least 8 characters to unlock this screen and sign in offline (empty to skip)",
-    refused: "Too short: use at least 8 characters (empty to skip)",
-    again: "Type the new local password again",
+    ask: "New password (empty: skip)",
+    refused: "8+ characters (empty: skip)",
+    again: "Type the new password again",
     none: "No local password was set.",
     fits: |p| std::str::from_utf8(p).is_ok_and(|p| p.chars().count() >= MIN_PASSWORD_CHARS),
 };
 
 const PIN: Choice = Choice {
     name: "PIN",
-    ask: "Set a PIN of 6 or 7 digits to unlock this screen (empty to skip)",
-    refused: "Use 6 or 7 digits (empty to skip)",
+    ask: "6-7 digit PIN (empty: skip)",
+    refused: "6-7 digits (empty: skip)",
     again: "Type the new PIN again",
     none: "No PIN was set.",
     fits: driver::is_pin,
 };
 
 const NEW_PASSWORD: Choice = Choice {
-    ask: "Set a new local password of at least 8 characters (empty to keep the current one)",
-    refused: "Too short: use at least 8 characters (empty to keep the current one)",
+    ask: "New password (empty: keep)",
+    refused: "8+ characters (empty: keep)",
     none: "The local password was not changed.",
     ..PASSWORD
 };
 
 const NEW_PIN: Choice = Choice {
-    ask: "Set a new PIN of 6 or 7 digits (empty to keep the current one)",
-    refused: "Use 6 or 7 digits (empty to keep the current one)",
+    ask: "6-7 digit PIN (empty: keep)",
+    refused: "6-7 digits (empty: keep)",
     none: "The PIN was not changed.",
     ..PIN
 };
@@ -1071,5 +1073,21 @@ impl Broker {
         ));
         proto::write_frame(stream, &BrokerMsg::Verdict(verdict).encode()?)?;
         Ok(verdict)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    /// gnome-shell 51 shows a prompt as the placeholder of its entry, and
+    /// cuts off what does not fit: "Set a local password of at …".
+    #[test]
+    fn enrolment_prompts_fit_gnome_shells_entry() {
+        for choice in [PASSWORD, PIN, NEW_PASSWORD, NEW_PIN] {
+            for text in [choice.ask, choice.refused, choice.again] {
+                assert!(text.chars().count() <= 28, "{text:?}");
+            }
+        }
     }
 }

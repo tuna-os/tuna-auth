@@ -36,10 +36,20 @@ in `sssd` unless `with-switchable-auth` is selected. The greeter then uses
 using this dconf override, the `pam_tuna` lines in `switchable-auth`, a mock
 provider, and a local account created beforehand with a UID in the broker's
 range. That account is required because the broker provisions no users yet.
-The test also has steps for a local password (`hsm_type = "soft"`): set it at a
-second sign-in, lock the session and unlock it. No run has passed them yet, so
-take the password prompts, like the PIN prompts, as not tested
-([#124](https://github.com/tuna-os/tuna-auth/issues/124)).
+The test's steps for a local password (`hsm_type = "soft"`) pass
+([run 51838535437](https://github.com/tuna-os/tuna-auth/actions/runs/51838535437)):
+it is set at a second sign-in, the session is locked, and the lock screen is
+unlocked with it. Steps for a PIN (`hsm_type = "tpm"`, with a software TPM) set
+a password and a PIN at a third sign-in and unlock with the PIN. They were added
+after that run, so take the PIN prompts as not tested until the test has passed
+with them ([#124](https://github.com/tuna-os/tuna-auth/issues/124)).
+
+gnome-shell shows a prompt as the placeholder of its entry, and cuts off what
+does not fit. The screenshots of that run show this for the enrolment prompts
+("Set a local password of at …"), which hid the length rule and that an empty
+answer skips. The broker's prompts for a new password or PIN are now at most 28
+characters. The security key prompt at enrolment is still longer, and no test
+has drawn it.
 
 Known mismatch, from reading the source of gnome-shell 51.2 and its `gnome-51`
 branch (51.0 and 51.1 do not have it): `_onAskQuestion()` in
