@@ -8,11 +8,14 @@
 # broker provisions none yet.
 # Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
 # result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
+# It does not pass yet (#124): GDM runs gdm-password for the typed name.
 set -uo pipefail
 LIMIT=$3
 USER_NAME=alice@example.org
 RUN=/run/tunatest
 RESULTS=$RUN/results
+# shellcheck source=tests/container/gdm-tuna-journal.sh
+. "$(dirname "$0")/gdm-tuna-journal.sh"
 
 if [ "$LIMIT" != checks ]; then
   exec </dev/null >/dev/ttyS1 2>&1
@@ -27,9 +30,13 @@ if [ "$LIMIT" != checks ]; then
     echo "--- mock provider journal"; timeout 10 journalctl -b -u mock-oidc.service --no-pager -o cat | tail -n 30
     echo "--- GDM and greeter journal"; timeout 10 journalctl -b --no-pager -o short-monotonic | grep -iE 'gdm|pam|gnome-shell' | tail -n 150
     # gdm-tuna.sh makes an annotation of these: what says where a sign-in stopped.
-    echo "--- GDM highlights"; timeout 10 journalctl -b --no-pager -o cat |
-      grep -E 'GdmSessionWorker: (initializing PAM|found PAM service|PAM service|authenticat)|pam_tuna|PAM (unable|adding faulty)|pam_[a-z_]+\(gdm-|JS ERROR|-CRITICAL' |
-      tail -n 30
+    echo "--- GDM highlights"
+    rpm -q gdm gnome-shell
+    # The settings as the greeter's dconf profile resolves them.
+    for key in enable-switchable-authentication disable-user-list; do
+      echo "$key=$(DCONF_PROFILE=gdm timeout 10 gsettings get org.gnome.login-screen "$key" 2>&1)"
+    done
+    timeout 10 journalctl -b --no-pager -o cat | gdm_highlights
   fi
   echo "--- SELinux: $(getenforce); all AVC denials since boot"
   timeout 20 ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot -i 2>&1
@@ -72,8 +79,10 @@ domains = ["example.org"]
 allow = ["domain:example.org"]
 TOML
 # What gdm-switchable-auth includes: authselect's file, replaced for this test by
-# the stack of dist/pam.d/tuna-only.example. With `debug`, the module logs what it
-# returns, which says after a failure whether PAM got to it.
+# the lines of dist/pam.d/tuna-only.example, except that the session ends with
+# system-auth's stack and not pam_unix alone, so that a desktop gets what it needs
+# (pam_systemd), and that passwords change as system-auth has it. With `debug`,
+# the module logs what it returns, which says after a failure whether PAM got to it.
 rm -f /etc/pam.d/switchable-auth
 cat >/etc/pam.d/switchable-auth <<'PAM'
 auth     [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so debug
@@ -82,6 +91,7 @@ auth     required   pam_deny.so
 account  [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so
 account  required   pam_unix.so
 password include    system-auth
+session  [success=ok user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=bad] pam_tuna.so debug
 session  include    system-auth
 PAM
 # The first UID of the broker's range: pam_tuna takes a Success for no account
@@ -146,15 +156,7 @@ sleep 10
 shot greeter
 # How far GDM got with the typed name, for a failed check.
 stopped_at() {
-  local line
-  if wait_seen 0 'PAM service gdm-switchable-auth was not found'; then
-    echo "GDM does not find the PAM service gdm-switchable-auth"
-  elif line=$(journalctl -b --after-cursor="$cursor" --no-pager -o cat |
-    grep -E 'initializing PAM; service=gdm-switchable-auth' | tail -n 1) && [ -n "$line" ]; then
-    echo "no device authorization, though GDM ran PAM: ${line#*initializing PAM; }"
-  else
-    echo "GDM started no gdm-switchable-auth conversation: the greeter did not take the name"
-  fi
+  journalctl -b --after-cursor="$cursor" --no-pager -o cat | gdm_stopped_at "$USER_NAME"
 }
 
 phase "web login"

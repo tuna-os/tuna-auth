@@ -1,6 +1,6 @@
 #!/usr/bin/bash
 # Stock GDM and gnome-shell 51 against tuna-idbroker, in a Fedora VM with a mock
-# OpenID Connect provider: see gdm-tuna-guest.sh. Needs a /dev/kvm that this
+# OpenID Connect provider: see gdm-tuna-guest.sh. It does not pass yet (#124). Needs a /dev/kvm that this
 # user can read and write, and podman or docker.
 #
 #   tests/container/gdm-tuna.sh [TARGET_DIR]
@@ -30,7 +30,7 @@ trap 'exit 143' TERM
 cp "$TARGET/debug/libpam_tuna.so" "$work/pam_tuna.so"
 cp -r dist "$work/dist"
 cp "$TARGET/debug/tuna-idbroker" tests/container/sssd-vm.sh tests/container/gdm-tuna-guest.sh \
-  tests/container/gdm-keyboard.py tests/container/mock-oidc.py "$work/"
+  tests/container/gdm-tuna-journal.sh tests/container/gdm-keyboard.py tests/container/mock-oidc.py "$work/"
 mkdir -p "$OUT"
 OUT=$(cd "$OUT" && pwd)
 
@@ -46,7 +46,8 @@ section() { # HEADING_PATTERN: its lines in the guest's output
 if [ "$rc" -ne 0 ]; then
   vm_summary "$work/client.log" "$work" || true
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
-    vm_annotate "GDM journal highlights" "$(section 'GDM highlights$' | tail -n 30 | cut -c1-130)"
+    # From the start: the versions, the settings and the first attempt.
+    vm_annotate "GDM journal highlights" "$(section 'GDM highlights$' | head -n 30 | cut -c1-130)"
     vm_annotate "GDM SELinux denials" "$(section 'SELinux: ' | grep -E '(avc: |^type=SELINUX_ERR )' |
       tail -n 10 | sed -E 's/^type=[A-Z_]+ msg=audit\(.*\) *: *(avc:)/\1/' | cut -c1-400)"
   fi

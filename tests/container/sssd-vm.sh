@@ -32,7 +32,7 @@ case $DIRECTORY in
   ad) DOMAIN=ad.tunatest.lan SECRETS=(admin.pw aduser.pw) FILES=() ;;
   # sssd-ipa.sh has enrolled the host on the server already.
   ipa) DOMAIN=ipa.tunatest.lan SECRETS=(ipauser.pw ipadenied.pw client.keytab) FILES=(ca.crt) ;;
-  tuna) DOMAIN=example.org SECRETS=() FILES=(mock-oidc.py)
+  tuna) DOMAIN=example.org SECRETS=() FILES=(mock-oidc.py gdm-tuna-journal.sh)
     GUEST_SCRIPT=gdm-tuna-guest.sh BUILT=(pam_tuna.so tuna-idbroker gdm-keyboard.py) ;;
   *) die "the directory is 'ad', 'ipa' or 'tuna', not '$DIRECTORY'" ;;
 esac
