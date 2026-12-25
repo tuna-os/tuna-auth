@@ -1,4 +1,5 @@
-//! Offline verifier for the local password and PIN lock-screen factors.
+//! Offline verifier for the local password and PIN lock-screen factors, and
+//! the stored passkey.
 //!
 //! Core policy and verifier logic is pure: no sockets, no file I/O, and no
 //! clock reads (the caller passes `now`). Only [`OfflineStore`] touches files.
@@ -7,8 +8,8 @@
 //! [`Verifier::to_bytes`] returns. Guesses go through [`attempt`], which asks
 //! the [`tuna_auth_lockout::Limiter`] before it spends an Argon2id hash.
 //! [`OfflineRecord`] joins these into the per-user state the broker stores,
-//! with enrolment and the password and PIN checks, and [`OfflineStore`] keeps
-//! it on disk. [`OfflineAuth`] pairs that store with the configured sealer; it
+//! with enrolment and the password, PIN and passkey checks, and
+//! [`OfflineStore`] keeps it on disk. Nothing offers a passkey yet. [`OfflineAuth`] pairs that store with the configured sealer; it
 //! is what the broker calls.
 //!
 //! Blob layout: `[version: u8][factor: u8][PHC string, UTF-8]`. Only
@@ -80,7 +81,12 @@ impl fmt::Display for SealError {
 
 impl std::error::Error for SealError {}
 
+mod passkey;
+pub use passkey::{PasskeyAttempt, PasskeyOutcome};
 mod record;
+#[cfg(test)]
+#[allow(clippy::unwrap_used)]
+mod test_key;
 pub use record::{
     CheckOutcome, EnrollError, HsmType, OfflineRecord, OfflineSealer, RecordError, SealerError,
 };

@@ -16,10 +16,14 @@ use std::os::unix::fs::{MetadataExt, OpenOptionsExt};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 
+use tuna_auth_passkey::Credential;
 use zeroize::Zeroizing;
 
 use crate::record::MAX_RECORD;
-use crate::{CheckOutcome, EnrollError, OfflineRecord, OfflineSealer, ProviderStatus, RecordError};
+use crate::{
+    CheckOutcome, EnrollError, OfflineRecord, OfflineSealer, PasskeyAttempt, PasskeyOutcome,
+    ProviderStatus, RecordError,
+};
 
 const LOCK_FILE: &str = "store.lock";
 /// One fixed name is enough under the lock, and a stale one is replaced.
@@ -80,13 +84,15 @@ impl From<io::Error> for StoreError {
     }
 }
 
-/// Which factors a user's record holds. No record means neither.
+/// Which factors a user's record holds. No record means none.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct Enrolled {
     /// A local password.
     pub password: bool,
     /// A PIN.
     pub pin: bool,
+    /// A passkey.
+    pub passkey: bool,
 }
 
 /// Where a test makes [`OfflineStore::write`] fail.
@@ -133,6 +139,7 @@ impl OfflineStore {
         Ok(Enrolled {
             password: record.as_ref().is_some_and(OfflineRecord::has_password),
             pin: record.as_ref().is_some_and(OfflineRecord::has_pin),
+            passkey: record.as_ref().is_some_and(OfflineRecord::has_passkey),
         })
     }
 
@@ -173,6 +180,48 @@ impl OfflineStore {
         })
     }
 
+    /// [`OfflineRecord::passkey_credential_id`] on the stored record, with
+    /// the guarantees of [`OfflineStore::check_password`].
+    pub fn passkey_credential_id(
+        &self,
+        uid: u32,
+        sealer: &OfflineSealer,
+        provider: ProviderStatus,
+        offline_max_days: u32,
+        now: SystemTime,
+    ) -> Result<Vec<u8>, CheckOutcome> {
+        let asked = self.update(uid, |r| {
+            r.passkey_credential_id(sealer, provider, offline_max_days, now)
+        });
+        match asked {
+            Ok(Some(answer)) => answer,
+            Ok(None) => Err(CheckOutcome::NotEnrolled),
+            Err(_) => Err(CheckOutcome::Unavailable),
+        }
+    }
+
+    /// [`OfflineRecord::check_passkey`] on the stored record, with the
+    /// guarantees of [`OfflineStore::check_password`]: the new counter is on
+    /// disk before a success is returned.
+    pub fn check_passkey(
+        &self,
+        uid: u32,
+        sealer: &OfflineSealer,
+        attempt: PasskeyAttempt<'_>,
+        provider: ProviderStatus,
+        offline_max_days: u32,
+        now: SystemTime,
+    ) -> PasskeyOutcome {
+        let checked = self.update(uid, |r| {
+            r.check_passkey(sealer, attempt, provider, offline_max_days, now)
+        });
+        match checked {
+            Ok(Some(outcome)) => outcome,
+            Ok(None) => PasskeyOutcome::Checked(CheckOutcome::NotEnrolled),
+            Err(_) => PasskeyOutcome::Checked(CheckOutcome::Unavailable),
+        }
+    }
+
     /// Note a successful online login at `now`. Creates the record if there
     /// is none, and otherwise keeps its factors and limiters. A record whose
     /// contents are damaged is replaced by one without factors.
@@ -211,6 +260,17 @@ impl OfflineStore {
         self.enroll(uid, |r| r.enroll_pin(sealer, pin))
     }
 
+    /// [`OfflineRecord::enroll_passkey`] on the stored record, which must
+    /// exist. On an error the stored record is unchanged.
+    pub fn enroll_passkey(
+        &self,
+        uid: u32,
+        sealer: &OfflineSealer,
+        credential: &Credential,
+    ) -> Result<(), StoreError> {
+        self.enroll(uid, |r| r.enroll_passkey(sealer, credential))
+    }
+
     /// Delete the user's record. Having none is a success.
     pub fn invalidate(&self, uid: u32) -> Result<(), StoreError> {
         let _lock = self.lock()?;
@@ -243,18 +303,28 @@ impl OfflineStore {
         uid: u32,
         check: impl FnOnce(&mut OfflineRecord) -> CheckOutcome,
     ) -> CheckOutcome {
-        let stored = || {
-            let _lock = self.lock()?;
-            let Some(mut record) = self.load(uid)? else {
-                return Ok(CheckOutcome::NotEnrolled);
-            };
-            let outcome = check(&mut record);
-            // Even if nothing changed: skipping the write would let a full
-            // disk tell a right guess (often no change) from a wrong one.
-            self.write(&record_name(uid), &record.to_bytes())?;
-            Ok::<_, StoreError>(outcome)
+        match self.update(uid, check) {
+            Ok(outcome) => outcome.unwrap_or(CheckOutcome::NotEnrolled),
+            Err(_) => CheckOutcome::Unavailable,
+        }
+    }
+
+    /// Load, change and store the record under the lock. `None` if there is
+    /// no record.
+    fn update<T>(
+        &self,
+        uid: u32,
+        change: impl FnOnce(&mut OfflineRecord) -> T,
+    ) -> Result<Option<T>, StoreError> {
+        let _lock = self.lock()?;
+        let Some(mut record) = self.load(uid)? else {
+            return Ok(None);
         };
-        stored().unwrap_or(CheckOutcome::Unavailable)
+        let result = change(&mut record);
+        // Even if nothing changed: skipping the write would let a full disk
+        // tell a right guess (often no change) from a wrong one.
+        self.write(&record_name(uid), &record.to_bytes())?;
+        Ok(Some(result))
     }
 
     fn enroll(
@@ -413,7 +483,8 @@ mod tests {
     use std::time::{Duration, UNIX_EPOCH};
 
     use super::*;
-    use crate::{Floor, HsmType, Params};
+    use crate::test_key::{CHALLENGE, Signed, TestKey};
+    use crate::{Floor, HsmType, Params, PasskeyAttempt, PasskeyOutcome};
 
     const UID: u32 = 60_001;
     const DAY: Duration = Duration::from_secs(86_400);
@@ -802,5 +873,161 @@ mod tests {
             dir.store().load_or_create_soft_key(),
             Err(StoreError::UnsafeFile)
         );
+    }
+
+    const OK: PasskeyOutcome = PasskeyOutcome::Checked(CheckOutcome::Success);
+    const WRONG: PasskeyOutcome = PasskeyOutcome::Checked(CheckOutcome::WrongSecret);
+
+    fn passkey_enrolled(dir: &TestDir, key: &TestKey) -> OfflineStore {
+        let store = dir.enrolled();
+        store
+            .enroll_passkey(UID, &soft(), &key.credential(5))
+            .unwrap();
+        store
+    }
+
+    fn assert_at(
+        store: &OfflineStore,
+        challenge: &[u8; 32],
+        signed: &Signed,
+        now: SystemTime,
+    ) -> PasskeyOutcome {
+        let attempt = PasskeyAttempt::Assertion {
+            challenge,
+            assertion: signed.assertion(),
+        };
+        store.check_passkey(UID, &soft(), attempt, ProviderStatus::Unreachable, 14, now)
+    }
+
+    fn request_at(
+        store: &OfflineStore,
+        provider: ProviderStatus,
+        now: SystemTime,
+    ) -> Result<Vec<u8>, CheckOutcome> {
+        store.passkey_credential_id(UID, &soft(), provider, 14, now)
+    }
+
+    #[test]
+    fn assertion_advances_the_counter_and_cannot_be_replayed() {
+        let dir = TestDir::new();
+        let key = TestKey::new();
+        passkey_enrolled(&dir, &key);
+        let signed = key.sign(&CHALLENGE, 6);
+        assert_eq!(assert_at(&dir.store(), &CHALLENGE, &signed, t0()), OK);
+        assert_eq!(
+            assert_at(&dir.store(), &CHALLENGE, &signed, t0()),
+            PasskeyOutcome::PossibleClone
+        );
+        let record = dir.store().load(UID).unwrap().unwrap();
+        assert_eq!(record.passkey_counter(), Some(6));
+        // The clone counted on the passkey's limiter only, until a success.
+        assert_eq!(record.passkey_failures(), Some(1));
+        let next = key.sign(&CHALLENGE, 7);
+        assert_eq!(assert_at(&dir.store(), &CHALLENGE, &next, t0()), OK);
+        let record = dir.store().load(UID).unwrap().unwrap();
+        assert_eq!(record.passkey_failures(), Some(0));
+    }
+
+    #[test]
+    fn wrong_key_or_challenge_counts_and_leaves_the_counter() {
+        let dir = TestDir::new();
+        let key = TestKey::new();
+        let store = passkey_enrolled(&dir, &key);
+        let other = TestKey::new().sign(&CHALLENGE, 6);
+        assert_eq!(assert_at(&store, &CHALLENGE, &other, t0()), WRONG);
+        let signed = key.sign(&CHALLENGE, 6);
+        assert_eq!(assert_at(&store, &[4; 32], &signed, t0()), WRONG);
+        let record = store.load(UID).unwrap().unwrap();
+        assert_eq!(record.passkey_failures(), Some(2));
+        assert_eq!(record.passkey_counter(), Some(5));
+        assert_eq!(check(&store, b"local pw"), CheckOutcome::Success);
+    }
+
+    #[test]
+    fn repeated_wrong_pins_lock_the_passkey() {
+        let dir = TestDir::new();
+        let key = TestKey::new();
+        let store = passkey_enrolled(&dir, &key);
+        let offline = ProviderStatus::Unreachable;
+        let mut now = t0();
+        for _ in 0..10 {
+            now += Duration::from_secs(100);
+            let wrong = PasskeyAttempt::WrongPin;
+            assert_eq!(
+                store.check_passkey(UID, &soft(), wrong, offline, 14, now),
+                WRONG
+            );
+        }
+        let locked = CheckOutcome::Locked(Some(Duration::from_secs(900)));
+        assert_eq!(request_at(&dir.store(), offline, now), Err(locked));
+        // Also a good assertion is refused, and leaves the counter.
+        let signed = key.sign(&CHALLENGE, 6);
+        assert_eq!(
+            assert_at(&dir.store(), &CHALLENGE, &signed, now),
+            PasskeyOutcome::Checked(locked)
+        );
+        let record = store.load(UID).unwrap().unwrap();
+        assert_eq!(record.passkey_counter(), Some(5));
+        assert_eq!(check(&store, b"local pw"), CheckOutcome::Success);
+    }
+
+    #[test]
+    fn passkey_follows_the_offline_policy() {
+        let dir = TestDir::new();
+        let key = TestKey::new();
+        let store = passkey_enrolled(&dir, &key);
+        let offline = ProviderStatus::Unreachable;
+        let late = t0() + 15 * DAY;
+        assert_eq!(request_at(&store, offline, late), Err(CheckOutcome::Denied));
+        let signed = key.sign(&CHALLENGE, 6);
+        assert_eq!(
+            assert_at(&store, &CHALLENGE, &signed, late),
+            PasskeyOutcome::Checked(CheckOutcome::Denied)
+        );
+        assert_eq!(
+            request_at(&store, ProviderStatus::Active, t0()),
+            Err(CheckOutcome::UseOnline)
+        );
+        assert_eq!(request_at(&store, offline, t0()), Ok(key.id.clone()));
+        assert_eq!(
+            request_at(&store, ProviderStatus::Disabled, t0()),
+            Err(CheckOutcome::DeniedAndInvalidated)
+        );
+        assert!(!store.enrolled(UID).unwrap().passkey);
+        assert_eq!(
+            request_at(&store, offline, t0()),
+            Err(CheckOutcome::NotEnrolled)
+        );
+        assert_eq!(dir.store().load(UID).unwrap().unwrap().to_bytes()[0], 1);
+    }
+
+    #[test]
+    fn failed_write_never_enrols_or_succeeds() {
+        for fail_at in [FailAt::Write, FailAt::DirSync] {
+            let dir = TestDir::new();
+            let key = TestKey::new();
+            let mut store = dir.enrolled();
+            let before = fs::read(dir.record()).unwrap();
+            store.fail_at = Some(fail_at);
+            assert!(
+                store
+                    .enroll_passkey(UID, &soft(), &key.credential(5))
+                    .is_err()
+            );
+            assert_eq!(fs::read(dir.record()).unwrap(), before);
+
+            let dir = TestDir::new();
+            let mut store = passkey_enrolled(&dir, &key);
+            store.fail_at = Some(fail_at);
+            let signed = key.sign(&CHALLENGE, 6);
+            assert_eq!(
+                assert_at(&store, &CHALLENGE, &signed, t0()),
+                PasskeyOutcome::Checked(CheckOutcome::Unavailable)
+            );
+            assert_eq!(
+                request_at(&store, ProviderStatus::Unreachable, t0()),
+                Err(CheckOutcome::Unavailable)
+            );
+        }
     }
 }
