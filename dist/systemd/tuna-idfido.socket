@@ -1,0 +1,17 @@
+[Unit]
+Description=TunaOS security-key helper socket
+Documentation=https://github.com/tuna-os/tuna-auth
+
+[Socket]
+# For the broker alone. The helper checks SO_PEERCRED too.
+ListenStream=/run/tuna-idfido/socket
+SocketUser=tuna-idbroker
+SocketGroup=tuna-idbroker
+SocketMode=0600
+DirectoryMode=0755
+# One helper process per connection.
+Accept=yes
+MaxConnections=8
+
+[Install]
+WantedBy=sockets.target
