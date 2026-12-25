@@ -13,6 +13,7 @@ libfuzzer-sys = "0.4"
 tuna-auth-idtoken = { path = "../crates/tuna-auth-idtoken" }
 tuna-auth-passkey = { path = "../crates/tuna-auth-passkey" }
 tuna-auth-proto = { path = "../crates/tuna-auth-proto" }
+tuna-idfido = { path = "../crates/tuna-idfido" }
 tuna-userdb = { path = "../crates/tuna-userdb" }
 
 # Its own workspace: cargo-fuzz needs nightly and sanitizer flags that the
@@ -37,6 +38,13 @@ bench = false
 [[bin]]
 name = "frame_stream"
 path = "fuzz_targets/frame_stream.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "idfido_protocol"
+path = "fuzz_targets/idfido_protocol.rs"
 test = false
 doc = false
 bench = false

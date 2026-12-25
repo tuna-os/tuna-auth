@@ -17,6 +17,9 @@
 //!                                     # then); or "tpm" (the `tpm` feature)
 //! offline_passkey = false             # optional: security-key unlock beside
 //!                                     # the password; needs `hsm_type`
+//! offline_reset = false               # optional: an online sign-in at the
+//!                                     # greeter offers a new local password
+//!                                     # or PIN; needs `hsm_type`
 //! ```
 //!
 //! Validation is strict: unknown keys, duplicate ids, overlapping domains,
@@ -68,6 +71,8 @@ struct RawProvider {
     hsm_type: Option<String>,
     #[serde(default)]
     offline_passkey: bool,
+    #[serde(default)]
+    offline_reset: bool,
 }
 
 #[derive(Debug, Deserialize)]
@@ -93,6 +98,9 @@ pub struct Provider {
     pub hsm_type: Option<HsmType>,
     /// Whether a passkey is enrolled at sign-in and offered at an unlock.
     pub offline_passkey: bool,
+    /// Whether an online sign-in at the greeter offers to replace the local
+    /// password and PIN.
+    pub offline_reset: bool,
 }
 
 impl Provider {
@@ -283,6 +291,9 @@ impl Config {
                 if p.offline_passkey && hsm_type.is_none() {
                     return Err(err("offline_passkey needs hsm_type".into()));
                 }
+                if p.offline_reset && hsm_type.is_none() {
+                    return Err(err("offline_reset needs hsm_type".into()));
+                }
                 providers.push(Provider {
                     id: p.id,
                     kind: p.kind,
@@ -295,6 +306,7 @@ impl Config {
                     offline_max_days: days,
                     hsm_type,
                     offline_passkey: p.offline_passkey,
+                    offline_reset: p.offline_reset,
                 });
             }
         }

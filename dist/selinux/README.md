@@ -30,6 +30,34 @@ runs the broker with a TPM under SELinux.
 
 For other confined programs that call PAM it changes nothing.
 
+## The security-key helper
+
+The module also runs `tuna-idfido` in a domain of its own, `tuna_idfido_t`.
+**This domain has never run with a real helper or key.** The VM jobs only ask the
+loaded policy for a few permissions, so expect to find denials on first use.
+
+Only `tuna_idbroker_t` is given access to its socket, in `/run/tuna-idfido`
+(`tuna_idfido_runtime_t`); the login programs are not. The helper may use that
+connection, read sysfs, the udev database and the passwd files, lock
+`/run/tuna-idfido-lock` (`tuna_idfido_lock_t`), and read and write
+`usb_device_t`. That is Fedora's type for hidraw nodes and other raw USB devices,
+keyboards' included, so the [udev rule](../udev/71-tuna-idfido.rules) is what
+limits the helper to FIDO tokens. It has no network rules.
+
+The module loads without the helper. Nothing here installs or enables it. To label
+a helper that was installed before the module:
+
+```sh
+semodule -i tuna-auth.cil
+restorecon -F /usr/libexec/tuna-idfido
+# Only if its socket unit runs already:
+systemctl stop 'tuna-idfido@*.service' tuna-idfido.socket
+restorecon -RF /run/tuna-idfido /run/tuna-idfido-lock
+systemctl start tuna-idfido.socket
+```
+
+After `semodule -r tuna-auth`, run the same `restorecon` and restart again.
+
 ## Install
 
 It is one CIL file, so nothing has to be compiled and `selinux-policy-devel` is not

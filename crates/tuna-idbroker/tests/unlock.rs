@@ -5,7 +5,7 @@
 use std::fs::{self, DirBuilder};
 use std::io::{Read, Write};
 use std::net::{Shutdown, TcpListener, TcpStream};
-use std::os::unix::fs::DirBuilderExt;
+use std::os::unix::fs::{DirBuilderExt, PermissionsExt};
 use std::os::unix::net::UnixStream;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -16,7 +16,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use ring::rand::SystemRandom;
 use ring::signature::{Ed25519KeyPair, KeyPair as _};
 use serde_json::json;
-use tuna_auth_offline::{HsmType, OfflineAuth};
+use tuna_auth_offline::{HsmType, OfflineAuth, OfflineRecord};
 use tuna_auth_proto::{
     self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Secret, Verdict, caps,
 };
@@ -275,6 +275,8 @@ const AWAY: Seat = Seat(Some((USER, "")));
 struct Fixture {
     broker: Broker,
     sessions: Arc<Sessions>,
+    /// The PAM service [`run`] signs in to.
+    service: &'static str,
 }
 
 fn fixture(idp: &Idp, dir: &Dir, extra: &str, seat: Seat) -> Fixture {
@@ -294,7 +296,11 @@ fn fixture_with(idp: &Idp, dir: &Dir, extra: &str, seat: Seat, offline: Offline)
     let sessions = Arc::new(sessions);
     let mut broker = Broker::new(config).with_oidc(sessions.clone());
     broker.logind = Box::new(seat);
-    Fixture { broker, sessions }
+    Fixture {
+        broker,
+        sessions,
+        service: "gdm-switchable-auth",
+    }
 }
 
 const SOFT: &str = "allow = [\"anyone\"]\nhsm_type = \"soft\"\n";
@@ -309,13 +315,14 @@ fn run(
     mut before_reply: impl FnMut(usize) + Send,
 ) -> (Option<Verdict>, Vec<String>) {
     let (mut a, mut b) = UnixStream::pair().unwrap();
+    let service = f.service;
     thread::scope(|s| {
         let shim = s.spawn(move || {
             let begin = Begin {
                 op: PamOp::Authenticate,
                 flags: 0,
                 caps: caps::GDM_CUSTOM_JSON,
-                service: "gdm-switchable-auth".into(),
+                service: service.into(),
                 user: USER.into(),
                 rhost: String::new(),
                 ruser: String::new(),
@@ -754,6 +761,119 @@ fn removing_the_record_lets_a_new_password_be_set() {
     enrol(&idp, &dir);
 }
 
+const RESET: &str = "allow = [\"anyone\"]\nhsm_type = \"soft\"\noffline_reset = true\n";
+
+/// The stored record as text, which shows the limiters.
+fn stored(path: PathBuf) -> String {
+    format!(
+        "{:?}",
+        OfflineRecord::from_bytes(&fs::read(path).unwrap()).unwrap()
+    )
+}
+
+const CLEAN: &str = "Limiter { failures: 0, lockouts: 0, not_before: None, locked: false }";
+
+/// A forgotten password, with wrong guesses counted against it, is replaced at
+/// the greeter, and the new one starts with a clean limiter. The record tells,
+/// as the limiter's waits depend on the clock.
+#[test]
+fn offline_reset_replaces_a_forgotten_password_at_the_greeter() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let locked = fixture(&idp, &dir, RESET, LOCKED);
+    for _ in 0..4 {
+        talk(&locked, &[&password("forgotten")]);
+    }
+    assert!(stored(dir.record()).contains("password_limiter: Limiter { failures: 4,"));
+
+    let greeter = fixture(&idp, &dir, RESET, AWAY);
+    let new = password("another local pw");
+    let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &new, &new]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert_eq!(prompts.len(), 3, "{prompts:?}");
+    assert!(prompts[1].contains("empty to keep"), "{}", prompts[1]);
+    assert!(stored(dir.record()).contains(&format!("password_limiter: {CLEAN}")));
+    assert_eq!(talk(&locked, &[&new]).0, Some(Verdict::Success));
+    assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::AuthErr));
+}
+
+#[test]
+fn offline_reset_keeps_the_password_unless_a_new_one_is_typed_twice() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let greeter = fixture(&idp, &dir, RESET, AWAY);
+    let locked = fixture(&idp, &dir, RESET, LOCKED);
+    let (empty, short) = (password(""), password("short"));
+    let (new, other) = (password("another local pw"), password("a third local pw"));
+    for replies in [
+        vec![PICK_EIDP, &empty],
+        vec![PICK_EIDP, &new, &other],
+        vec![PICK_EIDP, &short, &short, &short],
+        vec![PICK_EIDP, "nonsense"],
+    ] {
+        let (verdict, prompts) = talk(&greeter, &replies);
+        assert_eq!(verdict, Some(Verdict::Success));
+        let kept = replies.last() == Some(&empty.as_str());
+        let told = prompts
+            .iter()
+            .filter(|p| *p == "error: The local password was not changed.");
+        assert_eq!(told.count(), usize::from(!kept), "{prompts:?}");
+        assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::Success));
+    }
+}
+
+/// The person is told when the new password cannot be stored.
+#[test]
+fn offline_reset_says_when_the_new_password_cannot_be_stored() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let greeter = fixture(&idp, &dir, RESET, AWAY);
+    let records = dir.0.join("offline");
+    let mode = |mode| fs::set_permissions(&records, fs::Permissions::from_mode(mode)).unwrap();
+    let new = password("another local pw");
+    let (verdict, prompts) = run(&greeter, &[PICK_EIDP, &new, &new], |prompt| {
+        // After the sign-in is recorded, before the new password is.
+        if prompt == 2 {
+            mode(0o500);
+        }
+    });
+    mode(0o700);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert_eq!(
+        prompts.last().unwrap(),
+        "error: The local password was not changed."
+    );
+    let locked = fixture(&idp, &dir, RESET, LOCKED);
+    assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::Success));
+}
+
+/// Nothing is replaced from a lock screen, nor when logind cannot say that
+/// this is not one.
+#[test]
+fn offline_reset_is_offered_only_when_logind_rules_out_a_lock_screen() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    let mut f = fixture(&idp, &dir, RESET, LOCKED);
+    let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+    assert_eq!(verdict, Some(Verdict::AuthErr));
+    assert_eq!(prompts.len(), 1);
+    for unknown in [
+        Box::new(Seat(None)) as Box<dyn Logind + Send + Sync>,
+        Box::new(Seated(None)),
+    ] {
+        f.broker.logind = unknown;
+        let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 1, "{prompts:?}");
+    }
+    // Nor at another service, whatever logind says.
+    f.broker.logind = Box::new(AWAY);
+    f.service = "gdm-password";
+    let (verdict, prompts) = talk(&f, &[PICK_EIDP]);
+    assert_eq!(verdict, Some(Verdict::Success));
+    assert_eq!(prompts.len(), 1, "{prompts:?}");
+}
+
 #[test]
 fn damaged_state_authenticates_nobody() {
     for damaged in ["record", "logins"] {
@@ -908,8 +1028,6 @@ fn a_cache_that_cannot_discard_the_other_records_does_not_open() {
 /// --features tpm --test unlock -- --ignored --test-threads=1`.
 #[cfg(feature = "tpm")]
 mod tpm {
-    use std::os::unix::fs::PermissionsExt;
-
     use super::*;
 
     const TPM: &str = "allow = [\"anyone\"]\nhsm_type = \"tpm\"\n";
@@ -999,6 +1117,58 @@ mod tpm {
         assert_eq!(verdict, Some(Verdict::Success));
         assert_eq!(prompts.len(), 1);
         assert!(!prompts[0].contains("PIN"), "{}", prompts[0]);
+    }
+
+    #[test]
+    #[ignore = "requires swtpm"]
+    fn offline_reset_replaces_the_password_and_the_pin() {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = tpm_fixture(&idp, &dir, AWAY);
+        let (pw, pin) = (password(PW), password(PIN));
+        talk(&greeter, &[PICK_EIDP, &pw, &pw, &pin, &pin]);
+
+        let offline = Offline::open_with(&dir.0, HsmType::Tpm, Some(&swtpm())).unwrap();
+        let reset = format!("{TPM}offline_reset = true\n");
+        let greeter = fixture_with(&idp, &dir, &reset, AWAY, offline);
+
+        // Keep the password, and then the PIN: skipped, or typed unequally.
+        let (empty, typo) = (password(""), password("135790"));
+        let other = password("864200");
+        for replies in [
+            vec![PICK_EIDP, &empty, &empty],
+            vec![PICK_EIDP, &empty, &typo, &other],
+        ] {
+            let (verdict, prompts) = talk(&greeter, &replies);
+            assert_eq!(verdict, Some(Verdict::Success));
+            let told = prompts
+                .iter()
+                .filter(|p| *p == "error: The PIN was not changed.");
+            assert_eq!(told.count(), usize::from(replies.len() == 4), "{prompts:?}");
+        }
+        let locked = tpm_fixture(&idp, &dir, LOCKED);
+        assert_eq!(talk(&locked, &[&pin]).0, Some(Verdict::Success));
+
+        // Count four wrong PINs in the record, without spending the TPM's own
+        // allowance: without a wait or a passkey, the PIN limiter is the last
+        // nine bytes, flags and then the failures.
+        let mut bytes = fs::read(tpm_record(&dir)).unwrap();
+        let at = bytes.len() - 8;
+        bytes[at..at + 4].copy_from_slice(&4u32.to_le_bytes());
+        fs::write(tpm_record(&dir), bytes).unwrap();
+        assert!(stored(tpm_record(&dir)).contains("pin_limiter: Limiter { failures: 4,"));
+
+        let (new_pw, new_pin) = (password("another local pw"), password("975310"));
+        let replies = [PICK_EIDP, &new_pw, &new_pw, &new_pin, &new_pin];
+        let (verdict, prompts) = talk(&greeter, &replies);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 5, "{prompts:?}");
+        assert!(stored(tpm_record(&dir)).contains(&format!("pin_limiter: {CLEAN}")));
+
+        let locked = tpm_fixture(&idp, &dir, LOCKED);
+        assert_eq!(talk(&locked, &[&new_pin]).0, Some(Verdict::Success));
+        assert_eq!(talk(&locked, &[&new_pw]).0, Some(Verdict::Success));
+        assert_eq!(talk(&locked, &[&pin]).0, Some(Verdict::AuthErr));
+        assert_eq!(talk(&locked, &[&pw]).0, Some(Verdict::AuthErr));
     }
 
     fn tpm_record(dir: &Dir) -> PathBuf {

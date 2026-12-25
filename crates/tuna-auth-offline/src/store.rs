@@ -260,6 +260,28 @@ impl OfflineStore {
         self.enroll(uid, |r| r.enroll_pin(sealer, pin))
     }
 
+    /// [`OfflineRecord::replace_password`] on the stored record, which must
+    /// exist. On an error the stored record is unchanged.
+    pub fn replace_password(
+        &self,
+        uid: u32,
+        sealer: &OfflineSealer,
+        password: &[u8],
+    ) -> Result<(), StoreError> {
+        self.enroll(uid, |r| r.replace_password(sealer, password))
+    }
+
+    /// [`OfflineRecord::replace_pin`] on the stored record, which must exist.
+    /// On an error the stored record is unchanged.
+    pub fn replace_pin(
+        &self,
+        uid: u32,
+        sealer: &OfflineSealer,
+        pin: &[u8],
+    ) -> Result<(), StoreError> {
+        self.enroll(uid, |r| r.replace_pin(sealer, pin))
+    }
+
     /// [`OfflineRecord::enroll_passkey`] on the stored record, which must
     /// exist. On an error the stored record is unchanged.
     pub fn enroll_passkey(
@@ -658,6 +680,24 @@ mod tests {
             assert!(matches!(enroll(&store, b"new"), Err(StoreError::Io(_))));
             assert_eq!(fs::read(dir.record()).unwrap(), before);
             assert!(!dir.0.join(TMP_FILE).exists());
+        }
+    }
+
+    #[test]
+    fn a_failed_replacement_keeps_the_password_and_its_limiter() {
+        for at in [FailAt::Write, FailAt::DirSync] {
+            let dir = TestDir::new();
+            let mut store = dir.enrolled();
+            for _ in 0..4 {
+                assert_eq!(check(&store, b"no"), CheckOutcome::WrongSecret);
+            }
+            let before = fs::read(dir.record()).unwrap();
+            store.fail_at = Some(at);
+            assert!(matches!(
+                store.replace_password(UID, &soft(), b"new local pw"),
+                Err(StoreError::Io(_))
+            ));
+            assert_eq!(fs::read(dir.record()).unwrap(), before);
         }
     }
 
