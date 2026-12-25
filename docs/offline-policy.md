@@ -6,7 +6,8 @@ until the external security review in
 passes. This policy, and the layer the broker calls to apply it, are
 implemented in `crates/tuna-auth-offline`. `tuna-idbroker` uses it for one
 thing so far: unlocking the screen with a local password, for providers with
-`hsm_type = "soft"` or `"tpm"` (the latter needs the `tpm` build feature).
+`hsm_type = "soft"` or `"tpm"` (the latter needs the `tpm` build feature), and
+with `"tpm"` also with a PIN.
 
 ## Decisions
 
@@ -114,9 +115,11 @@ the sealer that `hsm_type` selects:
 drive, verifies no secret itself. `Conversation::on_reply` returns the typed
 secret as `Outcome::CheckSecret`. `Conversation::on_secret` takes a callback,
 which the broker implements with `OfflineAuth::check`, and calls it at most
-once: for the password if one is enrolled, otherwise for the PIN. A failed
-password is not retried as a PIN, because that would spend the TPM's lockout
-attempts. The outcomes map to PAM as follows:
+once. With both enrolled, a secret of exactly 6 or 7 ASCII digits is checked as
+the PIN and any other as the password; with one, it is checked as that one. A
+failed secret is never retried as the other factor, because that would spend
+the TPM's lockout attempts or count one guess twice. The outcomes map to PAM as
+follows:
 
 | Outcome | Verdict |
 | --- | --- |
@@ -126,13 +129,14 @@ attempts. The outcomes map to PAM as follows:
 | `Denied`, `DeniedAndInvalidated` | `PermDenied` |
 | `UseOnline`, `NotEnrolled`, `Unavailable` | `AuthErr` |
 
-## Local-password unlock in the broker
+## Local-password and PIN unlock in the broker
 
 A provider opts in with `hsm_type = "soft"` or `hsm_type = "tpm"`. Without it
 nothing is enrolled or checked. All providers that set it must use the same
 value, and any other value is a configuration error.
 
-`tpm` seals the local password to the TPM (PCR 7, `/dev/tpmrm0`). It needs:
+`tpm` seals the local password and the PIN to the TPM (PCR 7, `/dev/tpmrm0`).
+It needs:
 
 - a broker built with the `tpm` feature (off by default);
 - the unit drop-in
@@ -170,16 +174,27 @@ same `hsm_type` again brings them back.
   local password of at least 8 characters, twice. A shorter one is asked for
   again, up to three times. An empty answer skips it. An unequal or unreadable
   answer, or a failure to store it, ends it too, and the person is told that no
-  password was set. The login succeeds in every case. No PIN is asked for.
+  password was set. The login succeeds in every case.
   While this is open, a refused refresh of an earlier sign-in leaves the record
   alone; if the new sign-in is then not recorded, the record is removed.
+- **PIN enrolment** happens only with `tpm`, after the same kind of sign-in
+  (never at an unlock), when a password is enrolled, also one set just now, and
+  no PIN is. A PIN is exactly 6 or 7 ASCII digits; the password has at least 8
+  characters, so the two never look alike. The broker asks for it twice. An
+  empty answer skips it, and the next such sign-in asks again. Another shape is
+  asked for again, up to three times. An unequal or unreadable answer, or a
+  failure to store it, ends it too, and the person is told that no PIN was set.
+  The login succeeds in every case. With `soft` no PIN is asked for or offered.
 - **Unlock detection:** the service is `gdm-switchable-auth` and logind lists a
   session of that login with a seat, of class `user`, type `wayland` or `x11`,
   and state `active` or `online`. A console login, or a logged-out session that
   is `closing` because processes are left, is not a lock screen. If logind
   cannot be asked, the request is treated as a login, and the failure is logged.
-- **At an unlock** with an enrolled password, only that password is offered and
-  nothing is sent over the network. The broker passes `Unreachable` to the
+- **At an unlock** with an enrolled password, only the local factors are
+  offered, as one `password` mechanism, named "PIN or password" when a usable
+  PIN is enrolled, and nothing is sent over the network. The PIN and the
+  password have separate limiters, so a wrong or locked-out PIN leaves the
+  password usable at the next attempt. The broker passes `Unreachable` to the
   policy, so that the cached password counts for `offline_max_days`: `Active`
   would answer "sign in online", and the lock screen could never accept it. If
   the broker knows the account is disabled, it passes `Disabled`.
@@ -189,7 +204,8 @@ same `hsm_type` again brings them back.
   A refused refresh grant, removing the account from the broker
   (`Sessions::remove_user`, which nothing in the daemon calls yet; no provider
   report of a removal is read either), or an online sign-in that the
-  broker answers with `PermDenied` removes that login's local password. That
+  broker answers with `PermDenied` removes that login's local password, and the
+  PIN with it (both are in the one record). That
   covers a login the provider's rules here refuse, an ID token without a
   verified email, and a device grant answered `access_denied`, also when the
   person who approved or denied it used another account. An `allow` change
@@ -216,11 +232,13 @@ sudo rm /var/lib/tuna-idbroker/offline-tpm/<uid>.offline  # hsm_type = "tpm"
 With the record gone, the lock screen offers web login again, and the next
 online sign-in at the greeter asks for a new local password.
 
+**Nothing replaces a forgotten PIN** either; the password still unlocks. The
+same removal of the record is the way to reset it, and it removes the password
+too. It does not reset the TPM's own dictionary-attack lockout.
+
 ## What remains
 
-- PIN in the broker: enrolment, and how the prompt offers it beside the
-  password (the conversation driver checks only the password when both are
-  enrolled).
+- Replacing a forgotten password or PIN.
 - Offline login at the greeter when the provider is unreachable.
 - Passkey: proposed design in [passkey-sign-in.md](passkey-sign-in.md), not
   implemented.

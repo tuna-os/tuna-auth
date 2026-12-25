@@ -225,14 +225,17 @@ For each reviewer in the gate above. Each item names where to look.
       `crates/tuna-auth-offline/src/store.rs` stores the record there,
       atomically and before a check's outcome is returned; it does not protect
       against someone who can write there or restore an old copy.
-      `tuna-idbroker` calls it for a local password only: with
+      `tuna-idbroker` calls it for a local password: with
       `hsm_type = "soft"`, where the key lies beside the records, or `"tpm"`
       (the `tpm` feature, off by default), sealed to PCR 7 with no key on
       disk and never replaced by `soft`. The TPM does not limit password
       guesses; the record's limiter does. Device access is an opt-in unit
       drop-in (`dist/systemd/tuna-idbroker.service.d/tpm.conf.example`).
-      What remains is PIN in the broker (and how the prompt offers it beside
-      the password), offline login at the greeter, and passkey, designed but
+      With `"tpm"` only, it also enrols and offers a PIN of exactly 6 or 7
+      ASCII digits. For reviewers: that is at most 11,000,000 values, so the
+      PIN relies on the TPM's dictionary-attack lockout, whose limits are the
+      TPM's own settings (the record's limiter can be rolled back, see above).
+      What remains is offline login at the greeter, and passkey, designed but
       not implemented (`docs/passkey-sign-in.md`).
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
@@ -241,14 +244,16 @@ For each reviewer in the gate above. Each item names where to look.
 - [ ] Conversation driver (offer, lock-screen filter, device-flow tokens never
       `Success`): `crates/tuna-auth-conversation`. It verifies no secret
       itself: `on_secret` calls the broker's callback at most once and maps
-      every outcome to a verdict. The secret arrives in the `authSelection`
+      every outcome to a verdict. With a password and a PIN enrolled, the
+      secret's shape (6 or 7 ASCII digits) picks which one is checked. The secret arrives in the `authSelection`
       reply; `on_reply` returns it as a `Secret` (wiped on drop, not shown by
       `Debug`). The callback must be `OfflineAuth::check`
       (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
       policy, the lockout and the sealer to the stored record.
-- [ ] Local-password enrolment (`crates/tuna-idbroker/src/pam.rs`): only after
+- [ ] Local-password and PIN enrolment (`crates/tuna-idbroker/src/pam.rs`): only after
       an admitted online sign-in at the greeter; whoever completes that sign-in
-      chooses the password, of at least 8 characters. Every online sign-in answered `PermDenied` removes it,
+      chooses the password, of at least 8 characters, and with `tpm` the PIN,
+      also at a later sign-in while none is set. Every online sign-in answered `PermDenied` removes it,
       so anyone at the greeter who can approve or deny a device code with an
       account of their own can remove another login's. No sign-in replaces a
       forgotten one. The login index and UIDs

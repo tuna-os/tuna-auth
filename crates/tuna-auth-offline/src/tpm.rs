@@ -370,7 +370,7 @@ impl Sealer for TpmSealer {
 #[allow(clippy::unwrap_used)]
 pub(crate) mod tests {
     use super::*;
-    use tss_esapi::handles::PcrHandle;
+    use tss_esapi::handles::{AuthHandle, PcrHandle};
     use tss_esapi::interface_types::algorithm::HashingAlgorithm;
     use tss_esapi::structures::{Digest, DigestValues};
 
@@ -446,7 +446,16 @@ pub(crate) mod tests {
         }
     }
 
-    // One test, because it leaves the TPM locked out.
+    /// `TPM2_Clear`, which also forgets the failed tries. The later tests of
+    /// the CI job, the broker's PIN tests among them, use the same swtpm.
+    fn end_lockout(tcti: &str) {
+        let mut context = Context::new(TctiNameConf::from_str(tcti).unwrap()).unwrap();
+        context.execute_with_session(Some(AuthSession::Password), |ctx| {
+            ctx.clear(AuthHandle::Lockout).unwrap()
+        });
+    }
+
+    // One test, because it locks the TPM out.
     #[test]
     #[ignore = "requires a fresh swtpm; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
     fn tpm_pin_round_trip_rejects_tampering_and_locks_out() {
@@ -498,5 +507,12 @@ pub(crate) mod tests {
         // must not take it away.
         assert_eq!(sealer.unseal(&password).unwrap(), b"password verifier");
         assert!(sealer.seal(b"password verifier").is_ok());
+
+        end_lockout(&tcti);
+        let sealed = sealer.seal_with_pin(b"pin verifier", b"2580").unwrap();
+        assert_eq!(
+            sealer.unseal_with_pin(&sealed, b"2580").unwrap(),
+            b"pin verifier"
+        );
     }
 }

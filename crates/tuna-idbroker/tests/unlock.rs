@@ -360,6 +360,25 @@ fn enrol_then_unlock_without_the_provider() {
     assert_eq!(verdict, Some(Verdict::AuthErr));
 }
 
+/// Without a TPM no PIN is asked for, at the first sign-in or a later one,
+/// and the lock screen does not mention one.
+#[test]
+fn soft_never_asks_for_or_offers_a_pin() {
+    let (idp, dir) = (idp(), Dir::new());
+    let greeter = fixture(&idp, &dir, SOFT, AWAY);
+    let pw = password(PW);
+    for replies in [vec![PICK_EIDP, &pw, &pw], vec![PICK_EIDP]] {
+        let (verdict, prompts) = talk(&greeter, &replies);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), replies.len(), "{prompts:?}");
+        assert!(prompts.iter().all(|p| !p.contains("PIN")), "{prompts:?}");
+    }
+    let locked = fixture(&idp, &dir, SOFT, LOCKED);
+    let (verdict, prompts) = talk(&locked, &[&password("123456")]);
+    assert_eq!(verdict, Some(Verdict::AuthErr));
+    assert!(!prompts[0].contains("PIN"), "{}", prompts[0]);
+}
+
 #[test]
 fn an_enrolled_user_without_a_seat_or_logind_gets_web_login() {
     let (idp, dir) = (idp(), Dir::new());
@@ -702,13 +721,80 @@ mod tpm {
         fixture_with(idp, dir, TPM, seat, offline)
     }
 
-    /// Sign in at the greeter and set the local password, sealed by the TPM.
+    const PIN: &str = "246810";
+
+    /// Sign in at the greeter, set the local password, sealed by the TPM, and
+    /// skip the PIN.
     fn tpm_enrol(idp: &Idp, dir: &Dir) {
         let greeter = tpm_fixture(idp, dir, AWAY);
-        let pw = password(PW);
-        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw]);
+        let (pw, empty) = (password(PW), password(""));
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw, &empty]);
         assert_eq!(verdict, Some(Verdict::Success));
-        assert_eq!(prompts.len(), 3, "{prompts:?}");
+        assert_eq!(prompts.len(), 4, "{prompts:?}");
+    }
+
+    fn tpm_enrolled(dir: &Dir) -> tuna_auth_offline::Enrolled {
+        OfflineAuth::open(dir.0.join("offline-tpm"), HsmType::Tpm, Some(&swtpm()))
+            .unwrap()
+            .enrolled(dir.uid())
+            .unwrap()
+    }
+
+    #[test]
+    #[ignore = "requires swtpm"]
+    fn a_pin_is_set_after_the_password_and_unlocks() {
+        let (idp, dir) = (idp(), Dir::new());
+        let greeter = tpm_fixture(&idp, &dir, AWAY);
+        let (pw, pin) = (password(PW), password(PIN));
+        let short = password("12345");
+        let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw, &short, &pin, &pin]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 6, "{prompts:?}");
+        assert!(prompts[3].contains("Set a PIN"), "{}", prompts[3]);
+        assert!(prompts[4].contains("Use 6 or 7 digits"), "{}", prompts[4]);
+        assert!(tpm_enrolled(&dir).pin);
+        // Enrolled already: not asked again.
+        assert_eq!(talk(&greeter, &[PICK_EIDP]).1.len(), 1);
+
+        let locked = tpm_fixture(&idp, &dir, LOCKED);
+        let sent = idp.requests.lock().unwrap().len();
+        let (verdict, prompts) = talk(&locked, &[&pin]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert!(prompts[0].contains("PIN or password"), "{}", prompts[0]);
+        let wrong = password("135790");
+        assert_eq!(talk(&locked, &[&wrong]).0, Some(Verdict::AuthErr));
+        assert_eq!(talk(&locked, &[&pw]).0, Some(Verdict::Success));
+        assert_eq!(idp.requests.lock().unwrap().len(), sent);
+    }
+
+    /// The PIN can be skipped, or end in a mismatch or wrong shapes. The
+    /// login succeeds, and the next online sign-in asks again. An unlock
+    /// never does.
+    #[test]
+    #[ignore = "requires swtpm"]
+    fn without_a_pin_the_login_succeeds_and_the_prompt_is_unchanged() {
+        let (idp, dir) = (idp(), Dir::new());
+        tpm_enrol(&idp, &dir);
+        let greeter = tpm_fixture(&idp, &dir, AWAY);
+        let (pin, other) = (password(PIN), password("135790"));
+        let (empty, long) = (password(""), password("12345678"));
+        for replies in [
+            vec![PICK_EIDP, &empty],
+            vec![PICK_EIDP, &pin, &other],
+            vec![PICK_EIDP, &long, &long, &long],
+        ] {
+            let (verdict, prompts) = talk(&greeter, &replies);
+            assert_eq!(verdict, Some(Verdict::Success));
+            let skipped = replies.last() == Some(&empty.as_str());
+            let told = prompts.iter().filter(|p| *p == "error: No PIN was set.");
+            assert_eq!(told.count(), usize::from(!skipped), "{prompts:?}");
+            assert!(!tpm_enrolled(&dir).pin);
+        }
+        let locked = tpm_fixture(&idp, &dir, LOCKED);
+        let (verdict, prompts) = talk(&locked, &[&password(PW)]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert_eq!(prompts.len(), 1);
+        assert!(!prompts[0].contains("PIN"), "{}", prompts[0]);
     }
 
     fn tpm_record(dir: &Dir) -> PathBuf {

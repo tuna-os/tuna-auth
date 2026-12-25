@@ -12,7 +12,7 @@ use rustix::event::{PollFd, PollFlags, Timespec, poll};
 
 use tuna_auth_conversation as driver;
 use tuna_auth_idtoken::Claims;
-use tuna_auth_offline::{CheckOutcome, ProviderStatus};
+use tuna_auth_offline::{CheckOutcome, HsmType, ProviderStatus};
 use tuna_auth_proto::{self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Verdict};
 use tuna_auth_selection::{
     Answer, Context, Mechanism, SWITCHABLE_SERVICE, UserKind, build_request, parse_reply,
@@ -33,8 +33,9 @@ pub const MAX_PROMPTS: usize = 48;
 
 /// The shortest local password, in characters (NIST SP 800-63B §5.1.1).
 pub const MIN_PASSWORD_CHARS: usize = 8;
-/// How often a password that is too short is asked for before giving up.
-const PASSWORD_ATTEMPTS: usize = 3;
+/// How often a password that is too short, or a PIN of the wrong shape, is
+/// asked for before giving up.
+const ATTEMPTS: usize = 3;
 
 /// Only root may speak to the PAM socket. The socket's mode already says
 /// so; this is the second check, on the connected peer's credentials.
@@ -235,11 +236,15 @@ fn ask_json(conv: &mut Conversation<'_>, json: String) -> io::Result<Option<prot
     })
 }
 
-/// Ask for a new password, which may be empty. `None` if the answer is
+/// Ask for a new password or PIN, which may be empty. `None` if the answer is
 /// unusable.
-fn ask_password(conv: &mut Conversation<'_>, text: &str) -> io::Result<Option<proto::Secret>> {
+fn ask_secret(
+    conv: &mut Conversation<'_>,
+    name: &str,
+    text: &str,
+) -> io::Result<Option<proto::Secret>> {
     let json = build_request(&[Mechanism::Password {
-        name: "Local password".into(),
+        name: name.into(),
         prompt: text.into(),
     }]);
     let Some(reply) = ask_json(conv, json)? else {
@@ -256,32 +261,63 @@ fn ask_password(conv: &mut Conversation<'_>, text: &str) -> io::Result<Option<pr
     })
 }
 
-/// Have the person choose a local password, typed twice. Empty skips; any
-/// other way of ending without one is said, so that nobody thinks it is set.
-fn set_password(conv: &mut Conversation<'_>, store: impl FnOnce(&[u8]) -> bool) -> io::Result<()> {
-    let min = MIN_PASSWORD_CHARS;
-    let mut text = format!(
-        "Set a local password of at least {min} characters to unlock this screen (empty to skip)"
-    );
-    for _ in 0..PASSWORD_ATTEMPTS {
-        let Some(first) = ask_password(conv, &text)? else {
+/// What is said while a local secret is chosen.
+struct Choice {
+    name: &'static str,
+    ask: &'static str,
+    /// For an answer that `fits` refuses.
+    refused: &'static str,
+    again: &'static str,
+    none: &'static str,
+    fits: fn(&[u8]) -> bool,
+}
+
+const PASSWORD: Choice = Choice {
+    name: "Local password",
+    ask: "Set a local password of at least 8 characters to unlock this screen (empty to skip)",
+    refused: "Too short: use at least 8 characters (empty to skip)",
+    again: "Type the new local password again",
+    none: "No local password was set.",
+    fits: |p| std::str::from_utf8(p).is_ok_and(|p| p.chars().count() >= MIN_PASSWORD_CHARS),
+};
+
+const PIN: Choice = Choice {
+    name: "PIN",
+    ask: "Set a PIN of 6 or 7 digits to unlock this screen (empty to skip)",
+    refused: "Use 6 or 7 digits (empty to skip)",
+    again: "Type the new PIN again",
+    none: "No PIN was set.",
+    fits: driver::is_pin,
+};
+
+/// Have the person choose a secret, typed twice, and say whether it was
+/// stored. Empty skips; any other way of ending without one is said, so that
+/// nobody thinks it is set.
+fn choose(
+    conv: &mut Conversation<'_>,
+    what: &Choice,
+    store: impl FnOnce(&[u8]) -> bool,
+) -> io::Result<bool> {
+    let mut text = what.ask;
+    for _ in 0..ATTEMPTS {
+        let Some(first) = ask_secret(conv, what.name, text)? else {
             break;
         };
         if first.expose().is_empty() {
-            return Ok(());
+            return Ok(false);
         }
-        let chars = std::str::from_utf8(first.expose()).map_or(0, |p| p.chars().count());
-        if chars < min {
-            text = format!("Too short: use at least {min} characters (empty to skip)");
+        if !(what.fits)(first.expose()) {
+            text = what.refused;
             continue;
         }
-        let second = ask_password(conv, "Type the new local password again")?;
+        let second = ask_secret(conv, what.name, what.again)?;
         if second.is_some_and(|s| s.expose() == first.expose()) && store(first.expose()) {
-            return Ok(());
+            return Ok(true);
         }
         break;
     }
-    conv.error("No local password was set.")
+    conv.error(what.none)?;
+    Ok(false)
 }
 
 /// The first frame of a connection, which must be `Begin`.
@@ -418,7 +454,7 @@ impl Broker {
         }
     }
 
-    /// Check the local password, without the network. `None`: none is
+    /// Check the local password or PIN, without the network. `None`: neither is
     /// enrolled, so sign in online rather than leave the screen locked.
     fn unlock(
         &self,
@@ -433,10 +469,10 @@ impl Broker {
             .and_then(|uid| {
                 let Some(uid) = uid else { return Ok(None) };
                 let enrolled = offline.auth().enrolled(uid).map_err(|e| e.to_string())?;
-                Ok(enrolled.password.then_some(uid))
+                Ok((enrolled.password || enrolled.pin).then_some((uid, enrolled)))
             });
-        let uid = match enrolled {
-            Ok(Some(uid)) => uid,
+        let (uid, enrolled) = match enrolled {
+            Ok(Some(found)) => found,
             Ok(None) => return Ok(None),
             Err(e) => {
                 log::warn(&format!("provider {}: unlock: {e}", provider.id));
@@ -447,8 +483,8 @@ impl Broker {
             service: begin.service.clone(),
             context: Context::Unlock,
             user_kind: UserKind::Idp,
-            password: true,
-            pin: false,
+            password: enrolled.password,
+            pin: enrolled.pin,
             device: None,
         });
         let driver::Outcome::Prompt(json) = driver.start(SystemTime::now()) else {
@@ -486,8 +522,8 @@ impl Broker {
     }
 
     /// After an online login: note it, and offer to set a local password if
-    /// there is none. Nothing here fails the login, except a shim that is
-    /// gone.
+    /// there is none, then, with `tpm`, a PIN if there is none. Nothing here
+    /// fails the login, except a shim that is gone.
     fn enrol(
         &self,
         offline: &Offline,
@@ -510,19 +546,26 @@ impl Broker {
         let enrolled = auth
             .record_online(uid, SystemTime::now())
             .and_then(|()| auth.enrolled(uid));
-        match enrolled {
-            Ok(e) if !e.password => {}
-            Ok(_) => return Ok(()),
+        let enrolled = match enrolled {
+            Ok(e) => e,
             Err(e) => {
                 failed(&e);
                 return Ok(());
             }
+        };
+        let password = enrolled.password
+            || choose(conv, &PASSWORD, |password| {
+                auth.enroll_password(uid, password)
+                    .map_err(|e| failed(&e))
+                    .is_ok()
+            })?;
+        // A PIN is only as safe as the TPM's limit on guessing it.
+        if password && !enrolled.pin && provider.hsm_type == Some(HsmType::Tpm) {
+            choose(conv, &PIN, |pin| {
+                auth.enroll_pin(uid, pin).map_err(|e| failed(&e)).is_ok()
+            })?;
         }
-        set_password(conv, |password| {
-            auth.enroll_password(uid, password)
-                .map_err(|e| failed(&e))
-                .is_ok()
-        })
+        Ok(())
     }
 
     /// The provider's rules, applied to a verified identity at every login.
