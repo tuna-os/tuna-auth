@@ -1,13 +1,19 @@
 //! The PAM side of the broker: one transaction per connection from
 //! `pam_tuna.so`, over the framing in `tuna-auth-proto`.
 
+use std::fmt;
 use std::io::{self, Read, Write};
+use std::sync::Arc;
+use std::time::SystemTime;
 
 use tuna_auth_idtoken::Claims;
 use tuna_auth_proto::{self as proto, Begin, BrokerMsg, ClientMsg, PamOp, Prompt, Reply, Verdict};
+use zeroize::Zeroizing;
 
 use crate::config::{Config, Kind, Provider};
 use crate::log;
+use crate::oidc::Oidc;
+use crate::session::{Sessions, SignIn};
 
 /// Prompts the broker sends per transaction. The shim allows 64; staying
 /// under it keeps "too many prompts" a shim-side protocol error only.
@@ -78,6 +84,25 @@ pub struct Identity {
     pub login: String,
     /// Claims from a token that the backend validated, signature included.
     pub claims: Claims,
+    /// Kept for the session, if the broker admits the person.
+    pub tokens: Option<Box<Tokens>>,
+}
+
+/// What it takes to check on a signed-in person later.
+#[derive(Clone, PartialEq, Eq)]
+pub struct Tokens {
+    pub refresh_token: Zeroizing<String>,
+    /// When the access token expires.
+    pub expires_at: Option<SystemTime>,
+}
+
+impl fmt::Debug for Tokens {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("Tokens")
+            .field("refresh_token", &"<redacted>")
+            .field("expires_at", &self.expires_at)
+            .finish()
+    }
 }
 
 /// Why a backend did not verify anybody.
@@ -124,8 +149,8 @@ impl Admissions for Unrecorded {
     fn admitted(&self, _: &str, _: bool) {}
 }
 
-/// A sign-in method for one provider kind. Later slices implement OIDC
-/// and Matrix; until then, [`Unavailable`].
+/// A sign-in method for one provider kind: [`Oidc`] for OIDC. A later slice
+/// implements Matrix; until then, [`Unavailable`].
 pub trait Backend: Send + Sync {
     fn authenticate(
         &self,
@@ -168,6 +193,8 @@ pub struct Broker {
     /// yet, so those rules match nobody.
     pub owner: Option<String>,
     pub admissions: Box<dyn Admissions>,
+    /// Where admitted sign-ins are recorded, for refresh and revocation.
+    pub sessions: Option<Arc<Sessions>>,
 }
 
 impl std::fmt::Debug for Broker {
@@ -186,7 +213,15 @@ impl Broker {
             matrix: Box::new(Unavailable),
             owner: None,
             admissions: Box::new(Unrecorded),
+            sessions: None,
         }
+    }
+
+    /// Sign OIDC users in online, and record their sessions in `sessions`.
+    pub fn with_oidc(mut self, sessions: Arc<Sessions>) -> Self {
+        self.oidc = Box::new(Oidc::new(sessions.clone()));
+        self.sessions = Some(sessions);
+        self
     }
 
     fn decide(&self, begin: &Begin, conv: &mut Conversation<'_>) -> io::Result<Verdict> {
@@ -226,6 +261,14 @@ impl Broker {
         }
         let admin = provider.is_admin(&who.login, &who.claims, owner);
         self.admissions.admitted(&who.login, admin);
+        if let (Some(sessions), Some(tokens)) = (&self.sessions, &who.tokens) {
+            let sign_in = SignIn {
+                login: who.login.clone(),
+                refresh_token: tokens.refresh_token.clone(),
+                expires_at: tokens.expires_at,
+            };
+            sessions.record_sign_in(provider, sign_in, SystemTime::now());
+        }
         Verdict::Success
     }
 

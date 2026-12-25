@@ -173,11 +173,11 @@ impl Inner {
 }
 
 /// Why no usable answer came.
-struct Setback {
+pub(crate) struct Setback {
     /// The provider answered, and not with "try again later".
     online: bool,
     /// For the log: the kind only, nothing the provider said.
-    what: &'static str,
+    pub(crate) what: &'static str,
 }
 
 impl Setback {
@@ -275,6 +275,15 @@ impl Sessions {
     pub fn with_screen_lock(mut self, screen_lock: Box<dyn ScreenLock>) -> Self {
         self.screen_lock = screen_lock;
         self
+    }
+
+    /// The transport, registrar and client secrets, shared with sign-in.
+    pub(crate) fn http(&self) -> &Client {
+        &self.http
+    }
+
+    pub(crate) fn registrar(&self) -> &Registrar {
+        &self.registrar
     }
 
     fn inner(&self) -> MutexGuard<'_, Inner> {
@@ -634,7 +643,7 @@ impl Sessions {
     }
 
     /// How this machine authenticates as `client`.
-    fn client_auth(&self, client: &OAuthClient) -> Result<ClientAuth, Setback> {
+    pub(crate) fn client_auth(&self, client: &OAuthClient) -> Result<ClientAuth, Setback> {
         Ok(match client {
             OAuthClient::Registered(r) => r.client_auth(),
             OAuthClient::Configured {

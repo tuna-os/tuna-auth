@@ -115,6 +115,7 @@ fn verified() -> Outcome {
             hd: None,
             groups: Vec::new(),
         },
+        tokens: None,
     })
 }
 

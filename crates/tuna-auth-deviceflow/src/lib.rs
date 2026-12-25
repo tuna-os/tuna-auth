@@ -204,6 +204,10 @@ pub enum PollOutcome {
         access_token: Zeroizing<String>,
         /// Raw ID token, if sent.
         id_token: Option<Zeroizing<String>>,
+        /// Raw refresh token, if sent.
+        refresh_token: Option<Zeroizing<String>>,
+        /// Lifetime of the access token in seconds, if sent.
+        expires_in: Option<u64>,
     },
     /// The user denied the request.
     Denied,
@@ -309,6 +313,7 @@ impl Poller {
                 None => PollOutcome::Failed("invalid error field".into()),
             };
         }
+        let expires_in = m.get("expires_in").and_then(Value::as_u64);
         let mut take = |k| match m.get_mut(k) {
             Some(Value::String(s)) if !s.is_empty() => Some(Zeroizing::new(std::mem::take(s))),
             _ => None,
@@ -317,6 +322,8 @@ impl Poller {
             Some(access_token) => PollOutcome::Token {
                 access_token,
                 id_token: take("id_token"),
+                refresh_token: take("refresh_token"),
+                expires_in,
             },
             None => PollOutcome::Failed("missing access_token".into()),
         }
@@ -480,14 +487,17 @@ mod tests {
         fn wiped<T: zeroize::ZeroizeOnDrop>(_: &T) {}
         let a = parse_device_authorization(GOOD.as_bytes()).unwrap();
         wiped(&a.device_code);
-        let ok = br#"{"access_token":"at","id_token":"idt"}"#;
+        let ok = br#"{"access_token":"at","id_token":"idt","refresh_token":"rt"}"#;
         match poller("").on_token_response(t(5), ok) {
             PollOutcome::Token {
                 access_token,
                 id_token,
+                refresh_token,
+                ..
             } => {
                 wiped(&access_token);
                 wiped(&id_token.unwrap());
+                wiped(&refresh_token.unwrap());
             }
             other => panic!("not a token: {other:?}"),
         }
@@ -505,16 +515,20 @@ mod tests {
     #[test]
     fn success_and_malformed() {
         let mut p = poller("");
-        let ok = br#"{"access_token":"at","id_token":"idt","token_type":"Bearer"}"#;
+        let ok = br#"{"access_token":"at","id_token":"idt","token_type":"Bearer",
+            "refresh_token":"MARKER-RT","expires_in":60}"#;
         let out = p.on_token_response(t(5), ok);
         assert_eq!(
             out,
             PollOutcome::Token {
                 access_token: Zeroizing::new("at".into()),
-                id_token: Some(Zeroizing::new("idt".into()))
+                id_token: Some(Zeroizing::new("idt".into())),
+                refresh_token: Some(Zeroizing::new("MARKER-RT".into())),
+                expires_in: Some(60),
             }
         );
         assert!(!format!("{out:?}").contains("at"));
+        assert!(!format!("{out:?}").contains("MARKER-RT"));
         for bad in [&b"nope"[..], b"[]", b"{}", br#"{"access_token":""}"#] {
             let mut p = poller("");
             assert!(matches!(

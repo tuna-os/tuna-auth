@@ -69,6 +69,7 @@ fn identity(login: &str, email_verified: bool, groups: &[&str]) -> Outcome {
             hd: None,
             groups: groups.iter().map(|&g| g.to_owned()).collect(),
         },
+        tokens: None,
     })
 }
 

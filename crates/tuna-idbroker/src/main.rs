@@ -82,22 +82,22 @@ fn pam_listener(args: &Args) -> Result<UnixListener, String> {
     Ok(l)
 }
 
-/// Refresh and revoke tokens on a thread of their own. No backend signs
-/// anybody in yet, so there is nothing for it to do; the first backend takes
-/// a clone of the `Arc`.
-fn start_sessions() -> Result<(), String> {
+/// Refresh and revoke tokens on a thread of their own. `None` without a
+/// state directory: nobody is then signed in.
+fn start_sessions() -> Result<Option<Arc<Sessions>>, String> {
     let Some(registrar) = Registrar::from_env(Client::new()) else {
-        log::warn("no STATE_DIRECTORY: tokens will not be refreshed");
-        return Ok(());
+        log::warn("no STATE_DIRECTORY: online sign-in is unavailable");
+        return Ok(None);
     };
     let lock = LogindLock::system().map_err(|e| format!("cannot start a thread: {e}"))?;
     let sessions = Sessions::new(Client::new(), registrar).with_screen_lock(Box::new(lock));
     let sessions = Arc::new(sessions);
+    let ticking = sessions.clone();
     std::thread::Builder::new()
         .name("sessions".into())
-        .spawn(move || sessions.run())
+        .spawn(move || ticking.run())
         .map_err(|e| format!("cannot start a thread: {e}"))?;
-    Ok(())
+    Ok(Some(sessions))
 }
 
 fn run() -> Result<(), String> {
@@ -120,8 +120,11 @@ fn run() -> Result<(), String> {
         env!("CARGO_PKG_VERSION"),
         config.providers.len()
     ));
-    let broker = Arc::new(Broker::new(config));
-    start_sessions()?;
+    let mut broker = Broker::new(config);
+    if let Some(sessions) = start_sessions()? {
+        broker = broker.with_oidc(sessions);
+    }
+    let broker = Arc::new(broker);
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     server::serve_pam(listener, broker).map_err(|e| e.to_string())
 }
