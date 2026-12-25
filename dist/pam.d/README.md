@@ -36,7 +36,16 @@ in `sssd` unless `with-switchable-auth` is selected. The greeter then uses
 using this dconf override, the `pam_tuna` lines in `switchable-auth`, a mock
 provider, and a local account created beforehand with a UID in the broker's
 range. That account is required because the broker provisions no users yet.
-The test also has steps for a local password (`hsm_type = "soft"`): set it at
-that sign-in, lock the session and unlock it. No run has passed them yet, so take
-the password prompts, like the PIN prompts, as not tested
+The test also has steps for a local password (`hsm_type = "soft"`): set it at a
+second sign-in, lock the session and unlock it. No run has passed them yet, so
+take the password prompts, like the PIN prompts, as not tested
 ([#124](https://github.com/tuna-os/tuna-auth/issues/124)).
+
+Known mismatch, from reading the source of gnome-shell 51.2 and its `gnome-51`
+branch (51.0 and 51.1 do not have it): `_onAskQuestion()` in
+`js/gdm/authPrompt.js` focuses the entry and only then swaps in the password
+entry. After a typed user name, the first password prompt therefore has no key
+focus, and typed keys are lost. At the greeter this should affect the prompt to
+set a local password, and likely the offline sign-in's password prompt. A user
+picked from the user list is not affected, and the test signs in that way. The
+fix belongs in gnome-shell.

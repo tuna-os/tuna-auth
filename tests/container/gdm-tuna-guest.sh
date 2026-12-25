@@ -1,14 +1,22 @@
 #!/usr/bin/bash
 # Runs inside the VM that sssd-vm.sh boots for gdm-tuna.sh, as root:
 #   gdm-tuna-guest.sh tuna - LIMIT -
-# Signs a person of tuna-idbroker's in at stock GDM's greeter, on its
-# gdm-switchable-auth service, with a virtual keyboard: gnome-shell must draw the
-# broker's web login, and answer it, and then the two prompts that enrol a local
-# password (hsm_type = "soft"), each seen in GDM's log before it is typed. Then it locks that session, and the lock screen
-# must unlock with the password, through the broker and without asking the
-# provider. The provider is mock-oidc.py. The person has
-# a local account of the same name and with a UID in the broker's range, as the
-# broker provisions none yet.
+# Signs a person of tuna-idbroker's in at stock GDM's greeter, twice, on its
+# gdm-switchable-auth service, with a virtual keyboard. First, with the name
+# typed: gnome-shell must draw the broker's web login, and answer it. Then, with
+# a local password switched on (hsm_type = "soft") and the person picked from the
+# user list: the web login again, and the two prompts that enrol the password,
+# each seen in GDM's log before it is typed. Then it locks that session, and the
+# lock screen must unlock with the password, through the broker and without
+# asking the provider. The provider is mock-oidc.py. The person has a local
+# account of the same name and with a UID in the broker's range, as the broker
+# provisions none yet.
+# The second sign-in does not type the name, because of gnome-shell 51.2 (and its
+# gnome-51 branch; 51.0 and 51.1 do not need this): _onAskQuestion() in
+# js/gdm/authPrompt.js focuses the entry and only then swaps in the password
+# entry, so the first password prompt after a typed name has no key focus and
+# takes no keys. Picked from the list, the password entry is there from the
+# start. Found by reading the source; recorded under #124.
 # Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
 # result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
 # The PIN prompts, which need hsm_type = "tpm", are not covered yet (#124).
@@ -82,7 +90,6 @@ issuer = "http://127.0.0.1"
 client_id = "tuna-login"
 domains = ["example.org"]
 allow = ["domain:example.org"]
-hsm_type = "soft"
 TOML
 # What gdm-switchable-auth includes: authselect's file, replaced for this test by
 # the lines of dist/pam.d/tuna-only.example, except that the session ends with
@@ -145,7 +152,10 @@ keyboard() { # COMMAND
   printf '%s\n' "$1" >&"${KEYBOARD[1]}" && read -r -t 30 reply <&"${KEYBOARD[0]}" && [ "$reply" = "done" ] ||
     die "the virtual keyboard stopped"
 }
-cursor=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+journal_end() { # the cursor of the journal's last entry
+  journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p'
+}
+cursor=$(journal_end)
 [ -n "$cursor" ] || die "the journal has no cursor"
 wait_seen() { # SECONDS PATTERN [COUNT]: lines in the journal after $cursor
   local end=$((SECONDS + $1))
@@ -159,8 +169,6 @@ shot() { # NAME: after the screen has settled, and time for the host to save it
   echo "=== SHOT $1 ==="
   sleep 4
 }
-timeout 90 systemctl start gdm.service || die "gdm.service did not start"
-# gnome-shell logs no start message in its greeter mode, so: logind's session.
 greeter_session() {
   local id
   for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
@@ -168,10 +176,16 @@ greeter_session() {
   done
   return 1
 }
-end=$((SECONDS + 90))
-until greeter_session || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
-greeter_session || echo "logind has no greeter session"
-sleep 10
+# gnome-shell logs no start message in its greeter mode, so: logind's session.
+start_gdm() {
+  local end
+  timeout 90 systemctl start gdm.service || die "gdm.service did not start"
+  end=$((SECONDS + 90))
+  until greeter_session || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+  greeter_session || echo "logind has no greeter session"
+  sleep 10
+}
+start_gdm
 shot greeter
 # How far GDM got with the typed name, for a failed check.
 stopped_at() {
@@ -195,25 +209,95 @@ if [ "$asked" != true ]; then
   exit 1
 fi
 ok "GDM: the greeter starts the web login"
-# gnome-shell shows a button first, which has the focus, and then the address, the
-# code and "Done", which is the default. It answers the broker on "Done" only,
-# and the broker asks for the token only after that answer.
-shot web-login-button
-keyboard "type "
-shot web-login-code
-# From here the journal tells of the password prompts.
-cursor_done=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
-[ -n "$cursor_done" ] || die "the journal has no cursor"
-keyboard "type "
-if wait_seen 30 '^POST /token 200'; then ok "GDM: gnome-shell draws the web login and answers it"
-else shot web-login-unanswered; bad "GDM: gnome-shell draws the web login and answers it" "no token request"; fi
-# The broker now asks for a new local password, twice. It logs nothing of this,
-# so each prompt is awaited in GDM's log, and typed into only once it is there.
 trail() { # CURSOR: for the annotation that gdm-tuna.sh makes of a failure
   echo "--- GDM prompt trail"
   journalctl -b --after-cursor="$1" --no-pager -o short-monotonic | gdm_prompt_trail
   echo "--- end of the trail"
 }
+# gnome-shell shows a button first, which has the focus, and then the address, the
+# code and "Done", which is the default. It answers the broker on "Done" only,
+# and the broker asks for the token only after that answer.
+answer_web_login() { # CHECK SHOT_PREFIX: sets cursor_done; ends the run if unanswered
+  shot "$2web-login-button"
+  keyboard "type "
+  shot "$2web-login-code"
+  # From here the journal tells of what follows "Done".
+  cursor_done=$(journal_end)
+  [ -n "$cursor_done" ] || die "the journal has no cursor"
+  keyboard "type "
+  if wait_seen 30 '^POST /token 200'; then ok "$1"
+  else
+    shot "$2web-login-unanswered"
+    bad "$1" "no token request"
+    trail "$cursor_done"
+    exit 1
+  fi
+}
+SESSION=''
+signed_in() { # sets SESSION
+  local id
+  for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$(loginctl show-session "$id" -p User -p Service 2>/dev/null | sort | tr '\n' ' ')" != "Service=gdm-switchable-auth User=$USER_ID " ] ||
+      { SESSION=$id; return 0; }
+  done
+  return 1
+}
+check_signed_in() { # SHOT_PREFIX [NOTE]: ends the run if either check fails
+  local end=$((SECONDS + 60)) failed=false
+  until signed_in || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+  if signed_in; then ok "GDM: $USER_NAME gets a session from gdm-switchable-auth${2:-}"
+  else failed=true; bad "GDM: $USER_NAME gets a session from gdm-switchable-auth${2:-}" "none within 60 s"; fi
+  if wait_seen 5 "Authenticate .*user=\"$USER_NAME\" -> Success"; then ok "tuna-idbroker: Success for $USER_NAME${2:-}"
+  else failed=true; bad "tuna-idbroker: Success for $USER_NAME${2:-}" "not in its journal"; fi
+  shot "$1after-sign-in"
+  [ "$failed" = false ] || exit 1
+}
+answer_web_login "GDM: gnome-shell draws the web login and answers it" ""
+check_signed_in ""
+
+# ---- Again, with a local password, which the person is asked to set.
+phase "switch the local password and the user list on"
+timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
+timeout 60 loginctl terminate-user "$USER_ID" || echo "loginctl terminate-user failed"
+end=$((SECONDS + 60))
+while { signed_in || greeter_session; } && [ "$SECONDS" -lt "$end" ]; do sleep 0.5; done
+! signed_in || die "the first session does not end"
+SESSION=''
+echo 'hsm_type = "soft"' >>/etc/tuna/auth.d/home.toml
+# Its socket starts it again, with the new file.
+timeout 60 systemctl stop tuna-idbroker.service || die "the broker does not stop"
+sed -i 's/^disable-user-list=true$/disable-user-list=false/' /etc/dconf/db/gdm.d/90-tunatest
+timeout 60 dconf update || die "dconf update failed"
+restorecon -RF /etc/dconf || die "cannot label GDM's files"
+got=$(DCONF_PROFILE=gdm timeout 10 gsettings get org.gnome.login-screen disable-user-list 2>&1)
+[ "$got" = false ] || die "the greeter's disable-user-list is $got, not false"
+# So that the list has the person, whatever AccountsService makes of the UID.
+timeout 30 busctl call org.freedesktop.Accounts /org/freedesktop/Accounts org.freedesktop.Accounts \
+  CacheUser s "$USER_NAME" || echo "AccountsService did not cache $USER_NAME"
+cursor=$(journal_end)
+[ -n "$cursor" ] || die "the journal has no cursor"
+start_gdm
+shot user-list
+
+phase "web login from the user list, and enrolment"
+# The list's first entry has the focus, and the person is its only one.
+asked=false
+for attempt in 1 2 3 4 5 6; do
+  keyboard "type "
+  if wait_seen 20 '^POST /device 200'; then asked=true; break; fi
+  echo "attempt $attempt from the user list: $(stopped_at)"
+  keyboard esc
+  sleep 2
+done
+if [ "$asked" != true ]; then
+  shot no-web-login-from-list
+  bad "GDM: the user list starts the web login" "$(stopped_at)"
+  exit 1
+fi
+ok "GDM: the user list starts the web login"
+answer_web_login "GDM: gnome-shell answers the web login of a listed user" "listed-"
+# The broker now asks for a new local password, twice. It logs nothing of this,
+# so each prompt is awaited in GDM's log, and typed into only once it is there.
 # Requests and replies are counted from "Done", whose reply is the first.
 seen_since_done() { # PATTERN COUNT [SECONDS]
   local cursor=$cursor_done
@@ -238,32 +322,12 @@ else
   trail "$cursor_done"
   exit 1
 fi
-
-SESSION=''
-signed_in() { # sets SESSION
-  local id
-  for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
-    [ "$(loginctl show-session "$id" -p User -p Service 2>/dev/null | sort | tr '\n' ' ')" != "Service=gdm-switchable-auth User=$USER_ID " ] ||
-      { SESSION=$id; return 0; }
-  done
-  return 1
-}
-end=$((SECONDS + 60))
-until signed_in || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
-if signed_in; then ok "GDM: $USER_NAME gets a session from gdm-switchable-auth"
-else bad "GDM: $USER_NAME gets a session from gdm-switchable-auth" "none within 60 s"; fi
-if wait_seen 5 "Authenticate .*user=\"$USER_NAME\" -> Success"; then ok "tuna-idbroker: Success for $USER_NAME"
-else bad "tuna-idbroker: Success for $USER_NAME" "not in its journal"; fi
-shot after-sign-in
+check_signed_in "listed-" " with a new local password"
 
 phase "lock and unlock"
 locked() { # yes|no: what gnome-shell told logind
   [ "$(loginctl show-session "$SESSION" -p LockedHint --value 2>/dev/null)" = "$1" ]
 }
-if [ -z "$SESSION" ]; then
-  bad "GDM: the session locks" "there is no session"
-  exit 1
-fi
 # The user's gnome-shell takes the request only once it is up, so ask again.
 end=$((SECONDS + 90))
 until locked yes || [ "$SECONDS" -ge "$end" ]; do
@@ -272,7 +336,7 @@ until locked yes || [ "$SECONDS" -ge "$end" ]; do
 done
 if locked yes; then ok "GDM: the session locks"
 else shot not-locked; bad "GDM: the session locks" "no LockedHint within 90 s"; exit 1; fi
-cursor=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+cursor=$(journal_end)
 [ -n "$cursor" ] || die "the journal has no cursor"
 shot lock-screen
 # Any key raises the prompt, which starts PAM.
