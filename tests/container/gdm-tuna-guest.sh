@@ -3,15 +3,20 @@
 #   gdm-tuna-guest.sh tuna - LIMIT -
 # Signs a person of tuna-idbroker's in at stock GDM's greeter, on its
 # gdm-switchable-auth service, with a virtual keyboard: gnome-shell must draw the
-# broker's web login, and answer it. The provider is mock-oidc.py. The person has
+# broker's web login, and answer it, and then the two prompts that enrol a local
+# password (hsm_type = "soft"). Then it locks that session, and the lock screen
+# must unlock with the password, through the broker and without asking the
+# provider. The provider is mock-oidc.py. The person has
 # a local account of the same name and with a UID in the broker's range, as the
 # broker provisions none yet.
 # Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
 # result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
-# The password and PIN prompts, at sign-in and at the lock screen, are not covered yet (#124).
+# The PIN prompts, which need hsm_type = "tpm", are not covered yet (#124).
 set -uo pipefail
 LIMIT=$3
 USER_NAME=alice@example.org
+# Of this test only; gdm-keyboard.py types it with a US layout.
+LOCAL_PASSWORD=Tunatest-local-1
 RUN=/run/tunatest
 RESULTS=$RUN/results
 # shellcheck source=tests/container/gdm-tuna-journal.sh
@@ -77,6 +82,7 @@ issuer = "http://127.0.0.1"
 client_id = "tuna-login"
 domains = ["example.org"]
 allow = ["domain:example.org"]
+hsm_type = "soft"
 TOML
 # What gdm-switchable-auth includes: authselect's file, replaced for this test by
 # the lines of dist/pam.d/tuna-only.example, except that the session ends with
@@ -198,12 +204,19 @@ shot web-login-code
 keyboard "type "
 if wait_seen 30 '^POST /token 200'; then ok "GDM: gnome-shell draws the web login and answers it"
 else shot web-login-unanswered; bad "GDM: gnome-shell draws the web login and answers it" "no token request"; fi
+# The broker now asks for a new local password, twice. It logs nothing of this:
+# the screenshots show the prompts, and the unlock below that both were answered.
+shot enrol-password
+keyboard "type $LOCAL_PASSWORD"
+shot enrol-password-again
+keyboard "type $LOCAL_PASSWORD"
 
-signed_in() {
+SESSION=''
+signed_in() { # sets SESSION
   local id
   for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
     [ "$(loginctl show-session "$id" -p User -p Service 2>/dev/null | sort | tr '\n' ' ')" != "Service=gdm-switchable-auth User=$USER_ID " ] ||
-      return 0
+      { SESSION=$id; return 0; }
   done
   return 1
 }
@@ -214,6 +227,45 @@ else bad "GDM: $USER_NAME gets a session from gdm-switchable-auth" "none within 
 if wait_seen 5 "Authenticate .*user=\"$USER_NAME\" -> Success"; then ok "tuna-idbroker: Success for $USER_NAME"
 else bad "tuna-idbroker: Success for $USER_NAME" "not in its journal"; fi
 shot after-sign-in
+
+phase "lock and unlock"
+locked() { # yes|no: what gnome-shell told logind
+  [ "$(loginctl show-session "$SESSION" -p LockedHint --value 2>/dev/null)" = "$1" ]
+}
+if [ -z "$SESSION" ]; then
+  bad "GDM: the session locks" "there is no session"
+  exit 1
+fi
+# The user's gnome-shell takes the request only once it is up, so ask again.
+end=$((SECONDS + 90))
+until locked yes || [ "$SECONDS" -ge "$end" ]; do
+  timeout 10 loginctl lock-session "$SESSION"
+  sleep 3
+done
+if locked yes; then ok "GDM: the session locks"
+else shot not-locked; bad "GDM: the session locks" "no LockedHint within 90 s"; exit 1; fi
+cursor=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+[ -n "$cursor" ] || die "the journal has no cursor"
+shot lock-screen
+# Any key raises the prompt, which starts PAM.
+keyboard "type "
+shot unlock-password
+keyboard "type $LOCAL_PASSWORD"
+end=$((SECONDS + 60))
+until locked no || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+why=''
+if ! locked no; then why="still locked after 60 s"
+elif ! wait_seen 5 "^Authenticate service=\"gdm-switchable-auth\" user=\"$USER_NAME\" -> Success"; then
+  why="unlocked without a Success from tuna-idbroker"
+elif journalctl -b --after-cursor="$cursor" --no-pager -o cat | grep '^POST /device' >/dev/null; then
+  why="the provider was asked for a device code"
+fi
+shot after-unlock
+if [ -z "$why" ]; then ok "GDM: the lock screen accepts the local password, without the provider"
+else
+  bad "GDM: the lock screen accepts the local password, without the provider" \
+    "$why: $(journalctl -b --after-cursor="$cursor" --no-pager -o cat | gdm_unlock_stopped_at "$USER_NAME")"
+fi
 timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
 
 phase "done"

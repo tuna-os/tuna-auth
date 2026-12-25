@@ -43,4 +43,17 @@ GdmSession: Worker job (pid:N) died: 6
 $daemon
 JS ERROR: boom" \
   "$({ echo 'JS ERROR: boom'; attempt 0xa1 10; attempt 0xb2 11; echo "$daemon"; echo unrelated; } | gdm_highlights)"
+unlocked() { gdm_unlock_stopped_at "$u"; }
+verdict() { echo "Authenticate service=\"$1\" user=\"$u\" -> $2"; }
+check "the broker's last answer at the lock screen" \
+  "tuna-idbroker answered: service=\"gdm-switchable-auth\" user=\"$u\" -> AuthErr" \
+  "$({ pam gdm-switchable-auth "$u"; verdict gdm-switchable-auth Success; verdict gdm-switchable-auth AuthErr; } | unlocked)"
+check "the lock screen ran another service" "GDM ran gdm-password at the lock screen, and tuna-idbroker answered nothing" \
+  "$(pam gdm-password "$u" | unlocked)"
+check "PAM ran, but the broker has no verdict" \
+  "GDM ran gdm-switchable-auth at the lock screen, and tuna-idbroker answered nothing" \
+  "$(pam gdm-switchable-auth "$u" | unlocked)"
+check "the lock screen started nothing, with gnome-shell's error" \
+  "the lock screen started no PAM service for the name; JS ERROR: boom" \
+  "$({ echo 'JS ERROR: boom'; echo 'JS ERROR: later'; } | unlocked)"
 exit "$failed"

@@ -29,7 +29,7 @@ Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered b
 
 Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, and to a throwaway FreeIPA domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. With both it also checks Kerberos SSO: a directory login gets a ticket into KCM, and the ticket opens a web page. The GDM prompts and the broker's own user database are not done there yet.
 
-Stock GDM with `tuna-idbroker`: a VM test signs in at GDM 51's greeter through the broker's web login, with a mock provider and a local account of the same name, created beforehand, with a UID in the broker's range. CI keeps its screenshots. authselect's default configuration on Fedora locks `enable-switchable-authentication` to false, which the test overrides. A real Fedora system needs the same override, and a `switchable-auth` PAM stack with `pam_tuna`: see [dist/pam.d](dist/pam.d/README.md#web-login-at-gdm-on-fedora). The lock screen's password and PIN prompts are not run yet ([#124](https://github.com/tuna-os/tuna-auth/issues/124)).
+Stock GDM with `tuna-idbroker`: a VM test signs in at GDM 51's greeter through the broker's web login, sets a local password there (`hsm_type = "soft"`), locks the session and unlocks it with that password, with a mock provider and a local account of the same name, created beforehand, with a UID in the broker's range. CI keeps its screenshots. authselect's default configuration on Fedora locks `enable-switchable-authentication` to false, which the test overrides. A real Fedora system needs the same override, and a `switchable-auth` PAM stack with `pam_tuna`: see [dist/pam.d](dist/pam.d/README.md#web-login-at-gdm-on-fedora). The PIN prompts are not run yet ([#124](https://github.com/tuna-os/tuna-auth/issues/124)).
 
 SELinux: on an enforcing system, sshd and `login` reach the broker only with the policy module in [dist/selinux](dist/selinux/README.md).
 
@@ -46,7 +46,7 @@ tests/container/sssd-ad.sh            # the same beside SSSD and a Samba AD DC, 
 SSSDTEST_CLIENT=vm tests/container/sssd-ad.sh # the same DC with a Fedora VM as the client (needs KVM)
 tests/container/sssd-ipa.sh           # the same with a FreeIPA server (podman only)
 SSSDTEST_CLIENT=vm tests/container/sssd-ipa.sh # the same server with the VM as the client (needs KVM)
-tests/container/gdm-tuna.sh           # GDM and gnome-shell 51 in a VM, signs in through the broker's web login (needs KVM)
+tests/container/gdm-tuna.sh           # GDM and gnome-shell 51 in a VM: web login, local password, lock and unlock (needs KVM)
 tests/container/gdm-tuna-journal-test.sh # what gdm-tuna.sh says of a failed sign-in
 tests/container/sssd-ad-limits-test.sh # sssd-ad.sh ends by itself when a container blocks (stub engine)
 tests/container/sssd-ipa-limits-test.sh # the same for sssd-ipa.sh

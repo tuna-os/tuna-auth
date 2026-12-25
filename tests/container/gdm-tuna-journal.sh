@@ -21,6 +21,23 @@ gdm_stopped_at() { # USER
   fi
 }
 
+# Why the lock screen did not accept the password, from the journal since the lock.
+gdm_unlock_stopped_at() { # USER
+  local log line why
+  log=$(cat)
+  if line=$(grep -E "^Authenticate .*user=\"$1\" -> " <<<"$log" | tail -n 1) && [ -n "$line" ]; then
+    why="tuna-idbroker answered: ${line#Authenticate }"
+  elif line=$(grep -F -- " username=$1 " <<<"$log" | grep -E 'initializing PAM; service=' | tail -n 1) &&
+    [ -n "$line" ]; then
+    line=${line#*service=}
+    why="GDM ran ${line%% *} at the lock screen, and tuna-idbroker answered nothing"
+  else
+    why="the lock screen started no PAM service for the name"
+  fi
+  line=$(grep -m 1 -E 'JS ERROR' <<<"$log")
+  echo "$why${line:+; $line}"
+}
+
 # The lines that say where a sign-in stopped, for an annotation: GDM's and PAM's,
 # then gnome-shell's errors. Each once, without what differs between attempts, so
 # that the first attempt's stay within the annotation's size.
