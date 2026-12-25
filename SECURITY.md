@@ -235,8 +235,8 @@ For each reviewer in the gate above. Each item names where to look.
       ASCII digits. For reviewers: that is at most 11,000,000 values, so the
       PIN relies on the TPM's dictionary-attack lockout, whose limits are the
       TPM's own settings (the record's limiter can be rolled back, see above).
-      What remains is offline login at the greeter, and passkey, which needs
-      its own issue and design (`docs/passkeys.md`).
+      What remains is offline login at the greeter, and passkey, designed but
+      not implemented (`docs/passkey-sign-in.md`).
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:

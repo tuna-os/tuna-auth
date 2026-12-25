@@ -30,7 +30,8 @@ Passkeys for apps and browsers are separate from login. `pam_tuna`,
 `tuna-auth-proto`, `tuna-auth-policy`, `tuna-userdb`, and the planned
 `tuna-idbroker` take no `credentialsd` or WebAuthn dependency in this phase.
 Any later broker hook (for example, passkey sign-in to the IdP) needs its own
-issue and design.
+issue and design. Passkey sign-in at login and unlock has a proposed one:
+[passkey-sign-in.md](passkey-sign-in.md).
 
 ## Out-of-repo follow-ups (open)
 
