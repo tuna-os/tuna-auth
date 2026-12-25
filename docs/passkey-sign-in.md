@@ -1,6 +1,8 @@
 # Passkey sign-in at login and unlock
 
-**Status: proposed design. Not implemented, not enabled in any image.** For
+**Status: proposed design; only [slice 1](#implementation-slices), the
+`tuna-auth-passkey` crate, is implemented, and nothing uses it yet. Not enabled
+in any image.** For
 [#113](https://github.com/tuna-os/tuna-auth/issues/113). Passkeys for apps and
 browsers are a separate matter ([passkeys.md](passkeys.md)).
 
@@ -254,7 +256,8 @@ This changes the broker's authentication path, so it reopens the
 
 ## Implementation slices
 
-1. `tuna-auth-passkey` with software-generated test vectors and a fuzz target.
+1. **Implemented.** `tuna-auth-passkey` with software-generated test vectors and
+   a fuzz target.
 2. Record version 2, store and `OfflineAuth` calls. Tests: a version 1 record
    loads with its password and limiter state, and a record without a passkey
    is still written as version 1.
