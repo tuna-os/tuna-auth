@@ -1347,6 +1347,90 @@ mod tests {
         assert_eq!(r.password_limiter, Limiter::new());
     }
 
+    /// A limiter that is locked out at `now`.
+    fn locked_out(now: SystemTime) -> Limiter {
+        let mut limiter = Limiter::new();
+        for _ in 0..Policy::default().lockout_after {
+            limiter.record_failure(now, &Policy::default());
+        }
+        limiter
+    }
+
+    #[test]
+    fn replacing_the_password_clears_only_its_limiter() {
+        let now = t0() + DAY;
+        let offline = ProviderStatus::Unreachable;
+        let (mut r, _) = with_passkey();
+        r.password_limiter = locked_out(now);
+        r.pin_limiter = locked_out(now);
+        r.passkey.as_mut().unwrap().limiter = locked_out(now);
+        let (pin_limiter, passkey) = (r.pin_limiter, r.passkey.clone());
+        let locked = CheckOutcome::Locked(Some(Policy::default().lockout));
+
+        // Enrolment keeps the lockout.
+        r.enroll_password(&soft(), b"new local pw").unwrap();
+        assert_eq!(check_at(&mut r, b"new local pw", offline, now), locked);
+
+        r.replace_password(&soft(), b"new local pw").unwrap();
+        assert_eq!(r.password_limiter, Limiter::new());
+        assert_eq!(r.pin_limiter, pin_limiter);
+        assert!(r.passkey == passkey);
+        assert_eq!(
+            check_at(&mut r, b"new local pw", offline, now),
+            CheckOutcome::Success
+        );
+    }
+
+    #[test]
+    fn a_refused_pin_replacement_changes_nothing() {
+        let mut r = enrolled();
+        r.pin = Some(vec![1; 64]);
+        r.pin_limiter = locked_out(t0());
+        let before = r.clone();
+        assert_eq!(
+            r.replace_pin(&soft(), b"2580"),
+            Err(EnrollError::PinUnsupported)
+        );
+        assert_eq!(r, before);
+    }
+
+    // No wrong PIN reaches the TPM: the limiters are set directly.
+    #[cfg(feature = "tpm")]
+    #[test]
+    #[ignore = "requires swtpm; set TUNA_AUTH_TPM_TCTI and run with --ignored"]
+    fn tpm_replacing_the_pin_clears_only_its_limiter() {
+        let tcti = crate::tpm::tests::swtpm_tcti();
+        let sealer = OfflineSealer::new(HsmType::Tpm, None, Some(&tcti)).unwrap();
+        let now = t0() + DAY;
+
+        let mut r = OfflineRecord::new(t0());
+        r.enroll_password_with(&sealer, b"local pw", tiny())
+            .unwrap();
+        r.enroll_pin_with(&sealer, b"2580", tiny()).unwrap();
+        r.password_limiter = locked_out(now);
+        r.pin_limiter = locked_out(now);
+        let password_limiter = r.password_limiter;
+
+        // Enrolment keeps the lockout.
+        r.enroll_pin(&sealer, b"9753").unwrap();
+        assert_eq!(r.pin_limiter, locked_out(now));
+
+        r.replace_pin(&sealer, b"9753").unwrap();
+        assert_eq!(r.pin_limiter, Limiter::new());
+        assert_eq!(r.password_limiter, password_limiter);
+        assert_eq!(
+            r.check_pin_with(
+                &sealer,
+                b"9753",
+                ProviderStatus::Unreachable,
+                14,
+                now,
+                &TINY
+            ),
+            CheckOutcome::Success
+        );
+    }
+
     /// A version 1 record as the previous release wrote it: a password blob
     /// and a locked-out password limiter.
     fn version_1_bytes(blob: &[u8]) -> Vec<u8> {

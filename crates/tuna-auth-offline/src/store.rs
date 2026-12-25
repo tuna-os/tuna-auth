@@ -684,6 +684,24 @@ mod tests {
     }
 
     #[test]
+    fn a_failed_replacement_keeps_the_password_and_its_limiter() {
+        for at in [FailAt::Write, FailAt::DirSync] {
+            let dir = TestDir::new();
+            let mut store = dir.enrolled();
+            for _ in 0..4 {
+                assert_eq!(check(&store, b"no"), CheckOutcome::WrongSecret);
+            }
+            let before = fs::read(dir.record()).unwrap();
+            store.fail_at = Some(at);
+            assert!(matches!(
+                store.replace_password(UID, &soft(), b"new local pw"),
+                Err(StoreError::Io(_))
+            ));
+            assert_eq!(fs::read(dir.record()).unwrap(), before);
+        }
+    }
+
+    #[test]
     fn soft_sealer_cannot_enroll_a_pin() {
         let dir = TestDir::new();
         let store = dir.enrolled();
