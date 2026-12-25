@@ -169,9 +169,9 @@ done
 [ "$ready" = true ] || { echo "the FreeIPA server did not come up" >&2; exit 2; }
 
 phase "FreeIPA server: create the users, the client's host entry, the access rule, the mock IdP, a certificate and a passkey"
-# 90 s of it are for the package sssd-passkey.
-engine 210 exec "$server" timeout 200 bash /t/sssd-ipa-server.sh provision ||
-  { echo "cannot provision the FreeIPA server (or not within 200 s)" >&2; exit 2; }
+# 190 s of it are for two tries at the package sssd-passkey.
+engine 310 exec "$server" timeout 300 bash /t/sssd-ipa-server.sh provision ||
+  { echo "cannot provision the FreeIPA server (or not within 300 s)" >&2; exit 2; }
 fetch() { # FILE_IN_SERVER NAME
   (umask 077; engine 15 exec "$server" cat "$1" >"$work/$2") && [ -s "$work/$2" ] ||
     { echo "cannot get $2 from the FreeIPA server" >&2; exit 2; }
