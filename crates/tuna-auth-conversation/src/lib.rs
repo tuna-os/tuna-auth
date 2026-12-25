@@ -53,6 +53,15 @@ pub const PASSKEY_FLOOR_MESSAGE: &str = "The security key has too few PIN attemp
 Use your password. To restore the attempts afterwards, enter the key's PIN in another program \
 that checks it, such as your browser's security key settings.";
 
+/// What to tell the person when the key is blocked.
+pub const PASSKEY_BLOCKED_MESSAGE: &str = "The security key is blocked. Use your password. \
+Only a reset recovers the key, which erases its passkeys. An administrator must then remove \
+your enrolment.";
+
+/// What to tell the person when more than one key is connected.
+pub const PASSKEY_MULTIPLE_KEYS_MESSAGE: &str = "More than one security key is connected. \
+Remove all but the one you unlock with, or use your password.";
+
 /// What the broker's probe for the enrolled passkey found.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PasskeyOffer {
@@ -63,8 +72,12 @@ pub enum PasskeyOffer {
     },
     /// No usable key is connected.
     NoKey,
-    /// Too few PIN attempts are left to try one, or the key is blocked.
+    /// Too few PIN attempts are left to try one.
     PinFloor,
+    /// The key is blocked: no PIN attempts are left.
+    Blocked,
+    /// More than one key is connected.
+    MultipleKeys,
 }
 
 /// Result of the broker's passkey check: the stored record's answer, or why
@@ -75,8 +88,9 @@ pub enum PasskeyCheck {
     /// `OfflineAuth::check_passkey`, also for a PIN the key rejected.
     Checked(PasskeyOutcome),
     /// The attempts fell to the floor since the probe; the PIN was not tried.
+    /// Show [`PASSKEY_FLOOR_MESSAGE`].
     PinFloor,
-    /// The key is blocked.
+    /// The key is blocked. Show [`PASSKEY_BLOCKED_MESSAGE`].
     Blocked,
     /// The helper could not be reached.
     NoHelper,
@@ -209,10 +223,15 @@ fn verdict_of(outcome: CheckOutcome) -> Verdict {
 fn passkey_mechanism(offer: PasskeyOffer) -> Mechanism {
     let (key_connected, pin_attempts) = match offer {
         PasskeyOffer::Usable { pin_attempts } => (true, u32::from(pin_attempts)),
-        PasskeyOffer::NoKey | PasskeyOffer::PinFloor => (false, 0),
+        PasskeyOffer::NoKey
+        | PasskeyOffer::PinFloor
+        | PasskeyOffer::Blocked
+        | PasskeyOffer::MultipleKeys => (false, 0),
     };
     let init_instruction = match offer {
         PasskeyOffer::PinFloor => PASSKEY_FLOOR_MESSAGE,
+        PasskeyOffer::Blocked => PASSKEY_BLOCKED_MESSAGE,
+        PasskeyOffer::MultipleKeys => PASSKEY_MULTIPLE_KEYS_MESSAGE,
         PasskeyOffer::Usable { .. } | PasskeyOffer::NoKey => "Insert your security key",
     };
     Mechanism::Passkey {
@@ -274,7 +293,10 @@ impl Conversation {
         {
             let at = match offer {
                 PasskeyOffer::Usable { .. } => 0,
-                PasskeyOffer::NoKey | PasskeyOffer::PinFloor => mechs.len(),
+                PasskeyOffer::NoKey
+                | PasskeyOffer::PinFloor
+                | PasskeyOffer::Blocked
+                | PasskeyOffer::MultipleKeys => mechs.len(),
             };
             mechs.insert(at, passkey_mechanism(offer));
         }

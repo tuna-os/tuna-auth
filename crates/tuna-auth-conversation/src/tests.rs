@@ -349,6 +349,20 @@ fn the_offer_state_sets_the_passkey_request_and_order() {
                 passkey_mechanism(PASSKEY_FLOOR_MESSAGE, false, 0),
             ],
         ),
+        (
+            PasskeyOffer::Blocked,
+            [
+                password_mechanism(),
+                passkey_mechanism(PASSKEY_BLOCKED_MESSAGE, false, 0),
+            ],
+        ),
+        (
+            PasskeyOffer::MultipleKeys,
+            [
+                password_mechanism(),
+                passkey_mechanism(PASSKEY_MULTIPLE_KEYS_MESSAGE, false, 0),
+            ],
+        ),
     ] {
         let mut c = Conversation::new(passkey_cfg(offer));
         assert_eq!(
@@ -436,6 +450,8 @@ fn a_passkey_that_may_not_be_tried_is_never_checked() {
         (USABLE, ""),
         (PasskeyOffer::NoKey, "1234"),
         (PasskeyOffer::PinFloor, "1234"),
+        (PasskeyOffer::Blocked, "1234"),
+        (PasskeyOffer::MultipleKeys, "1234"),
     ] {
         let mut c = Conversation::new(passkey_cfg(offer));
         c.start(t(0));

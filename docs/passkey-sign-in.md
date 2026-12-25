@@ -171,9 +171,13 @@ destroys all its credentials, recovers it. The broker **never tries a PIN when
 - **At unlock, found while probing:** the passkey mechanism is sent with
   `keyConnected: false`, so that no PIN is asked for, and its `initInstruction`
   says that the key has too few PIN attempts left, to use the password, and how
-  to restore them. The password comes first.
+  to restore them. The password comes first. A blocked key (no attempts left) is
+  sent the same way, but its text says to use the password, that only a reset
+  recovers the key and that an administrator must then remove the enrolment.
+  With more than one key connected, the text says to remove all but one.
 - **At unlock, found after the PIN was typed** (the count fell since the
-  probe): the broker shows the same text as an error and answers `MaxTries`.
+  probe): the broker shows the floor text, or the blocked text for a blocked
+  key, as an error and answers `MaxTries`.
 - **At enrolment:** nothing is tried and the login succeeds
   ([Enrolment](#enrolment)).
 - **Recovery:** a correct PIN restores the count. The person signs in or
