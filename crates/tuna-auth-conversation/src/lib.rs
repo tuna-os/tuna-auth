@@ -36,6 +36,12 @@ use tuna_auth_selection::{
 };
 use zeroize::Zeroizing;
 
+/// Whether a typed secret has the shape of a PIN: 6 or 7 ASCII digits. The
+/// local password is longer, so the shape says which of the two was typed.
+pub fn is_pin(secret: &[u8]) -> bool {
+    matches!(secret.len(), 6..=7) && secret.iter().all(u8::is_ascii_digit)
+}
+
 /// Everything a conversation is built from.
 #[derive(Debug)]
 pub struct Config {
@@ -113,7 +119,8 @@ impl fmt::Debug for Outcome {
 enum State {
     New,
     Offered(Vec<Role>),
-    AwaitCheck,
+    /// With the factor to check the secret as, if any is enrolled.
+    AwaitCheck(Option<Factor>),
     Polling,
     Finished,
 }
@@ -158,9 +165,14 @@ impl Conversation {
             ));
         }
         if self.cfg.password || self.cfg.pin {
+            let name = if self.cfg.pin {
+                "PIN or password"
+            } else {
+                "Password"
+            };
             mechs.push(Mechanism::Password {
-                name: "Password".into(),
-                prompt: "Password".into(),
+                name: name.into(),
+                prompt: name.into(),
             });
         }
         let mechs = offer_for_service(
@@ -200,7 +212,8 @@ impl Conversation {
         }
         match (answer, &self.poller) {
             (Answer::Password(secret), _) => {
-                self.state = State::AwaitCheck;
+                let factor = self.factor(secret.expose());
+                self.state = State::AwaitCheck(factor);
                 Outcome::CheckSecret(secret)
             }
             (Answer::Eidp, Some(p)) => {
@@ -212,23 +225,27 @@ impl Conversation {
         }
     }
 
+    /// The factor to check `secret` as. With both enrolled its shape decides
+    /// ([`is_pin`]); with one, it is that one.
+    fn factor(&self, secret: &[u8]) -> Option<Factor> {
+        if self.cfg.pin && (!self.cfg.password || is_pin(secret)) {
+            Some(Factor::Pin)
+        } else {
+            self.cfg.password.then_some(Factor::Password)
+        }
+    }
+
     /// Have the typed password or PIN checked. `check` gets the factor to
-    /// check: the password if one is enrolled, else the PIN. The broker
+    /// check: with both enrolled, the PIN for a secret shaped like one
+    /// ([`is_pin`]) and the password for any other. The broker
     /// implements it with `OfflineAuth::check`, given the secret from
     /// [`Outcome::CheckSecret`] and the clock.
     ///
     /// `check` is called at most once, and not at all unless a secret was
-    /// received. A failed password is never retried as a PIN: that would
-    /// spend the TPM's lockout attempts.
+    /// received. A failed secret is never retried as the other factor: that
+    /// would spend the TPM's lockout attempts, or count one guess twice.
     pub fn on_secret(&mut self, check: impl FnOnce(Factor) -> CheckOutcome) -> Outcome {
-        if !matches!(self.state, State::AwaitCheck) {
-            return self.finish(FAIL);
-        }
-        let factor = if self.cfg.password {
-            Factor::Password
-        } else if self.cfg.pin {
-            Factor::Pin
-        } else {
+        let State::AwaitCheck(Some(factor)) = self.state else {
             return self.finish(FAIL);
         };
         // No wildcard: a new outcome must be given a verdict here.

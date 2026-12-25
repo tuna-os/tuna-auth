@@ -63,13 +63,83 @@ fn empty_offer_falls_through() {
     assert_eq!(o.verdict(), Some(Verdict::AuthInfoUnavail));
 }
 
+/// The password request under its name when a PIN can be typed too.
+fn pin_or_password() -> String {
+    build_request(&[Mechanism::Password {
+        name: "PIN or password".into(),
+        prompt: "PIN or password".into(),
+    }])
+}
+
+#[test]
+fn the_prompt_names_the_pin_only_when_one_is_enrolled() {
+    for (password, pin, expected) in [
+        (true, false, golden("password")),
+        (true, true, pin_or_password()),
+        (false, true, pin_or_password()),
+    ] {
+        let mut c = Conversation::new(Config {
+            pin,
+            ..cfg(Context::Unlock, UserKind::Idp, password, false)
+        });
+        assert_eq!(c.start(t(0)), Outcome::Prompt(expected));
+    }
+}
+
+#[test]
+fn the_shape_of_the_secret_picks_the_factor() {
+    use Factor::{Password, Pin};
+    // What was typed, then the factor with both, only a password, only a PIN.
+    for (typed, both) in [
+        ("123456", Pin),
+        ("1234567", Pin),
+        ("12345", Password),
+        ("12345678", Password),
+        ("12345a", Password),
+        (" 123456", Password),
+        ("-12345", Password),
+        // Six characters that are digits, but not ASCII ones.
+        ("\u{661}\u{662}\u{663}\u{664}\u{665}\u{666}", Password),
+        ("", Password),
+    ] {
+        for (password, pin, expected) in [
+            (true, true, both),
+            (true, false, Password),
+            (false, true, Pin),
+        ] {
+            let mut c = Conversation::new(Config {
+                pin,
+                ..cfg(Context::Unlock, UserKind::Idp, password, false)
+            });
+            c.start(t(0));
+            let reply = format!(
+                r#"{{"authSelection":{{"status":"Ok","password":{{"password":"{typed}"}}}}}}"#
+            );
+            assert!(matches!(c.on_reply(&reply), Outcome::CheckSecret(_)));
+            let mut asked = Vec::new();
+            let out = c.on_secret(|factor| {
+                asked.push(factor);
+                CheckOutcome::Locked(None)
+            });
+            assert_eq!(out, Outcome::Done(Verdict::MaxTries));
+            assert_eq!(asked, [expected], "{typed:?} {password} {pin}");
+            assert_eq!(c.on_secret(not_called), Outcome::Done(Verdict::AuthErr));
+        }
+    }
+}
+
 /// A conversation that waits for the secret to be checked.
 fn awaiting_secret(password: bool, pin: bool) -> Conversation {
     let mut c = Conversation::new(Config {
         pin,
         ..cfg(Context::Unlock, UserKind::Idp, password, false)
     });
-    assert_eq!(c.start(t(0)), Outcome::Prompt(golden("password")));
+    let expected = if pin {
+        pin_or_password()
+    } else {
+        golden("password")
+    };
+    assert_eq!(c.start(t(0)), Outcome::Prompt(expected));
     assert_eq!(
         c.on_reply(REPLY_PW),
         Outcome::CheckSecret("ThePassword".into())
