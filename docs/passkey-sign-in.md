@@ -1,10 +1,10 @@
 # Passkey sign-in at login and unlock
 
 **Status: proposed design; only [slices 1 and 2](#implementation-slices), the
-`tuna-auth-passkey` crate and the passkey in the offline record, and part of
-slice 3, the `tuna-idfido` helper without a CTAP backend, are implemented. The
-broker does not use them yet and passkey is never offered. Not enabled in any
-image.** For
+`tuna-auth-passkey` crate and the passkey in the offline record, part of
+slice 3, the `tuna-idfido` helper without a CTAP backend, and part of slice 4,
+the conversation driver, are implemented. The broker does not use them yet and
+offers no passkey. Not enabled in any image.** For
 [#113](https://github.com/tuna-os/tuna-auth/issues/113). Passkeys for apps and
 browsers are a separate matter ([passkeys.md](passkeys.md)).
 
@@ -52,7 +52,7 @@ no success for a disabled one.
 | `tuna-auth-passkey` (new crate) | Pure: parses authenticator data and the COSE key, verifies assertions. Fuzzed. |
 | `tuna-idbroker` | Challenge, policy, verification. |
 | `tuna-auth-offline` | The passkey in the stored record, its counter and limiter. |
-| `tuna-auth-conversation` | Offers `passkey`, and checks the factor the person chose. Today it never offers it and always checks the password first. |
+| `tuna-auth-conversation` | Offers `passkey`, and checks the factor the person chose. |
 | `pam_tuna`, `tuna-auth-proto` | Unchanged: the `authSelection` JSON passes through. |
 
 The broker has `PrivateDevices=yes` and parses network input, so it gets no
@@ -273,8 +273,10 @@ This changes the broker's authentication path, so it reopens the
    use up a retry), the
    units, the udev rule, the SELinux domain and a fuzz target for the decoders
    (it needs a new entry in the fuzz workflow).
-4. Conversation driver, broker enrolment and unlock, tested in CI against a
-   scripted helper. Tests: with the floor found by the enrolment probe no
+4. **Partly implemented.** Conversation driver, broker enrolment and unlock,
+   tested in CI against a scripted helper. Done: the driver. Remaining: the
+   broker's probe, enrolment, helper connection and unlock; it offers no
+   passkey yet. Tests: with the floor found by the enrolment probe no
    `passkey` mechanism is sent, with it found after the PIN was typed the PIN is
    not tried, and both show the message and end in `Success`.
 5. Greeter login, after offline greeter login exists.

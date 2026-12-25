@@ -249,7 +249,9 @@ For each reviewer in the gate above. Each item names where to look.
       reply; `on_reply` returns it as a `Secret` (wiped on drop, not shown by
       `Debug`). The callback must be `OfflineAuth::check`
       (`crates/tuna-auth-offline/src/service.rs`), which applies the offline
-      policy, the lockout and the sealer to the stored record.
+      policy, the lockout and the sealer to the stored record. The driver can
+      also offer a passkey and map its check (`on_passkey`); the broker does
+      not offer one yet.
 - [ ] Local-password and PIN enrolment (`crates/tuna-idbroker/src/pam.rs`): only after
       an admitted online sign-in at the greeter; whoever completes that sign-in
       chooses the password, of at least 8 characters, and with `tpm` the PIN,

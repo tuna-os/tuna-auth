@@ -485,6 +485,7 @@ impl Broker {
             user_kind: UserKind::Idp,
             password: enrolled.password,
             pin: enrolled.pin,
+            passkey: None,
             device: None,
         });
         let driver::Outcome::Prompt(json) = driver.start(SystemTime::now()) else {

@@ -5,8 +5,12 @@
 //! `tuna-auth-offline` (the outcome of an offline check). It does no I/O: no
 //! sockets, no files, no HTTP, no PAM FFI, no clock (the caller passes `now`),
 //! no TPM. The password or PIN in a reply is handed to the caller, never kept
-//! or printed. Passkey assertions are not verified here (see
-//! `docs/passkeys.md`); passkey is never offered.
+//! or printed.
+//!
+//! Passkey (`docs/passkey-sign-in.md`) is offered only at an unlock, beside an
+//! enrolled password, when the caller says what its probe found
+//! ([`Config::passkey`]). Assertions are not verified here. This is only the
+//! driver part of that design: `tuna-idbroker` does not offer passkey yet.
 //!
 //! Flow:
 //! 1. [`Conversation::start`] returns [`Outcome::Prompt`] (the JSON for
@@ -14,11 +18,13 @@
 //!    offered, so the PAM stack falls through to `pam_unix`.
 //! 2. [`Conversation::on_reply`] takes the `authSelection` reply. It names the
 //!    chosen mechanism and carries what the user typed, so the result is
-//!    [`Outcome::CheckSecret`] (password/PIN) or [`Outcome::Pending`] (eidp).
+//!    [`Outcome::CheckSecret`] (password/PIN), [`Outcome::CheckPasskey`] or
+//!    [`Outcome::Pending`] (eidp).
 //! 3. [`Conversation::on_secret`] has the secret checked by the caller's
 //!    callback and maps the result to a verdict. The broker implements the
 //!    callback with `tuna_auth_offline::OfflineAuth::check`, which applies the
 //!    offline policy, the lockout and the sealer to the stored record.
+//!    [`Conversation::on_passkey`] does the same for a passkey PIN.
 //!    [`Conversation::on_token_response`] feeds token-endpoint bodies.
 //!
 //! A token is never `Success`: it comes back as
@@ -29,7 +35,7 @@ use std::fmt;
 use std::time::SystemTime;
 
 use tuna_auth_deviceflow::{DeviceAuthorization, PollOutcome, Poller};
-use tuna_auth_offline::{CheckOutcome, Factor};
+use tuna_auth_offline::{CheckOutcome, Factor, PasskeyOutcome};
 use tuna_auth_proto::{Secret, Verdict};
 use tuna_auth_selection::{
     Answer, Context, Mechanism, Role, UserKind, build_request, offer_for_service, parse_reply,
@@ -40,6 +46,50 @@ use zeroize::Zeroizing;
 /// local password is longer, so the shape says which of the two was typed.
 pub fn is_pin(secret: &[u8]) -> bool {
     matches!(secret.len(), 6..=7) && secret.iter().all(u8::is_ascii_digit)
+}
+
+/// What to tell the person when the key has too few PIN attempts left.
+pub const PASSKEY_FLOOR_MESSAGE: &str = "The security key has too few PIN attempts left. \
+Use your password. To restore the attempts afterwards, enter the key's PIN in another program \
+that checks it, such as your browser's security key settings.";
+
+/// What the broker's probe for the enrolled passkey found.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasskeyOffer {
+    /// The key is connected and can be tried.
+    Usable {
+        /// The key's remaining PIN attempts.
+        pin_attempts: u8,
+    },
+    /// No usable key is connected.
+    NoKey,
+    /// Too few PIN attempts are left to try one, or the key is blocked.
+    PinFloor,
+}
+
+/// Result of the broker's passkey check: the stored record's answer, or why
+/// the helper got no answer from the key.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[must_use]
+pub enum PasskeyCheck {
+    /// `OfflineAuth::check_passkey`, also for a PIN the key rejected.
+    Checked(PasskeyOutcome),
+    /// The attempts fell to the floor since the probe; the PIN was not tried.
+    PinFloor,
+    /// The key is blocked.
+    Blocked,
+    /// The helper could not be reached.
+    NoHelper,
+    /// The key is no longer there, or another one is connected too.
+    KeyGone,
+    /// Another PIN attempt is in progress.
+    Busy,
+    /// Nobody touched the key in time.
+    TouchTimeout,
+    /// The key refuses until it is removed and reinserted.
+    ReplugNeeded,
+    /// Any other helper failure.
+    HelperFailed,
 }
 
 /// Everything a conversation is built from.
@@ -56,6 +106,9 @@ pub struct Config {
     /// Whether an offline PIN is enrolled and usable, which needs a TPM
     /// (`OfflineAuth::enrolled`).
     pub pin: bool,
+    /// What the probe for an enrolled passkey found; `None` if no passkey is
+    /// enrolled or it may not be offered.
+    pub passkey: Option<PasskeyOffer>,
     /// Device authorization for online login.
     pub device: Option<DeviceAuthorization>,
 }
@@ -71,6 +124,9 @@ pub enum Outcome {
     /// The password or PIN the user typed. Have it checked through
     /// `on_secret`; do not prompt again.
     CheckSecret(Secret),
+    /// The security key PIN the user typed, never empty. Have the key and its
+    /// assertion checked through `on_passkey`; do not prompt again.
+    CheckPasskey(Secret),
     /// Online flow running; poll the token endpoint at this time.
     Pending(SystemTime),
     /// The user approved. Tokens are unvalidated; the broker must validate
@@ -106,6 +162,7 @@ impl fmt::Debug for Outcome {
             Outcome::Prompt(p) => f.debug_tuple("Prompt").field(p).finish(),
             Outcome::Fallthrough => f.write_str("Fallthrough"),
             Outcome::CheckSecret(_) => f.write_str("CheckSecret(<redacted>)"),
+            Outcome::CheckPasskey(_) => f.write_str("CheckPasskey(<redacted>)"),
             Outcome::Pending(t) => f.debug_tuple("Pending").field(t).finish(),
             Outcome::NeedsIdTokenValidation { .. } => {
                 f.write_str("NeedsIdTokenValidation(<redacted>)")
@@ -121,6 +178,7 @@ enum State {
     Offered(Vec<Role>),
     /// With the factor to check the secret as, if any is enrolled.
     AwaitCheck(Option<Factor>),
+    AwaitPasskey,
     Polling,
     Finished,
 }
@@ -134,6 +192,41 @@ pub struct Conversation {
 }
 
 const FAIL: Outcome = Outcome::Done(Verdict::AuthErr);
+
+// No wildcard: a new outcome must be given a verdict here.
+fn verdict_of(outcome: CheckOutcome) -> Verdict {
+    match outcome {
+        CheckOutcome::Success => Verdict::Success,
+        CheckOutcome::WrongSecret | CheckOutcome::Wait(_) => Verdict::AuthErr,
+        CheckOutcome::Locked(_) => Verdict::MaxTries,
+        CheckOutcome::Denied | CheckOutcome::DeniedAndInvalidated => Verdict::PermDenied,
+        CheckOutcome::UseOnline | CheckOutcome::NotEnrolled | CheckOutcome::Unavailable => {
+            Verdict::AuthErr
+        }
+    }
+}
+
+fn passkey_mechanism(offer: PasskeyOffer) -> Mechanism {
+    let (key_connected, pin_attempts) = match offer {
+        PasskeyOffer::Usable { pin_attempts } => (true, u32::from(pin_attempts)),
+        PasskeyOffer::NoKey | PasskeyOffer::PinFloor => (false, 0),
+    };
+    let init_instruction = match offer {
+        PasskeyOffer::PinFloor => PASSKEY_FLOOR_MESSAGE,
+        PasskeyOffer::Usable { .. } | PasskeyOffer::NoKey => "Insert your security key",
+    };
+    Mechanism::Passkey {
+        name: "Passkey".into(),
+        init_instruction: init_instruction.into(),
+        key_connected,
+        pin_request: true,
+        pin_attempts,
+        pin_prompt: "Security key PIN".into(),
+        touch_instruction: "Touch the security key".into(),
+        kerberos: false,
+        crypto_challenge: String::new(),
+    }
+}
 
 impl Conversation {
     /// New conversation; call [`start`](Self::start) first.
@@ -174,6 +267,16 @@ impl Conversation {
                 name: name.into(),
                 prompt: name.into(),
             });
+        }
+        if let Some(offer) = self.cfg.passkey
+            && self.cfg.context == Context::Unlock
+            && self.cfg.password
+        {
+            let at = match offer {
+                PasskeyOffer::Usable { .. } => 0,
+                PasskeyOffer::NoKey | PasskeyOffer::PinFloor => mechs.len(),
+            };
+            mechs.insert(at, passkey_mechanism(offer));
         }
         let mechs = offer_for_service(
             &self.cfg.service,
@@ -216,6 +319,14 @@ impl Conversation {
                 self.state = State::AwaitCheck(factor);
                 Outcome::CheckSecret(secret)
             }
+            // The echoed `kerberos` and `cryptoChallenge` are ignored.
+            (Answer::Passkey { pin, .. }, _)
+                if matches!(self.cfg.passkey, Some(PasskeyOffer::Usable { .. }))
+                    && !pin.expose().is_empty() =>
+            {
+                self.state = State::AwaitPasskey;
+                Outcome::CheckPasskey(pin)
+            }
             (Answer::Eidp, Some(p)) => {
                 let at = p.next_poll_at();
                 self.state = State::Polling;
@@ -248,15 +359,31 @@ impl Conversation {
         let State::AwaitCheck(Some(factor)) = self.state else {
             return self.finish(FAIL);
         };
-        // No wildcard: a new outcome must be given a verdict here.
-        let verdict = match check(factor) {
-            CheckOutcome::Success => Verdict::Success,
-            CheckOutcome::WrongSecret | CheckOutcome::Wait(_) => Verdict::AuthErr,
-            CheckOutcome::Locked(_) => Verdict::MaxTries,
-            CheckOutcome::Denied | CheckOutcome::DeniedAndInvalidated => Verdict::PermDenied,
-            CheckOutcome::UseOnline | CheckOutcome::NotEnrolled | CheckOutcome::Unavailable => {
-                Verdict::AuthErr
-            }
+        let verdict = verdict_of(check(factor));
+        self.finish(Outcome::Done(verdict))
+    }
+
+    /// Have the passkey checked. The broker implements `check` with the helper
+    /// and `OfflineAuth::check_passkey`, given the PIN from
+    /// [`Outcome::CheckPasskey`].
+    ///
+    /// `check` is called at most once, and not at all unless a passkey PIN was
+    /// received. A failed passkey is never retried as another factor.
+    pub fn on_passkey(&mut self, check: impl FnOnce() -> PasskeyCheck) -> Outcome {
+        if !matches!(self.state, State::AwaitPasskey) {
+            return self.finish(FAIL);
+        }
+        // No wildcard: a new result must be given a verdict here.
+        let verdict = match check() {
+            PasskeyCheck::Checked(PasskeyOutcome::Checked(outcome)) => verdict_of(outcome),
+            PasskeyCheck::PinFloor | PasskeyCheck::Blocked => Verdict::MaxTries,
+            PasskeyCheck::Checked(PasskeyOutcome::PossibleClone)
+            | PasskeyCheck::NoHelper
+            | PasskeyCheck::KeyGone
+            | PasskeyCheck::Busy
+            | PasskeyCheck::TouchTimeout
+            | PasskeyCheck::ReplugNeeded
+            | PasskeyCheck::HelperFailed => Verdict::AuthErr,
         };
         self.finish(Outcome::Done(verdict))
     }
