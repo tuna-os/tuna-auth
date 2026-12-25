@@ -1,0 +1,16 @@
+[package]
+name = "tuna-auth-passkey"
+description = "Pure authenticator-data and COSE key parsing and passkey assertion verification"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+repository.workspace = true
+publish.workspace = true
+
+[dependencies]
+ciborium = "0.2.2"
+ring = "0.17"
+
+[lints]
+workspace = true
