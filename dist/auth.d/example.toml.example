@@ -11,5 +11,8 @@ allow = ["domain:example.org"]
 admin = ["user:alice@example.org"]
 offline_max_days = 30
 # Optional: after an online sign-in, set a local password that unlocks the
-# screen without the provider. Only "soft" (a software key) so far.
+# screen without the provider. "soft" uses a software key; "tpm" seals it to
+# the TPM (a broker built with the `tpm` feature, and
+# dist/systemd/tuna-idbroker.service.d/tpm.conf.example). All providers that
+# set it must use the same value.
 # hsm_type = "soft"

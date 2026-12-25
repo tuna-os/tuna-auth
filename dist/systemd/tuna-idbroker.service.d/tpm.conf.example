@@ -1,0 +1,10 @@
+# For hsm_type = "tpm" only. Copy to
+# /etc/systemd/system/tuna-idbroker.service.d/tpm.conf, then run
+# `systemctl daemon-reload`. The broker must be built with the `tpm` feature.
+[Service]
+# The unit's private /dev has no TPM. DevicePolicy keeps every other device out.
+PrivateDevices=no
+DevicePolicy=closed
+DeviceAllow=/dev/tpmrm0 rw
+# /dev/tpmrm0 is tss:tss 0660 on Fedora.
+SupplementaryGroups=tss

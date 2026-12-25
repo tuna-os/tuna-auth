@@ -8,6 +8,11 @@ license.workspace = true
 repository.workspace = true
 publish.workspace = true
 
+[features]
+default = []
+# `hsm_type = "tpm"`. Needs the TPM2 TSS libraries to build.
+tpm = ["tuna-auth-offline/tpm"]
+
 [dependencies]
 tuna-auth-conversation = { path = "../tuna-auth-conversation", version = "0.1.0" }
 tuna-auth-deviceflow = { path = "../tuna-auth-deviceflow", version = "0.1.0" }

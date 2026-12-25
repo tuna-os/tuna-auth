@@ -33,8 +33,8 @@ AmbientCapabilities=
 ProtectSystem=strict
 ProtectHome=yes
 PrivateTmp=yes
-# The TPM-sealed offline cache (a later slice) replaces this with
-# DevicePolicy=closed and DeviceAllow=/dev/tpmrm0 rw.
+# hsm_type = "tpm" needs /dev/tpmrm0: opt in with
+# tuna-idbroker.service.d/tpm.conf.example.
 PrivateDevices=yes
 PrivateIPC=yes
 ProtectHostname=yes

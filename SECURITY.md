@@ -224,9 +224,15 @@ For each reviewer in the gate above. Each item names where to look.
       `crates/tuna-auth-offline/src/store.rs` stores the record there,
       atomically and before a check's outcome is returned; it does not protect
       against someone who can write there or restore an old copy.
-      `tuna-idbroker` calls it for a local password with `hsm_type = "soft"`
-      only, where the key lies beside the records. What remains is PIN and TPM,
-      with the `/dev/tpmrm0` `DeviceAllow`.
+      `tuna-idbroker` calls it for a local password only: with
+      `hsm_type = "soft"`, where the key lies beside the records, or `"tpm"`
+      (the `tpm` feature, off by default), sealed to PCR 7 with no key on
+      disk and never replaced by `soft`. The TPM does not limit password
+      guesses; the record's limiter does. Device access is an opt-in unit
+      drop-in (`dist/systemd/tuna-idbroker.service.d/tpm.conf.example`).
+      What remains is PIN in the broker (and how the prompt offers it beside
+      the password), offline login at the greeter, and passkey, which needs
+      its own issue and design (`docs/passkeys.md`).
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:

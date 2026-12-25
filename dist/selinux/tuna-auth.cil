@@ -137,3 +137,7 @@
 (allow system_dbusd_t tuna_idbroker_t (dbus (send_msg)))
 (allow tuna_idbroker_t systemd_logind_t (dbus (send_msg)))
 (allow systemd_logind_t tuna_idbroker_t (dbus (send_msg)))
+
+; hsm_type = "tpm": the local password is sealed to the TPM, /dev/tpmrm0. The
+; unit must allow the device too (tuna-idbroker.service.d/tpm.conf.example).
+(allow tuna_idbroker_t tpm_device_t (chr_file (getattr open read write ioctl)))

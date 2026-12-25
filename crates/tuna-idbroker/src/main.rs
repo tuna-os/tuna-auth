@@ -17,6 +17,7 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 use std::sync::Arc;
 
+use tuna_auth_offline::HsmType;
 use tuna_idbroker::config::Config;
 use tuna_idbroker::http::Client;
 use tuna_idbroker::logind::LogindLock;
@@ -86,20 +87,30 @@ fn pam_listener(args: &Args) -> Result<UnixListener, String> {
 /// Refresh and revoke tokens on a thread of their own. `None` without a
 /// state directory: nobody is then signed in.
 fn start_sessions(config: &Config) -> Result<Option<Arc<Sessions>>, String> {
+    let state_dir = std::env::var_os("STATE_DIRECTORY");
+    let offline = match (config.hsm_type(), &state_dir) {
+        (None, _) | (Some(HsmType::Soft), None) => None,
+        // Without it, people still sign in online, at the lock screen too.
+        (Some(HsmType::Soft), Some(dir)) => Offline::open(dir.as_ref())
+            .map_err(|e| log::error(&format!("local-password unlock is unavailable: {e}")))
+            .ok(),
+        // A TPM was asked for: without one the broker does not start.
+        (Some(HsmType::Tpm), Some(dir)) => Some(
+            Offline::open_with(dir.as_ref(), HsmType::Tpm, None)
+                .map_err(|e| format!("local-password cache: {e}"))?,
+        ),
+        (Some(HsmType::Tpm), None) => {
+            return Err("hsm_type \"tpm\" needs STATE_DIRECTORY".into());
+        }
+    };
     let Some(registrar) = Registrar::from_env(Client::new()) else {
         log::warn("no STATE_DIRECTORY: online sign-in is unavailable");
         return Ok(None);
     };
     let lock = LogindLock::system().map_err(|e| format!("cannot start a thread: {e}"))?;
     let mut sessions = Sessions::new(Client::new(), registrar).with_screen_lock(Box::new(lock));
-    if config.providers.iter().any(|p| p.hsm_type.is_some())
-        && let Some(dir) = std::env::var_os("STATE_DIRECTORY")
-    {
-        // Without it, people still sign in online, at the lock screen too.
-        match Offline::open(dir.as_ref()) {
-            Ok(offline) => sessions = sessions.with_offline(Arc::new(offline)),
-            Err(e) => log::error(&format!("local-password unlock is unavailable: {e}")),
-        }
+    if let Some(offline) = offline {
+        sessions = sessions.with_offline(Arc::new(offline));
     }
     let sessions = Arc::new(sessions);
     let ticking = sessions.clone();
