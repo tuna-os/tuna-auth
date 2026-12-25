@@ -48,6 +48,8 @@ if [ "$rc" -ne 0 ]; then
   if [ "${GITHUB_ACTIONS:-}" = true ]; then
     # From the start: the versions, the settings and the first attempt.
     vm_annotate "GDM journal highlights" "$(section 'GDM highlights$' | head -n 30 | cut -c1-130)"
+    # Of a password prompt that stayed open, if the run got to one.
+    vm_annotate "GDM prompt trail" "$(section 'GDM prompt trail$' | cut -c1-180)"
     vm_annotate "GDM SELinux denials" "$(section 'SELinux: ' | grep -E '(avc: |^type=SELINUX_ERR )' |
       tail -n 10 | sed -E 's/^type=[A-Z_]+ msg=audit\(.*\) *: *(avc:)/\1/' | cut -c1-400)"
   fi

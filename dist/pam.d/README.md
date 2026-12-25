@@ -36,6 +36,7 @@ in `sssd` unless `with-switchable-auth` is selected. The greeter then uses
 using this dconf override, the `pam_tuna` lines in `switchable-auth`, a mock
 provider, and a local account created beforehand with a UID in the broker's
 range. That account is required because the broker provisions no users yet.
-With `hsm_type = "soft"` it also sets a local password at that sign-in, locks
-the session and unlocks it with the password. The PIN prompts are not tested yet
+The test also has steps for a local password (`hsm_type = "soft"`): set it at
+that sign-in, lock the session and unlock it. No run has passed them yet, so take
+the password prompts, like the PIN prompts, as not tested
 ([#124](https://github.com/tuna-os/tuna-auth/issues/124)).

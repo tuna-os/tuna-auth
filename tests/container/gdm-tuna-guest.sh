@@ -4,7 +4,7 @@
 # Signs a person of tuna-idbroker's in at stock GDM's greeter, on its
 # gdm-switchable-auth service, with a virtual keyboard: gnome-shell must draw the
 # broker's web login, and answer it, and then the two prompts that enrol a local
-# password (hsm_type = "soft"). Then it locks that session, and the lock screen
+# password (hsm_type = "soft"), each seen in GDM's log before it is typed. Then it locks that session, and the lock screen
 # must unlock with the password, through the broker and without asking the
 # provider. The provider is mock-oidc.py. The person has
 # a local account of the same name and with a UID in the broker's range, as the
@@ -147,9 +147,9 @@ keyboard() { # COMMAND
 }
 cursor=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
 [ -n "$cursor" ] || die "the journal has no cursor"
-wait_seen() { # SECONDS PATTERN: in the journal after $cursor
+wait_seen() { # SECONDS PATTERN [COUNT]: lines in the journal after $cursor
   local end=$((SECONDS + $1))
-  until journalctl -b --after-cursor="$cursor" --no-pager -o cat | grep -E -- "$2" >/dev/null; do
+  until [ "$(journalctl -b --after-cursor="$cursor" --no-pager -o cat | grep -c -E -- "$2")" -ge "${3:-1}" ]; do
     [ "$SECONDS" -lt "$end" ] || return 1
     sleep 0.5
   done
@@ -201,15 +201,43 @@ ok "GDM: the greeter starts the web login"
 shot web-login-button
 keyboard "type "
 shot web-login-code
+# From here the journal tells of the password prompts.
+cursor_done=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
+[ -n "$cursor_done" ] || die "the journal has no cursor"
 keyboard "type "
 if wait_seen 30 '^POST /token 200'; then ok "GDM: gnome-shell draws the web login and answers it"
 else shot web-login-unanswered; bad "GDM: gnome-shell draws the web login and answers it" "no token request"; fi
-# The broker now asks for a new local password, twice. It logs nothing of this:
-# the screenshots show the prompts, and the unlock below that both were answered.
-shot enrol-password
-keyboard "type $LOCAL_PASSWORD"
-shot enrol-password-again
-keyboard "type $LOCAL_PASSWORD"
+# The broker now asks for a new local password, twice. It logs nothing of this,
+# so each prompt is awaited in GDM's log, and typed into only once it is there.
+trail() { # CURSOR: for the annotation that gdm-tuna.sh makes of a failure
+  echo "--- GDM prompt trail"
+  journalctl -b --after-cursor="$1" --no-pager -o short-monotonic | gdm_prompt_trail
+  echo "--- end of the trail"
+}
+# Requests and replies are counted from "Done", whose reply is the first.
+seen_since_done() { # PATTERN COUNT [SECONDS]
+  local cursor=$cursor_done
+  wait_seen "${3:-30}" "$1" "$2"
+}
+enrolled() {
+  seen_since_done "$GDM_ASKED" 1 || return 1
+  shot enrol-password
+  keyboard "type $LOCAL_PASSWORD"
+  seen_since_done "$GDM_ASKED" 2 || return 1
+  shot enrol-password-again
+  keyboard "type $LOCAL_PASSWORD"
+  seen_since_done "$GDM_ANSWERED" 3
+}
+# A third prompt would mean that a password was refused.
+if enrolled && ! seen_since_done "$GDM_ASKED" 3 5; then
+  ok "GDM: gnome-shell draws both enrolment prompts and answers them"
+else
+  shot enrolment-stopped
+  bad "GDM: gnome-shell draws both enrolment prompts and answers them" \
+    "$(journalctl -b --after-cursor="$cursor_done" --no-pager -o cat | gdm_enrol_stopped_at "$USER_NAME")"
+  trail "$cursor_done"
+  exit 1
+fi
 
 SESSION=''
 signed_in() { # sets SESSION
@@ -249,12 +277,18 @@ cursor=$(journalctl -b -n 0 --show-cursor | sed -n 's/^-- cursor: //p')
 shot lock-screen
 # Any key raises the prompt, which starts PAM.
 keyboard "type "
-shot unlock-password
-keyboard "type $LOCAL_PASSWORD"
-end=$((SECONDS + 60))
-until locked no || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+# The password goes only into a prompt that was asked for.
+prompted=false
+if wait_seen 30 "$GDM_ASKED"; then
+  prompted=true
+  shot unlock-password
+  keyboard "type $LOCAL_PASSWORD"
+  end=$((SECONDS + 60))
+  until locked no || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+fi
 why=''
-if ! locked no; then why="still locked after 60 s"
+if [ "$prompted" != true ]; then why="no password prompt within 30 s"
+elif ! locked no; then why="still locked after 60 s"
 elif ! wait_seen 5 "^Authenticate service=\"gdm-switchable-auth\" user=\"$USER_NAME\" -> Success"; then
   why="unlocked without a Success from tuna-idbroker"
 elif journalctl -b --after-cursor="$cursor" --no-pager -o cat | grep '^POST /device' >/dev/null; then
@@ -265,6 +299,7 @@ if [ -z "$why" ]; then ok "GDM: the lock screen accepts the local password, with
 else
   bad "GDM: the lock screen accepts the local password, without the provider" \
     "$why: $(journalctl -b --after-cursor="$cursor" --no-pager -o cat | gdm_unlock_stopped_at "$USER_NAME")"
+  trail "$cursor"
 fi
 timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
 

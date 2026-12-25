@@ -21,21 +21,76 @@ gdm_stopped_at() { # USER
   fi
 }
 
+# The greeter's prompts, as GDM's daemon logs each request and reply with debug on.
+GDM_ASKED='GdmSession: custom JSON request for service'
+GDM_ANSWERED='GdmSession: user replied with custom JSON'
+
+# tuna-idbroker's last answer for USER in LOG. Fails without one.
+gdm_verdict() { # USER LOG
+  local line
+  line=$(grep -E "^Authenticate .*user=\"$1\" -> " <<<"$2" | tail -n 1)
+  [ -n "$line" ] && echo "tuna-idbroker answered: ${line#Authenticate }"
+}
+
+# REASON, and gnome-shell's first error in LOG.
+gdm_with_error() { # REASON LOG
+  local line
+  line=$(grep -m 1 -E 'JS ERROR' <<<"$2")
+  echo "$1${line:+; $line}"
+}
+
+# How far the enrolment of a local password got, from the journal since just
+# before "Done" of the web login: the first answer in it is that one.
+gdm_enrol_stopped_at() { # USER
+  local log asked answered why verdict
+  log=$(cat)
+  asked=$(grep -c -F -- "$GDM_ASKED" <<<"$log")
+  answered=$(grep -c -F -- "$GDM_ANSWERED" <<<"$log")
+  case $asked in
+    0)
+      if grep -q '^GET /jwks 200' <<<"$log"; then
+        why="the broker fetched the provider's keys, but no password prompt was sent"
+      else
+        why="the broker did not fetch the provider's keys, and no password prompt was sent"
+      fi
+      ;;
+    1)
+      if [ "$answered" -lt 2 ]; then why="the first password prompt was sent, and not answered"
+      else why="the first password prompt was answered, and no second one was sent"; fi
+      ;;
+    2)
+      if [ "$answered" -lt 3 ]; then why="the second password prompt was sent, and not answered"
+      else why="both password prompts were answered"; fi
+      ;;
+    *) why="$asked password prompts were sent, not 2" ;;
+  esac
+  ! verdict=$(gdm_verdict "$1" "$log") || why="$why; $verdict"
+  gdm_with_error "$why" "$log"
+}
+
 # Why the lock screen did not accept the password, from the journal since the lock.
 gdm_unlock_stopped_at() { # USER
   local log line why
   log=$(cat)
-  if line=$(grep -E "^Authenticate .*user=\"$1\" -> " <<<"$log" | tail -n 1) && [ -n "$line" ]; then
-    why="tuna-idbroker answered: ${line#Authenticate }"
+  if why=$(gdm_verdict "$1" "$log"); then
+    :
   elif line=$(grep -F -- " username=$1 " <<<"$log" | grep -E 'initializing PAM; service=' | tail -n 1) &&
     [ -n "$line" ]; then
     line=${line#*service=}
     why="GDM ran ${line%% *} at the lock screen, and tuna-idbroker answered nothing"
+    why="$why (prompts sent: $(grep -c -F -- "$GDM_ASKED" <<<"$log"), answered: $(grep -c -F -- "$GDM_ANSWERED" <<<"$log"))"
   else
     why="the lock screen started no PAM service for the name"
   fi
-  line=$(grep -m 1 -E 'JS ERROR' <<<"$log")
-  echo "$why${line:+; $line}"
+  gdm_with_error "$why" "$log"
+}
+
+# The end of what led to a prompt that stayed open, from `journalctl -o
+# short-monotonic`: GDM's, PAM's, gnome-shell's and the mock provider's lines,
+# in order and with repeats, without the host's name.
+gdm_prompt_trail() {
+  grep -E 'gnome-shell\[[0-9]+\]|custom JSON|pam_tuna|GdmSessionWorker: (initializing PAM|authenticat)|: (GET|POST) /[^ ]* [0-9]{3}$' |
+    sed -E 's/^\[ *([0-9.]+)\] [^ ]+ /\1 /' | tail -n 20
 }
 
 # The lines that say where a sign-in stopped, for an annotation: GDM's and PAM's,
