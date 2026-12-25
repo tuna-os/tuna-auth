@@ -5,7 +5,8 @@
 #
 #   tests/container/gdm-tuna.sh [TARGET_DIR]
 #
-# Screenshots go to $GDMTEST_OUT, by default TARGET_DIR/gdm-screenshots.
+# Screenshots go to $GDMTEST_OUT, by default TARGET_DIR/gdm-screenshots. A failed
+# run on GitHub ends with annotations, which can be read without a login.
 set -euo pipefail
 cd "$(dirname "$0")/../.."
 # shellcheck source=tests/container/sssd-vm-summary.sh
@@ -37,5 +38,17 @@ rc=0
 timeout --foreground -k 5 $((LIMIT + 30)) "$ENGINE" run --name "$name" --device /dev/kvm \
   -v "$work:/t:ro,z" -v "$OUT:/out:z" "$IMAGE" bash /t/sssd-vm.sh tuna - "$LIMIT" 2>&1 |
   tee "$work/client.log" || rc=$?
-[ "$rc" -eq 0 ] || vm_summary "$work/client.log" "$work" || true
+# What vm_summary leaves out: GDM's part, and the denials that do not name tuna,
+# as those of xdm_t need not. At most 4096 characters each.
+section() { # HEADING_PATTERN: its lines in the guest's output
+  awk -v heading="^--- $1" '/^(---|===) / { on = $0 ~ heading; next } on' "$work/client.log"
+}
+if [ "$rc" -ne 0 ]; then
+  vm_summary "$work/client.log" "$work" || true
+  if [ "${GITHUB_ACTIONS:-}" = true ]; then
+    vm_annotate "GDM journal highlights" "$(section 'GDM highlights$' | tail -n 30 | cut -c1-130)"
+    vm_annotate "GDM SELinux denials" "$(section 'SELinux: ' | grep -E '(avc: |^type=SELINUX_ERR )' |
+      tail -n 10 | sed -E 's/^type=[A-Z_]+ msg=audit\(.*\) *: *(avc:)/\1/' | cut -c1-400)"
+  fi
+fi
 exit "$rc"

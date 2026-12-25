@@ -29,7 +29,7 @@ Passkeys for apps and browsers ([docs/passkeys.md](docs/passkeys.md)): covered b
 
 Coexistence with SSSD (FreeIPA, Active Directory): [docs/test-plan-sssd.md](docs/test-plan-sssd.md). CI runs `pam_tuna` beside SSSD joined to a throwaway Samba AD domain, and to a throwaway FreeIPA domain, with a scripted broker and then with `tuna-idbroker`, which does not start when SSSD serves one of its domains too. With both it also checks Kerberos SSO: a directory login gets a ticket into KCM, and the ticket opens a web page. The GDM prompts and the broker's own user database are not done there yet.
 
-Stock GDM with `tuna-idbroker`: a VM test signs in at GDM 51's greeter through the broker's web login, with a mock provider and a local account of the same name, and CI keeps its screenshots. The lock screen's password and PIN prompts are not run there yet.
+Stock GDM with `tuna-idbroker`: a VM test signs in at GDM 51's greeter through the broker's web login, with a mock provider and a local account of the same name whose UID is in the broker's range, and CI keeps its screenshots. The lock screen's password and PIN prompts are not run there yet.
 
 SELinux: on an enforcing system, sshd and `login` reach the broker only with the policy module in [dist/selinux](dist/selinux/README.md).
 

@@ -4,7 +4,8 @@
 # Signs a person of tuna-idbroker's in at stock GDM's greeter, on its
 # gdm-switchable-auth service, with a virtual keyboard: gnome-shell must draw the
 # broker's web login, and answer it. The provider is mock-oidc.py. The person has
-# a local account of the same name, as the broker provisions none yet.
+# a local account of the same name and with a UID in the broker's range, as the
+# broker provisions none yet.
 # Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
 # result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
 set -uo pipefail
@@ -25,6 +26,10 @@ if [ "$LIMIT" != checks ]; then
   if [ "$rc" -ne 0 ]; then
     echo "--- mock provider journal"; timeout 10 journalctl -b -u mock-oidc.service --no-pager -o cat | tail -n 30
     echo "--- GDM and greeter journal"; timeout 10 journalctl -b --no-pager -o short-monotonic | grep -iE 'gdm|pam|gnome-shell' | tail -n 150
+    # gdm-tuna.sh makes an annotation of these: what says where a sign-in stopped.
+    echo "--- GDM highlights"; timeout 10 journalctl -b --no-pager -o cat |
+      grep -E 'GdmSessionWorker: (initializing PAM|found PAM service|PAM service|authenticat)|pam_tuna|PAM (unable|adding faulty)|pam_[a-z_]+\(gdm-|JS ERROR|-CRITICAL' |
+      tail -n 30
   fi
   echo "--- SELinux: $(getenforce); all AVC denials since boot"
   timeout 20 ausearch --input-logs -m AVC,USER_AVC,SELINUX_ERR -ts boot -i 2>&1
@@ -67,10 +72,11 @@ domains = ["example.org"]
 allow = ["domain:example.org"]
 TOML
 # What gdm-switchable-auth includes: authselect's file, replaced for this test by
-# the stack of dist/pam.d/tuna-only.example.
+# the stack of dist/pam.d/tuna-only.example. With `debug`, the module logs what it
+# returns, which says after a failure whether PAM got to it.
 rm -f /etc/pam.d/switchable-auth
 cat >/etc/pam.d/switchable-auth <<'PAM'
-auth     [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so
+auth     [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so debug
 auth     sufficient pam_unix.so try_first_pass nullok
 auth     required   pam_deny.so
 account  [success=done user_unknown=ignore authinfo_unavail=ignore ignore=ignore default=die] pam_tuna.so
@@ -78,7 +84,9 @@ account  required   pam_unix.so
 password include    system-auth
 session  include    system-auth
 PAM
-useradd --badname -m "$USER_NAME" || die "cannot create $USER_NAME"
+# The first UID of the broker's range: pam_tuna takes a Success for no account
+# outside it (TUNA_UIDS in crates/pam_tuna/src/relay.rs). -l: no huge lastlog.
+useradd --badname -l -u 2000300000 -m "$USER_NAME" || die "cannot create $USER_NAME"
 USER_ID=$(id -u "$USER_NAME")
 restorecon -RF /usr/lib64/security/pam_tuna.so /etc/systemd/system /usr/lib/sysusers.d/tuna-idbroker.conf \
   /etc/tuna /etc/pam.d /home || die "cannot label the files"
@@ -123,22 +131,46 @@ shot() { # NAME: after the screen has settled, and time for the host to save it
   sleep 4
 }
 timeout 90 systemctl start gdm.service || die "gdm.service did not start"
-wait_seen 90 'GNOME Shell started' || echo "no start message from the greeter's GNOME Shell"
+# gnome-shell logs no start message in its greeter mode, so: logind's session.
+greeter_session() {
+  local id
+  for id in $(loginctl list-sessions --no-legend | awk '{print $1}'); do
+    [ "$(loginctl show-session "$id" -p Class --value 2>/dev/null)" != greeter ] || return 0
+  done
+  return 1
+}
+end=$((SECONDS + 90))
+until greeter_session || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+greeter_session || echo "logind has no greeter session"
+sleep 10
+shot greeter
+# How far GDM got with the typed name, for a failed check.
+stopped_at() {
+  local line
+  if wait_seen 0 'PAM service gdm-switchable-auth was not found'; then
+    echo "GDM does not find the PAM service gdm-switchable-auth"
+  elif line=$(journalctl -b --after-cursor="$cursor" --no-pager -o cat |
+    grep -E 'initializing PAM; service=gdm-switchable-auth' | tail -n 1) && [ -n "$line" ]; then
+    echo "no device authorization, though GDM ran PAM: ${line#*initializing PAM; }"
+  else
+    echo "GDM started no gdm-switchable-auth conversation: the greeter did not take the name"
+  fi
+}
 
 phase "web login"
-# The greeter is up some time after its session is. Until then keys are lost. The
+# The greeter takes keys some time after its session starts. The
 # provider is asked for a device code once PAM is at work for the typed name.
 asked=false
 for attempt in 1 2 3 4 5 6; do
   keyboard "type $USER_NAME"
   if wait_seen 20 '^POST /device 200'; then asked=true; break; fi
-  echo "attempt $attempt: the broker has not asked the provider"
+  echo "attempt $attempt: $(stopped_at)"
   keyboard esc
   sleep 2
 done
 if [ "$asked" != true ]; then
   shot no-web-login
-  bad "GDM: the greeter starts the web login" "no device authorization"
+  bad "GDM: the greeter starts the web login" "$(stopped_at)"
   exit 1
 fi
 ok "GDM: the greeter starts the web login"
