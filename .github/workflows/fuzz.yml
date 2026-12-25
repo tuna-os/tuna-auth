@@ -35,6 +35,7 @@ jobs:
           - idfido_protocol
           - idtoken_split
           - passkey_parse
+          - selection_parse
           - userdb_serve
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

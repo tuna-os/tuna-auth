@@ -368,6 +368,7 @@ dependencies = [
  "tuna-auth-idtoken",
  "tuna-auth-passkey",
  "tuna-auth-proto",
+ "tuna-auth-selection",
  "tuna-idfido",
  "tuna-userdb",
 ]
@@ -395,6 +396,15 @@ version = "0.1.0"
 name = "tuna-auth-proto"
 version = "0.1.0"
 dependencies = [
+ "zeroize",
+]
+
+[[package]]
+name = "tuna-auth-selection"
+version = "0.1.0"
+dependencies = [
+ "serde_json",
+ "tuna-auth-proto",
  "zeroize",
 ]
 
