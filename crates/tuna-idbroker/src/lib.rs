@@ -13,3 +13,4 @@ pub mod log;
 pub mod pam;
 pub mod registration;
 pub mod server;
+pub mod session;

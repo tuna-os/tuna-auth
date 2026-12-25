@@ -31,11 +31,12 @@ dependencies. The caller injects time (`SystemTime`).
    itself is allowed). `force_access_check_with_provider` refuses offline
    login. A user last seen as disabled is never allowed offline.
 
-A removed user yields `RevokeAndForget`; the broker does the RFC 7009
-revocation itself later.
+A removed user yields `RevokeAndForget`; the broker then forgets the user and
+does the RFC 7009 revocation.
 
 ## Out of scope (follow-ups)
 
-The actual RFC 7009 call, driving `Connectivity`/`decide()`, sending `LockSession`
-(all for `tuna-idbroker`, PR #3), the Google fixed client (needs an owner-registered Google Cloud
-project), and wiring into `tuna-idbroker`.
+`tuna-idbroker`'s `session` module makes the refresh and revocation calls and
+drives `Connectivity`/`decide()`. Sending `LockSession` to the session and lock
+screen is still to do, as is the Google fixed client (needs an owner-registered
+Google Cloud project).

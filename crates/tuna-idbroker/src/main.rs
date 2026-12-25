@@ -18,7 +18,10 @@ use std::process::ExitCode;
 use std::sync::Arc;
 
 use tuna_idbroker::config::Config;
+use tuna_idbroker::http::Client;
 use tuna_idbroker::pam::Broker;
+use tuna_idbroker::registration::Registrar;
+use tuna_idbroker::session::Sessions;
 use tuna_idbroker::{log, server};
 
 const DEFAULT_CONFIG_DIR: &str = "/etc/tuna/auth.d";
@@ -78,6 +81,22 @@ fn pam_listener(args: &Args) -> Result<UnixListener, String> {
     Ok(l)
 }
 
+/// Refresh and revoke tokens on a thread of their own. No backend signs
+/// anybody in yet, so there is nothing for it to do; the first backend takes
+/// a clone of the `Arc`.
+fn start_sessions() -> Result<(), String> {
+    let Some(registrar) = Registrar::from_env(Client::new()) else {
+        log::warn("no STATE_DIRECTORY: tokens will not be refreshed");
+        return Ok(());
+    };
+    let sessions = Arc::new(Sessions::new(Client::new(), registrar));
+    std::thread::Builder::new()
+        .name("sessions".into())
+        .spawn(move || sessions.run())
+        .map_err(|e| format!("cannot start a thread: {e}"))?;
+    Ok(())
+}
+
 fn run() -> Result<(), String> {
     let args = parse_args()?;
     let config = Config::load_dir(&args.config_dir).map_err(|e| e.to_string())?;
@@ -99,6 +118,7 @@ fn run() -> Result<(), String> {
         config.providers.len()
     ));
     let broker = Arc::new(Broker::new(config));
+    start_sessions()?;
     let _ = sd_notify::notify(&[sd_notify::NotifyState::Ready]);
     server::serve_pam(listener, broker).map_err(|e| e.to_string())
 }
