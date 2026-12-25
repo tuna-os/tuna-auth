@@ -14,7 +14,7 @@ use tuna_idfido::{Reply, Request, read_frame, write_frame};
 pub const SOCKET: &str = "/run/tuna-idfido/socket";
 /// Longest wait for the answer to a probe, which needs nothing from anybody.
 pub(crate) const PROBE_WAIT: Duration = Duration::from_secs(5);
-/// Longest wait for an assertion: a PIN check and a touch.
+/// Longest wait for an assertion or a new credential: a PIN check and a touch.
 pub(crate) const TOUCH_WAIT: Duration = Duration::from_secs(60);
 /// Longest wait for the helper to take the request.
 const SEND_WAIT: Duration = Duration::from_secs(5);
