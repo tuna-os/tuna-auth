@@ -156,6 +156,60 @@ fn only_https_or_loopback_http() {
     }
 }
 
+/// Well-formed to the eye, but no request can be built from them: the
+/// provider is never contacted, so it is not blamed.
+#[test]
+fn urls_the_library_cannot_send_are_refused() {
+    let long = format!("http://127.0.0.1:1/{}", "a".repeat(70_000));
+    for url in [
+        "http://127.0.0.1:1/<",
+        "http://127.0.0.1:1/>",
+        "http://127.0.0.1:1/`",
+        "http://127.0.0.1:1/?q=<",
+        "http://127.0.0.1:1/?q=\"",
+        &long,
+    ] {
+        let e = short().post_form(url, "a=1", None).err();
+        assert_eq!(e, Some(Error::RefusedUrl), "{url:.40}");
+    }
+}
+
+/// Whatever the URL check lets through, the library can send.
+#[test]
+fn every_accepted_url_can_be_sent() {
+    let l = TcpListener::bind("127.0.0.1:0").expect("bind");
+    let base = format!("http://{}/", l.local_addr().expect("address"));
+    thread::spawn(move || {
+        for s in l.incoming() {
+            let mut s = s.expect("accept");
+            read_request(&mut s);
+            let _ = s.write_all(b"HTTP/1.1 200 OK\r\nContent-Length: 0\r\n\r\n");
+        }
+    });
+    for c in (b'!'..=b'~').map(char::from) {
+        for url in [format!("{base}p{c}x"), format!("{base}p?q={c}x")] {
+            match client().get(&url, None) {
+                Ok(r) => assert_eq!(r.status, 200, "{url}"),
+                Err(e) => assert_eq!(e, Error::RefusedUrl, "{url}"),
+            }
+        }
+    }
+}
+
+#[test]
+fn an_oversized_authorization_value_is_refused() {
+    let (url, rx) = reply("200 OK", "", "");
+    let huge = "a".repeat(200_000);
+    let e = client().get(&url, Some(&huge)).err();
+    assert_eq!(e, Some(Error::BadHeader));
+    assert!(rx.try_recv().is_err(), "nothing was sent");
+
+    // A large token still goes through.
+    let large = "a".repeat(32 * 1024);
+    let r = client().get(&url, Some(&large)).expect("response");
+    assert_eq!(r.status, 200);
+}
+
 /// Nothing listens on port 1: these pass the URL check and fail to connect.
 #[test]
 fn loopback_and_https_urls_are_accepted() {
@@ -266,7 +320,8 @@ fn failures_are_told_apart() {
     let e = client()
         .get("https://provider.invalid/", None)
         .expect_err("no such host");
-    assert!(e.is_unreachable(), "{e:?}");
+    assert_eq!(e, Error::Dns);
+    assert!(e.is_unreachable());
 
     let e = client()
         .get("http://127.0.0.1:1/", Some("a\r\nb"))

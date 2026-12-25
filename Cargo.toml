@@ -19,8 +19,9 @@ sd-notify = "0.5"
 serde = { version = "1", features = ["derive"] }
 toml = { version = "1", default-features = false, features = ["parse", "serde", "std"] }
 # rustls with ring only: no aws-lc, no OpenSSL. Certificates are checked
-# against the system trust store (platform-verifier).
-ureq = { version = "3.3", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
+# against the system trust store (platform-verifier). Patch updates only: the
+# broker wraps the resolver, an API that ureq may change in a minor release.
+ureq = { version = "~3.6", default-features = false, features = ["rustls-no-provider", "platform-verifier"] }
 rustls = { version = "0.23", default-features = false, features = ["ring", "std"] }
 
 [workspace.lints.rust]

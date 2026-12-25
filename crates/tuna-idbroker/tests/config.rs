@@ -130,3 +130,30 @@ fn missing_dir_is_empty() {
     let c = Config::load_dir(std::path::Path::new("/nonexistent/tuna")).unwrap();
     assert!(c.providers.is_empty());
 }
+
+/// What the transport could not, or should not, send is refused at start.
+#[test]
+fn rejects_issuers_the_transport_refuses() {
+    let long = format!("https://idp.example/{}", "a".repeat(70_000));
+    for bad in [
+        "http://[::1]evil.com",
+        "http://localhost:abc",
+        "https://[idp.example]/",
+        "https://idp.example:/",
+        "https://idp.example:x/",
+        "https://idp.example:65536/",
+        "https://:443/",
+        "https://idp!.example/",
+        "https://idp .example/",
+        "https://idp.example/a b",
+        "https://idp.example/\n",
+        "https://idp.exämple/",
+        "https://idp.example/ä",
+        "https://idp.example/<",
+        "https://idp.example/`",
+        &long,
+    ] {
+        let err = one(&with("issuer", &format!("{bad:?}"))).unwrap_err();
+        assert!(err.contains("not a plain URL"), "{bad:.40}: {err:.80}");
+    }
+}

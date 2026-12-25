@@ -18,8 +18,11 @@ use std::net::Ipv6Addr;
 use std::sync::Arc;
 use std::time::Duration;
 
-use ureq::http::{HeaderValue, Response as HttpResponse, header};
+use ureq::config::Config;
+use ureq::http::{HeaderValue, Response as HttpResponse, Uri, header};
 use ureq::tls::{RootCerts, TlsConfig};
+use ureq::unversioned::resolver::{DefaultResolver, ResolvedSocketAddrs, Resolver};
+use ureq::unversioned::transport::{DefaultConnector, NextTimeout};
 use ureq::{Agent, Body};
 use zeroize::Zeroizing;
 
@@ -27,6 +30,8 @@ pub const CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 /// For the whole exchange: name lookup to the last byte of the body.
 pub const TOTAL_TIMEOUT: Duration = Duration::from_secs(20);
 pub const MAX_RESPONSE_BYTES: usize = 1 << 20;
+/// Room for a large token, and well within what ureq can put in one header.
+const MAX_AUTHORIZATION_BYTES: usize = 64 * 1024;
 
 /// An answer from a provider, whatever its status. A 3xx is not followed.
 pub struct Response {
@@ -47,7 +52,7 @@ impl fmt::Debug for Response {
 pub enum Error {
     /// Not `https://` (or loopback `http://`), or not a plain URL.
     RefusedUrl,
-    /// The `Authorization` value cannot be sent in a header.
+    /// The `Authorization` value cannot be sent in a header, or is too long.
     BadHeader,
     /// The name did not resolve.
     Dns,
@@ -107,6 +112,11 @@ pub(crate) fn check_url(url: &str) -> Result<(), UrlError> {
     if !url.bytes().all(|b| b.is_ascii_graphic()) || url.contains('#') {
         return Err(UrlError::Malformed);
     }
+    // The library's own parser, which also limits the length and the
+    // characters of the path: what passes here can be sent.
+    if url.parse::<Uri>().is_err() {
+        return Err(UrlError::Malformed);
+    }
     let authority = rest.split(['/', '?']).next().unwrap_or("");
     // `end` is where the host stops and an optional `:port` begins.
     let end = if authority.starts_with('[') {
@@ -137,6 +147,26 @@ pub(crate) fn check_url(url: &str) -> Result<(), UrlError> {
     Ok(())
 }
 
+/// ureq's resolver passes a failed lookup on as an I/O error, which would
+/// look like a failed connection. Report it as a name that did not resolve.
+#[derive(Debug, Default)]
+struct Lookup(DefaultResolver);
+
+impl Resolver for Lookup {
+    fn resolve(
+        &self,
+        uri: &Uri,
+        config: &Config,
+        timeout: NextTimeout,
+    ) -> Result<ResolvedSocketAddrs, ureq::Error> {
+        // A lookup that runs out of time is `Error::Timeout`, not `Io`.
+        self.0.resolve(uri, config, timeout).map_err(|e| match e {
+            ureq::Error::Io(_) => ureq::Error::HostNotFound,
+            other => other,
+        })
+    }
+}
+
 /// Keeps no connection open between requests.
 #[derive(Debug, Clone)]
 pub struct Client {
@@ -163,7 +193,7 @@ impl Client {
             .root_certs(RootCerts::PlatformVerifier)
             .unversioned_rustls_crypto_provider(Arc::new(ring))
             .build();
-        let agent = Agent::config_builder()
+        let config = Agent::config_builder()
             .tls_config(tls)
             .proxy(None)
             .max_redirects(0)
@@ -174,8 +204,8 @@ impl Client {
             .max_idle_connections_per_host(0)
             .user_agent(concat!("tuna-idbroker/", env!("CARGO_PKG_VERSION")))
             .accept("application/json")
-            .build()
-            .new_agent();
+            .build();
+        let agent = Agent::with_parts(config, DefaultConnector::new(), Lookup::default());
         Client { agent }
     }
 
@@ -234,6 +264,9 @@ fn prepare(url: &str, authorization: Option<&str>) -> Result<Option<HeaderValue>
     check_url(url).map_err(|_| Error::RefusedUrl)?;
     authorization
         .map(|a| {
+            if a.len() > MAX_AUTHORIZATION_BYTES {
+                return Err(Error::BadHeader);
+            }
             let mut v = HeaderValue::from_str(a).map_err(|_| Error::BadHeader)?;
             v.set_sensitive(true);
             Ok(v)
