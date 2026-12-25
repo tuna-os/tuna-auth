@@ -232,8 +232,8 @@ For each reviewer in the gate above. Each item names where to look.
       guesses; the record's limiter does. Device access is an opt-in unit
       drop-in (`dist/systemd/tuna-idbroker.service.d/tpm.conf.example`).
       What remains is PIN in the broker (and how the prompt offers it beside
-      the password), offline login at the greeter, and passkey, which needs
-      its own issue and design (`docs/passkeys.md`).
+      the password), offline login at the greeter, and passkey, designed but
+      not implemented (`docs/passkey-sign-in.md`).
       Nothing is enabled in any image. (Verifier and parameter floor:
       `crates/tuna-auth-offline`; offline-access decisions:
       [`docs/offline-policy.md`](docs/offline-policy.md); limiter:
