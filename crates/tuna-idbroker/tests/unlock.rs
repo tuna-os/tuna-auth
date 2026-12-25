@@ -656,43 +656,28 @@ fn removing_a_user_removes_the_local_password() {
     }
 }
 
-/// A record left by the other `hsm_type`: a revoked password must not come
-/// back when the configuration is switched back.
+/// No password set under one `hsm_type` comes back after a change to the other
+/// and back: opening the cache discards the other's records.
 #[test]
-fn revocation_also_removes_the_record_of_the_other_hsm_type() {
-    for how in ["removed", "refused refresh", "disabled at unlock"] {
-        let (idp, dir) = (idp(), Dir::new());
-        enrol(&idp, &dir);
-        let other = dir.0.join("offline-tpm");
-        DirBuilder::new().mode(0o700).create(&other).unwrap();
-        let stale = other.join(format!("{}.offline", dir.uid()));
-        fs::copy(dir.record(), &stale).unwrap();
+fn opening_the_cache_discards_the_records_of_the_other_hsm_type() {
+    let (idp, dir) = (idp(), Dir::new());
+    enrol(&idp, &dir);
+    // Readable by others: discarded all the same.
+    let other = dir.0.join("offline-tpm");
+    DirBuilder::new().mode(0o755).create(&other).unwrap();
+    fs::copy(dir.record(), other.join(format!("{}.offline", dir.uid()))).unwrap();
 
-        let locked = fixture(&idp, &dir, SOFT, LOCKED);
-        let sessions = locked.sessions.clone();
-        match how {
-            "removed" => sessions.remove_user(USER, SystemTime::now()),
-            _ => {
-                // Sign in again, so that there is a session to refuse.
-                let greeter = fixture(&idp, &dir, SOFT, AWAY);
-                talk(&greeter, &[PICK_EIDP]);
-                idp.disabled.store(true, Ordering::SeqCst);
-                let later = SystemTime::now() + Duration::from_secs(2 * 3600);
-                if how == "refused refresh" {
-                    greeter.sessions.tick(later);
-                } else {
-                    let mut f = greeter;
-                    f.broker.logind = Box::new(LOCKED);
-                    // Refused while the person types.
-                    let sessions = f.sessions.clone();
-                    let got = run(&f, &[&password(PW)], |_| sessions.tick(later));
-                    assert_eq!(got.0, Some(Verdict::PermDenied));
-                }
-            }
-        }
-        assert!(!dir.record().exists(), "{how}");
-        assert!(!stale.exists(), "{how}");
-    }
+    Offline::open(&dir.0).unwrap();
+    assert!(!other.exists());
+    assert!(dir.record().exists());
+}
+
+/// Records that cannot be discarded could come back, so the cache stays shut.
+#[test]
+fn a_cache_that_cannot_discard_the_other_records_does_not_open() {
+    let dir = Dir::new();
+    fs::write(dir.0.join("offline-tpm"), "").unwrap();
+    Offline::open(&dir.0).unwrap_err();
 }
 
 /// `hsm_type = "tpm"`, against swtpm:
@@ -753,33 +738,36 @@ mod tpm {
         assert!(!dir.0.join("offline").exists());
     }
 
-    /// Not a password that could never unseal: web login, and enrolment.
+    /// Not a password that could never unseal: web login, and enrolment. Nor
+    /// does the first password come back with the first `hsm_type`.
     #[test]
     #[ignore = "requires swtpm"]
-    fn changing_hsm_type_leaves_nobody_enrolled_and_revocation_covers_both() {
+    fn changing_hsm_type_and_back_leaves_nobody_enrolled() {
         let (idp, dir) = (idp(), Dir::new());
         enrol(&idp, &dir);
         let locked = tpm_fixture(&idp, &dir, LOCKED);
         let (verdict, prompts) = talk(&locked, &[PICK_EIDP]);
         assert_eq!(verdict, Some(Verdict::Success));
         assert!(prompts[0].contains("eidp"), "{}", prompts[0]);
-        assert!(dir.record().exists());
+        assert!(!dir.record().exists());
 
         tpm_enrol(&idp, &dir);
-        let locked = tpm_fixture(&idp, &dir, LOCKED);
-        locked.sessions.remove_user(USER, SystemTime::now());
-        assert!(!dir.record().exists());
+        let locked = fixture(&idp, &dir, SOFT, LOCKED);
+        let (verdict, prompts) = talk(&locked, &[PICK_EIDP]);
+        assert_eq!(verdict, Some(Verdict::Success));
+        assert!(prompts[0].contains("eidp"), "{}", prompts[0]);
         assert!(!tpm_record(&dir).exists());
     }
 
+    /// A `tpm` that does not work costs nobody their `soft` password.
     #[test]
-    #[ignore = "requires the tpm feature's test run"]
-    fn an_unreachable_tpm_is_an_error_and_makes_no_key() {
-        let dir = Dir::new();
+    fn an_unreachable_tpm_is_an_error_and_changes_no_records() {
+        let (idp, dir) = (idp(), Dir::new());
+        enrol(&idp, &dir);
         let error = Offline::open_with(&dir.0, HsmType::Tpm, Some("device:/nonexistent"));
         let error = error.unwrap_err().to_string();
         assert!(error.contains("no TPM is reachable"), "{error}");
+        assert!(dir.record().exists());
         assert!(!dir.0.join("offline-tpm/soft.key").exists());
-        assert!(!dir.0.join("offline/soft.key").exists());
     }
 }

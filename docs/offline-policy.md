@@ -149,16 +149,21 @@ no sign-in replaces it: an administrator removes the record, as for a forgotten
 password below.
 
 State, under the broker's `StateDirectory`: `offline/` (0700, `soft` records and
-`soft.key`), `offline-tpm/` (0700, `tpm` records, no key file), `uids` (one UID per issuer and subject, to be shared with userdb)
-and `logins` (lowercased login to provider and UID). A damaged `logins` file or
-record authenticates nobody (`AuthInfoUnavail`); a damaged `logins` file also
-stops enrolment until an administrator removes it.
+`soft.key`), `offline-tpm/` (0700, `tpm` records, no key file), `uids` (one UID
+per issuer and subject, to be shared with userdb) and `logins` (lowercased login
+to provider and UID). A damaged `logins` file or record authenticates nobody
+(`AuthInfoUnavail`); a damaged `logins` file also stops enrolment until an
+administrator removes it.
 
 Changing `hsm_type` leaves everyone not enrolled: the lock screen offers web
-login, and the next online sign-in at the greeter asks for a new password.
-Whatever removes a local password below removes that login's record in both
-directories, so that switching back cannot revive a revoked one. That needs a
-provider with `hsm_type`: with none, the broker touches no record.
+login, and the next online sign-in at the greeter asks for a new password. When
+the broker starts and has opened the cache for one `hsm_type`, it deletes the
+other's directory (for `tpm`, `soft.key` with it), so switching back revives no
+password. If it cannot delete it, the cache does not open: with `tpm` the broker
+does not start, with `soft` local-password unlock is unavailable. With no
+provider that sets `hsm_type`, the broker touches no record: the records stay,
+refusals and account removals in that time do not reach them, and setting the
+same `hsm_type` again brings them back.
 
 - **Enrolment** happens only after an online sign-in at the greeter that the
   provider's rules admit, when no password is enrolled. The broker asks for a
@@ -204,8 +209,8 @@ the lowercased login in hex, then the provider and the UID:
 ```sh
 printf %s 'alice@example.org' | od -An -v -tx1 | tr -d ' \n'; echo
 sudo cat /var/lib/tuna-idbroker/logins
-sudo rm /var/lib/tuna-idbroker/offline/<uid>.offline      # soft
-sudo rm /var/lib/tuna-idbroker/offline-tpm/<uid>.offline  # tpm
+sudo rm /var/lib/tuna-idbroker/offline/<uid>.offline      # hsm_type = "soft"
+sudo rm /var/lib/tuna-idbroker/offline-tpm/<uid>.offline  # hsm_type = "tpm"
 ```
 
 With the record gone, the lock screen offers web login again, and the next

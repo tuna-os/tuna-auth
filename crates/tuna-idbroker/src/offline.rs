@@ -4,9 +4,9 @@
 //! Under the state directory:
 //! - `offline/` (0700): [`OfflineAuth`]'s records and software key, for
 //!   `hsm_type = "soft"`;
-//! - `offline-tpm/` (0700): its records for `hsm_type = "tpm"`. After a
-//!   change of `hsm_type` nobody is enrolled, rather than asked for a password
-//!   that cannot be unsealed. A revocation deletes from both;
+//! - `offline-tpm/` (0700): its records for `hsm_type = "tpm"`. Opening the
+//!   cache of one `hsm_type` deletes the other's directory, so after a change
+//!   nobody is enrolled, and changing back revives no password;
 //! - `uids`: [`UidStore`], one UID per `(issuer, sub)`;
 //! - `logins`: which provider and UID a lowercased login name last signed in
 //!   as, one `hex(login) provider uid` line each. An unlock finds its record
@@ -20,9 +20,7 @@ use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::SystemTime;
 
-use tuna_auth_offline::{
-    CheckOutcome, Factor, HsmType, OfflineAuth, OfflineStore, ProviderStatus, StoreError,
-};
+use tuna_auth_offline::{HsmType, OfflineAuth};
 use tuna_userdb::store::UidStore;
 
 use crate::config::Provider;
@@ -42,8 +40,6 @@ fn record_dir(hsm_type: HsmType) -> &'static str {
 #[derive(Debug)]
 pub struct Offline {
     auth: OfflineAuth,
-    /// The records of the other `hsm_type`, only ever deleted from.
-    other: PathBuf,
     index: PathBuf,
     /// Also held over every read and write of the index.
     uids: Mutex<UidStore>,
@@ -78,19 +74,27 @@ impl Offline {
     /// for `hsm_type`. `tcti` is as in [`OfflineAuth::open`]: `None` is the
     /// TPM's default device. A missing TPM is an error, never a reason to use
     /// the software sealer.
+    ///
+    /// Once that cache is open, the other `hsm_type`'s directory is deleted:
+    /// nothing would keep its records revoked. Failing to is an error too.
     pub fn open_with(state_dir: &Path, hsm_type: HsmType, tcti: Option<&str>) -> io::Result<Self> {
         let dir = state_dir.join(record_dir(hsm_type));
-        let other = state_dir.join(record_dir(match hsm_type {
-            HsmType::Soft => HsmType::Tpm,
-            HsmType::Tpm => HsmType::Soft,
-        }));
         match DirBuilder::new().mode(0o700).create(&dir) {
             Err(e) if e.kind() != io::ErrorKind::AlreadyExists => return Err(e),
             _ => {}
         }
+        let auth = OfflineAuth::open(&dir, hsm_type, tcti).map_err(io::Error::other)?;
+        let other = state_dir.join(record_dir(match hsm_type {
+            HsmType::Soft => HsmType::Tpm,
+            HsmType::Tpm => HsmType::Soft,
+        }));
+        match fs::remove_dir_all(other) {
+            Ok(()) => File::open(state_dir)?.sync_all()?,
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+            Err(e) => return Err(e),
+        }
         Ok(Offline {
-            auth: OfflineAuth::open(&dir, hsm_type, tcti).map_err(io::Error::other)?,
-            other,
+            auth,
             index: state_dir.join("logins"),
             uids: Mutex::new(UidStore::open(state_dir.join("uids")).map_err(io::Error::other)?),
         })
@@ -98,44 +102,6 @@ impl Offline {
 
     pub fn auth(&self) -> &OfflineAuth {
         &self.auth
-    }
-
-    /// [`OfflineAuth::check`]. For a disabled account the record of the other
-    /// `hsm_type` goes too.
-    pub fn check(
-        &self,
-        uid: u32,
-        factor: Factor,
-        secret: &[u8],
-        provider: ProviderStatus,
-        offline_max_days: u32,
-        now: SystemTime,
-    ) -> CheckOutcome {
-        let other_kept = provider == ProviderStatus::Disabled && self.drop_other(uid).is_err();
-        let outcome = self
-            .auth
-            .check(uid, factor, secret, provider, offline_max_days, now);
-        if other_kept {
-            CheckOutcome::Unavailable
-        } else {
-            outcome
-        }
-    }
-
-    fn drop_other(&self, uid: u32) -> Result<(), StoreError> {
-        match OfflineStore::open(&self.other) {
-            Ok(store) => store.invalidate(uid),
-            Err(StoreError::Io(io::ErrorKind::NotFound)) => Ok(()),
-            Err(e) => Err(e),
-        }
-    }
-
-    /// Delete `uid`'s records of both `hsm_type`s. A failure with one does not
-    /// spare the other.
-    fn drop_records(&self, uid: u32) -> Result<(), String> {
-        let current = self.auth.invalidate(uid).map_err(|e| e.to_string());
-        let other = self.drop_other(uid).map_err(|e| e.to_string());
-        current.and(other)
     }
 
     fn uids(&self) -> MutexGuard<'_, UidStore> {
@@ -211,7 +177,7 @@ impl Offline {
 
     /// The provider or its rules refuse `login`: drop the local password.
     pub fn invalidate(&self, provider: &Provider, login: &str) {
-        self.update(provider, login, |uid| self.drop_records(uid));
+        self.update(provider, login, |uid| self.auth.invalidate(uid));
     }
 
     /// The account is gone: drop its local password, at whichever provider.
@@ -222,7 +188,7 @@ impl Offline {
                 .map(|mut logins| logins.remove(&login.to_lowercase()))
         };
         let done = match uid {
-            Ok(Some((_, uid))) => self.drop_records(uid),
+            Ok(Some((_, uid))) => self.auth.invalidate(uid).map_err(|e| e.to_string()),
             Ok(None) => Ok(()),
             Err(e) => Err(e.to_string()),
         };

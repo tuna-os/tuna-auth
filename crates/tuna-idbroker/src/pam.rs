@@ -474,7 +474,9 @@ impl Broker {
             };
             let days = provider.offline_max_days;
             let now = SystemTime::now();
-            let outcome = offline.check(uid, factor, secret.expose(), status, days, now);
+            let outcome = offline
+                .auth()
+                .check(uid, factor, secret.expose(), status, days, now);
             if outcome == CheckOutcome::Unavailable {
                 log::warn(&format!("provider {}: unlock: unavailable", provider.id));
             }

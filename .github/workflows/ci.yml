@@ -110,6 +110,7 @@ jobs:
           cargo clippy -p tuna-auth-offline --features tpm --all-targets --locked -- -D warnings
           cargo test -p tuna-auth-offline --features tpm --locked -- --ignored --test-threads=1
           cargo clippy -p tuna-idbroker --features tpm --all-targets --locked -- -D warnings
+          cargo test -p tuna-idbroker --features tpm --locked
           cargo test -p tuna-idbroker --features tpm --locked --test unlock -- --ignored --test-threads=1
 
   supply-chain:
