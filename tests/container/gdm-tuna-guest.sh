@@ -8,10 +8,13 @@
 # user list: the web login again, and the two prompts that enrol the password,
 # each seen in GDM's log before it is typed. Then it locks that session, and the
 # lock screen must unlock with the password, through the broker and without
-# asking the provider. The provider is mock-oidc.py. The person has a local
+# asking the provider. Last, with hsm_type = "tpm" and the VM's TPM, which is
+# swtpm: a third sign-in enrols the password again (the change drops the soft
+# record) and sets a PIN, and the lock screen must unlock with the PIN in the
+# same way. The provider is mock-oidc.py. The person has a local
 # account of the same name and with a UID in the broker's range, as the broker
 # provisions none yet.
-# The second sign-in does not type the name, because of gnome-shell 51.2 (and its
+# The later sign-ins do not type the name, because of gnome-shell 51.2 (and its
 # gnome-51 branch; 51.0 and 51.1 do not need this): _onAskQuestion() in
 # js/gdm/authPrompt.js focuses the entry and only then swaps in the password
 # entry, so the first password prompt after a typed name has no key focus and
@@ -19,12 +22,12 @@
 # start. Found by reading the source; recorded under #124.
 # Writes to the second serial port, and ends as sssd-vm-guest.sh does, with the
 # result line that sssd-vm.sh needs. "=== SHOT name ===" asks for a screenshot.
-# The PIN prompts, which need hsm_type = "tpm", are not covered yet (#124).
 set -uo pipefail
 LIMIT=$3
 USER_NAME=alice@example.org
 # Of this test only; gdm-keyboard.py types it with a US layout.
 LOCAL_PASSWORD=Tunatest-local-1
+LOCAL_PIN=284173
 RUN=/run/tunatest
 RESULTS=$RUN/results
 # shellcheck source=tests/container/gdm-tuna-journal.sh
@@ -64,7 +67,7 @@ bad() { echo "FAIL $1 ($2)" | tee -a "$RESULTS"; }
 
 phase "install packages"
 timeout -k 10 600 dnf -y --setopt=install_weak_deps=False install gdm gnome-shell gnome-session-wayland-session \
-  mesa-dri-drivers openssl python3 polkit audit >"$RUN/dnf.log" 2>&1 ||
+  mesa-dri-drivers openssl python3 polkit audit tpm2-tss >"$RUN/dnf.log" 2>&1 ||
   { tail -n 60 "$RUN/dnf.log"; die "cannot install GDM (or not within 600 s)"; }
 rpm -q gdm gnome-shell
 [[ $(rpm -q --qf '%{VERSION}' gnome-shell) == 51.* ]] || die "this image does not have gnome-shell 51"
@@ -259,13 +262,113 @@ answer_web_login "GDM: gnome-shell draws the web login and answers it" ""
 check_signed_in ""
 
 # ---- Again, with a local password, which the person is asked to set.
+end_session() {
+  local end
+  timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
+  timeout 60 loginctl terminate-user "$USER_ID" || echo "loginctl terminate-user failed"
+  end=$((SECONDS + 60))
+  while { signed_in || greeter_session; } && [ "$SECONDS" -lt "$end" ]; do sleep 0.5; done
+  ! signed_in || die "the session does not end"
+  SESSION=''
+}
+# Starts GDM again and signs in through the web login, picked from the list.
+web_login_from_list() { # LIST_SHOT SHOT_PREFIX [NOTE]
+  local asked=false attempt
+  cursor=$(journal_end)
+  [ -n "$cursor" ] || die "the journal has no cursor"
+  start_gdm
+  shot "$1"
+  # The list's first entry has the focus, and the person is its only one.
+  for attempt in 1 2 3 4 5 6; do
+    keyboard "type "
+    if wait_seen 20 '^POST /device 200'; then asked=true; break; fi
+    echo "attempt $attempt from the user list: $(stopped_at)"
+    keyboard esc
+    sleep 2
+  done
+  if [ "$asked" != true ]; then
+    shot "$2no-web-login"
+    bad "GDM: the user list starts the web login${3:-}" "$(stopped_at)"
+    exit 1
+  fi
+  ok "GDM: the user list starts the web login${3:-}"
+  answer_web_login "GDM: gnome-shell answers the web login of a listed user${3:-}" "$2"
+}
+# The broker now asks for each new secret twice. It logs nothing of this, so each
+# prompt is awaited in GDM's log, and typed into only once it is there.
+# Requests and replies are counted from "Done", whose reply is the first.
+seen_since_done() { # PATTERN COUNT [SECONDS]
+  local cursor=$cursor_done
+  wait_seen "${3:-30}" "$1" "$2"
+}
+enrolled() { # (SHOT SECRET)...: one pair for each prompt, in order
+  local n=0
+  while [ $# -gt 0 ]; do
+    n=$((n + 1))
+    seen_since_done "$GDM_ASKED" "$n" || return 1
+    shot "$1"
+    keyboard "type $2"
+    shift 2
+  done
+  seen_since_done "$GDM_ANSWERED" $((n + 1))
+}
+check_enrolment() { # CHECK SHOT_PREFIX (SHOT SECRET)...: ends the run if it fails
+  local check=$1 prefix=$2 prompts
+  shift 2
+  prompts=$(($# / 2))
+  # One more prompt would mean that a secret was refused.
+  if enrolled "$@" && ! seen_since_done "$GDM_ASKED" $((prompts + 1)) 5; then ok "$check"
+  else
+    shot "${prefix}enrolment-stopped"
+    bad "$check" "$(journalctl -b --after-cursor="$cursor_done" --no-pager -o cat |
+      gdm_enrol_stopped_at "$USER_NAME" "$prompts")"
+    trail "$cursor_done"
+    exit 1
+  fi
+}
+locked() { # yes|no: what gnome-shell told logind
+  [ "$(loginctl show-session "$SESSION" -p LockedHint --value 2>/dev/null)" = "$1" ]
+}
+lock_and_unlock() { # CHECK SHOT_PREFIX UNLOCK_SHOT SECRET
+  local end prompted=false why=''
+  # The user's gnome-shell takes the request only once it is up, so ask again.
+  end=$((SECONDS + 90))
+  until locked yes || [ "$SECONDS" -ge "$end" ]; do
+    timeout 10 loginctl lock-session "$SESSION"
+    sleep 3
+  done
+  if locked yes; then ok "GDM: the session locks"
+  else shot "$2not-locked"; bad "GDM: the session locks" "no LockedHint within 90 s"; exit 1; fi
+  cursor=$(journal_end)
+  [ -n "$cursor" ] || die "the journal has no cursor"
+  shot "$2lock-screen"
+  # Any key raises the prompt, which starts PAM.
+  keyboard "type "
+  # The secret goes only into a prompt that was asked for.
+  if wait_seen 30 "$GDM_ASKED"; then
+    prompted=true
+    shot "$3"
+    keyboard "type $4"
+    end=$((SECONDS + 60))
+    until locked no || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
+  fi
+  if [ "$prompted" != true ]; then why="no prompt within 30 s"
+  elif ! locked no; then why="still locked after 60 s"
+  elif ! wait_seen 5 "^Authenticate service=\"gdm-switchable-auth\" user=\"$USER_NAME\" -> Success"; then
+    why="unlocked without a Success from tuna-idbroker"
+  elif journalctl -b --after-cursor="$cursor" --no-pager -o cat | grep '^POST /device' >/dev/null; then
+    why="the provider was asked for a device code"
+  fi
+  shot "$2after-unlock"
+  if [ -z "$why" ]; then ok "$1"
+  else
+    bad "$1" "$why: $(journalctl -b --after-cursor="$cursor" --no-pager -o cat | gdm_unlock_stopped_at "$USER_NAME")"
+    trail "$cursor"
+  fi
+}
+
 phase "switch the local password and the user list on"
-timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
-timeout 60 loginctl terminate-user "$USER_ID" || echo "loginctl terminate-user failed"
-end=$((SECONDS + 60))
-while { signed_in || greeter_session; } && [ "$SECONDS" -lt "$end" ]; do sleep 0.5; done
-! signed_in || die "the first session does not end"
-SESSION=''
+end_session
 echo 'hsm_type = "soft"' >>/etc/tuna/auth.d/home.toml
 # Its socket starts it again, with the new file.
 timeout 60 systemctl stop tuna-idbroker.service || die "the broker does not stop"
@@ -282,97 +385,42 @@ timeout 30 busctl call org.freedesktop.Accounts /org/freedesktop/Accounts org.fr
 users=$(gdm_cached_users) || die "cannot read AccountsService's users"
 [ "$(grep ' Locked=false SystemAccount=false$' <<<"$users")" = "$USER_NAME Locked=false SystemAccount=false" ] ||
   die "the user list would not have $USER_NAME alone; AccountsService's cached users: ${users:-none}"
-cursor=$(journal_end)
-[ -n "$cursor" ] || die "the journal has no cursor"
-start_gdm
-shot user-list
 
 phase "web login from the user list, and enrolment"
-# The list's first entry has the focus, and the person is its only one.
-asked=false
-for attempt in 1 2 3 4 5 6; do
-  keyboard "type "
-  if wait_seen 20 '^POST /device 200'; then asked=true; break; fi
-  echo "attempt $attempt from the user list: $(stopped_at)"
-  keyboard esc
-  sleep 2
-done
-if [ "$asked" != true ]; then
-  shot no-web-login-from-list
-  bad "GDM: the user list starts the web login" "$(stopped_at)"
-  exit 1
-fi
-ok "GDM: the user list starts the web login"
-answer_web_login "GDM: gnome-shell answers the web login of a listed user" "listed-"
-# The broker now asks for a new local password, twice. It logs nothing of this,
-# so each prompt is awaited in GDM's log, and typed into only once it is there.
-# Requests and replies are counted from "Done", whose reply is the first.
-seen_since_done() { # PATTERN COUNT [SECONDS]
-  local cursor=$cursor_done
-  wait_seen "${3:-30}" "$1" "$2"
-}
-enrolled() {
-  seen_since_done "$GDM_ASKED" 1 || return 1
-  shot enrol-password
-  keyboard "type $LOCAL_PASSWORD"
-  seen_since_done "$GDM_ASKED" 2 || return 1
-  shot enrol-password-again
-  keyboard "type $LOCAL_PASSWORD"
-  seen_since_done "$GDM_ANSWERED" 3
-}
-# A third prompt would mean that a password was refused.
-if enrolled && ! seen_since_done "$GDM_ASKED" 3 5; then
-  ok "GDM: gnome-shell draws both enrolment prompts and answers them"
-else
-  shot enrolment-stopped
-  bad "GDM: gnome-shell draws both enrolment prompts and answers them" \
-    "$(journalctl -b --after-cursor="$cursor_done" --no-pager -o cat | gdm_enrol_stopped_at "$USER_NAME")"
-  trail "$cursor_done"
-  exit 1
-fi
+web_login_from_list user-list listed-
+check_enrolment "GDM: gnome-shell draws both enrolment prompts and answers them" "" \
+  enrol-password "$LOCAL_PASSWORD" enrol-password-again "$LOCAL_PASSWORD"
 check_signed_in "listed-" " with a new local password"
 
 phase "lock and unlock"
-locked() { # yes|no: what gnome-shell told logind
-  [ "$(loginctl show-session "$SESSION" -p LockedHint --value 2>/dev/null)" = "$1" ]
-}
-# The user's gnome-shell takes the request only once it is up, so ask again.
-end=$((SECONDS + 90))
-until locked yes || [ "$SECONDS" -ge "$end" ]; do
-  timeout 10 loginctl lock-session "$SESSION"
-  sleep 3
-done
-if locked yes; then ok "GDM: the session locks"
-else shot not-locked; bad "GDM: the session locks" "no LockedHint within 90 s"; exit 1; fi
-cursor=$(journal_end)
-[ -n "$cursor" ] || die "the journal has no cursor"
-shot lock-screen
-# Any key raises the prompt, which starts PAM.
-keyboard "type "
-# The password goes only into a prompt that was asked for.
-prompted=false
-if wait_seen 30 "$GDM_ASKED"; then
-  prompted=true
-  shot unlock-password
-  keyboard "type $LOCAL_PASSWORD"
-  end=$((SECONDS + 60))
-  until locked no || [ "$SECONDS" -ge "$end" ]; do sleep 0.5; done
-fi
-why=''
-if [ "$prompted" != true ]; then why="no password prompt within 30 s"
-elif ! locked no; then why="still locked after 60 s"
-elif ! wait_seen 5 "^Authenticate service=\"gdm-switchable-auth\" user=\"$USER_NAME\" -> Success"; then
-  why="unlocked without a Success from tuna-idbroker"
-elif journalctl -b --after-cursor="$cursor" --no-pager -o cat | grep '^POST /device' >/dev/null; then
-  why="the provider was asked for a device code"
-fi
-shot after-unlock
-if [ -z "$why" ]; then ok "GDM: the lock screen accepts the local password, without the provider"
-else
-  bad "GDM: the lock screen accepts the local password, without the provider" \
-    "$why: $(journalctl -b --after-cursor="$cursor" --no-pager -o cat | gdm_unlock_stopped_at "$USER_NAME")"
-  trail "$cursor"
-fi
+lock_and_unlock "GDM: the lock screen accepts the local password, without the provider" \
+  "" unlock-password "$LOCAL_PASSWORD"
+
+# ---- Again, sealed to the TPM, which also permits a PIN.
+phase "switch the TPM on"
+end_session
+[ -c /dev/tpmrm0 ] || die "the VM has no /dev/tpmrm0"
+# tpm2-tss, installed after boot, brings the group and the udev rule for it.
+{ timeout 30 udevadm control --reload && timeout 30 udevadm trigger --subsystem-match=tpmrm &&
+  timeout 60 udevadm settle; } || die "udev does not apply its rules to the TPM"
+[ "$(stat -c %G /dev/tpmrm0)" = tss ] || die "/dev/tpmrm0 is not of the group tss: $(ls -lZ /dev/tpmrm0)"
+{ install -D -m 0644 /t/dist/systemd/tuna-idbroker.service.d/tpm.conf.example \
+  /etc/systemd/system/tuna-idbroker.service.d/tpm.conf &&
+  restorecon -RF /etc/systemd/system/tuna-idbroker.service.d; } || die "cannot install the unit's drop-in"
+sed -i 's/^hsm_type = "soft"$/hsm_type = "tpm"/' /etc/tuna/auth.d/home.toml
+grep -qx 'hsm_type = "tpm"' /etc/tuna/auth.d/home.toml || die "hsm_type is not tpm"
+{ systemctl daemon-reload && timeout 60 systemctl stop tuna-idbroker.service &&
+  timeout 60 systemctl start tuna-idbroker.service; } || die "the broker does not start with the TPM"
+
+phase "web login, and enrolment of a password and a PIN"
+web_login_from_list tpm-user-list tpm- ", with a TPM"
+check_enrolment "GDM: gnome-shell draws the password and PIN enrolment prompts and answers them" tpm- \
+  tpm-enrol-password "$LOCAL_PASSWORD" tpm-enrol-password-again "$LOCAL_PASSWORD" \
+  enrol-pin "$LOCAL_PIN" enrol-pin-again "$LOCAL_PIN"
+check_signed_in "tpm-" " with a new password and PIN"
+
+phase "lock, and unlock with the PIN"
+lock_and_unlock "GDM: the lock screen accepts the PIN, without the provider" tpm- unlock-pin "$LOCAL_PIN"
 timeout 90 systemctl stop gdm.service || die "gdm.service does not stop"
 
 phase "done"

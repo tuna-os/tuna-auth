@@ -21,12 +21,12 @@ that action).
 For online sign-in it may resolve names, read the system trust store, and connect
 by TCP to web ports (`http_port_t`, `http_cache_port_t`) and unreserved ports. A
 provider on a reserved port of another type is refused. Its state directory,
-`/var/lib/tuna-idbroker`, has the type `tuna_idbroker_var_lib_t`. No CI job signs
-in online under SELinux yet: the VM jobs only ask the loaded policy for the main
-permissions.
+`/var/lib/tuna-idbroker`, has the type `tuna_idbroker_var_lib_t`. The GDM VM job
+(`tests/container/gdm-tuna.sh`) signs in online with SELinux enforcing, against a
+mock provider on port 80. No CI job reaches a provider over TLS under SELinux.
 
-With `hsm_type = "tpm"` it may read and write the TPM (`tpm_device_t`). No CI job
-runs the broker with a TPM under SELinux.
+With `hsm_type = "tpm"` it may read and write the TPM (`tpm_device_t`). The same
+job runs the broker like that, against a software TPM (swtpm), not a hardware one.
 
 For other confined programs that call PAM it changes nothing.
 

@@ -82,6 +82,18 @@ check "a password that was asked for again, with gnome-shell's error" \
   "3 password prompts were sent, not 2; JS ERROR: boom" \
   "$({ answered; keys; asked; answered; asked; answered; asked; echo 'JS ERROR: boom'; } | enrolled)"
 
+# With a PIN, four prompts: the password twice, then the PIN twice.
+four() { gdm_enrol_stopped_at "$u" 4; }
+two_answered() { answered; keys; asked; answered; asked; answered; }
+check "no PIN prompt" "the second enrolment prompt was answered, and no third one was sent" \
+  "$(two_answered | four)"
+check "the PIN's repeat left open" "the fourth enrolment prompt was sent, and not answered" \
+  "$({ two_answered; asked; answered; asked; } | four)"
+check "all four answered" "all 4 enrolment prompts were answered" \
+  "$({ two_answered; asked; answered; asked; answered; } | four)"
+check "a fifth prompt" "5 enrolment prompts were sent, not 4" \
+  "$({ two_answered; asked; answered; asked; answered; asked; } | four)"
+
 check "the trail keeps GDM's, gnome-shell's and the provider's lines, in order and repeated" \
   "1.5 gdm[1]: $(asked)
 2.0 gnome-shell[2]: Received unexpected JSON message

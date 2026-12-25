@@ -376,7 +376,7 @@ fn enrol(idp: &Idp, dir: &Dir) {
     let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw]);
     assert_eq!(verdict, Some(Verdict::Success));
     assert_eq!(prompts.len(), 3);
-    assert!(prompts[1].contains("local password"), "{}", prompts[1]);
+    assert!(prompts[1].contains("Password, 8+"), "{}", prompts[1]);
     assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
 }
 
@@ -791,7 +791,7 @@ fn offline_reset_replaces_a_forgotten_password_at_the_greeter() {
     let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &new, &new]);
     assert_eq!(verdict, Some(Verdict::Success));
     assert_eq!(prompts.len(), 3, "{prompts:?}");
-    assert!(prompts[1].contains("empty to keep"), "{}", prompts[1]);
+    assert!(prompts[1].contains("empty: keep"), "{}", prompts[1]);
     assert!(stored(dir.record()).contains(&format!("password_limiter: {CLEAN}")));
     assert_eq!(talk(&locked, &[&new]).0, Some(Verdict::Success));
     assert_eq!(talk(&locked, &[&password(PW)]).0, Some(Verdict::AuthErr));
@@ -924,8 +924,8 @@ fn a_short_password_is_asked_for_again() {
     let (short, pw) = (password("seven77"), password(PW));
     let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &short, &pw, &pw]);
     assert_eq!(verdict, Some(Verdict::Success));
-    assert!(prompts[1].contains("8 characters"), "{}", prompts[1]);
-    assert!(prompts[2].contains("Too short"), "{}", prompts[2]);
+    assert!(prompts[1].contains("8+"), "{}", prompts[1]);
+    assert!(prompts[2].contains("Too short, 8+"), "{}", prompts[2]);
     assert!(dir.auth().enrolled(dir.uid()).unwrap().password);
 }
 
@@ -1072,8 +1072,8 @@ mod tpm {
         let (verdict, prompts) = talk(&greeter, &[PICK_EIDP, &pw, &pw, &short, &pin, &pin]);
         assert_eq!(verdict, Some(Verdict::Success));
         assert_eq!(prompts.len(), 6, "{prompts:?}");
-        assert!(prompts[3].contains("Set a PIN"), "{}", prompts[3]);
-        assert!(prompts[4].contains("Use 6 or 7 digits"), "{}", prompts[4]);
+        assert!(prompts[3].contains("6-7 digit PIN"), "{}", prompts[3]);
+        assert!(prompts[4].contains("6-7 digits (empty"), "{}", prompts[4]);
         assert!(tpm_enrolled(&dir).pin);
         // Enrolled already: not asked again.
         assert_eq!(talk(&greeter, &[PICK_EIDP]).1.len(), 1);

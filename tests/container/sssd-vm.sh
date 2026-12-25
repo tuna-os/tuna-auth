@@ -5,7 +5,7 @@
 # Boots Fedora's own cloud image with QEMU/KVM, and has it run
 # sssd-vm-guest.sh, which does the checks. Takes at most LIMIT seconds.
 # gdm-tuna.sh runs it too, with "tuna -" and no server: the guest then runs
-# gdm-tuna-guest.sh. A guest's line "=== SHOT name ===" saves the VM's screen as
+# gdm-tuna-guest.sh, and the VM has a TPM, which is swtpm. A guest's line "=== SHOT name ===" saves the VM's screen as
 # /out/name.png, if there is a /out.
 # Exits with 0 only if the guest reported that its checks passed: a missing
 # result line, a kernel panic and a time-out are failures.
@@ -41,12 +41,14 @@ phase "install QEMU"
 # The virtio GPU is a device module, which qemu-system-x86-core does not need.
 # A mirror that has not caught up yet serves metadata that fails its checksum, so
 # try again, within the same time limit, with metadata asked for anew.
+PACKAGES=(qemu-system-x86-core qemu-device-display-virtio-gpu-pci qemu-img xorriso iproute)
+[ "$DIRECTORY" != tuna ] || PACKAGES+=(swtpm)
 # shellcheck disable=SC2016 # for the inner shell to expand
 timeout -k 10 180 bash -c 'for try in 1 2 3; do
     [ "$try" = 1 ] || sleep 15
     dnf -y --refresh --setopt=install_weak_deps=False install "$@" && exit 0
   done
-  exit 1' _ qemu-system-x86-core qemu-device-display-virtio-gpu-pci qemu-img xorriso iproute \
+  exit 1' _ "${PACKAGES[@]}" \
   >/tmp/dnf.log 2>&1 || { cat /tmp/dnf.log; die "cannot install QEMU (or not within 180 s)"; }
 # This container's address, which the server sees as the guest's: see the guest's
 # script.
@@ -57,11 +59,11 @@ if [ "$DIRECTORY" != tuna ]; then
 fi
 
 vm=$(mktemp -d)
-QEMU='' TAIL=''
+QEMU='' TAIL='' SWTPM=''
 # shellcheck disable=SC2329 # the trap below calls it
 cleanup() {
   # shellcheck disable=SC2086 # empty until they run
-  [ -z "$QEMU$TAIL" ] || kill -KILL $QEMU $TAIL 2>/dev/null
+  [ -z "$QEMU$TAIL$SWTPM" ] || kill -KILL $QEMU $TAIL $SWTPM 2>/dev/null
   rm -rf "$vm"
 }
 trap cleanup EXIT
@@ -128,8 +130,19 @@ screenshots() { # for each SHOT line of the guest that has none yet
     shots=$((shots + 1))
   done
 }
+# For tuna only: a TPM 2.0 in software, as the VM's /dev/tpmrm0.
+TPM=()
+if [ "$DIRECTORY" = tuna ]; then
+  mkdir "$vm/tpm" || die "cannot make the TPM's directory"
+  swtpm socket --tpm2 --tpmstate "dir=$vm/tpm" --ctrl "type=unixio,path=$vm/swtpm.sock" &
+  SWTPM=$!
+  for _ in {1..50}; do [ -S "$vm/swtpm.sock" ] && break; sleep 0.1; done
+  [ -S "$vm/swtpm.sock" ] || die "swtpm did not start"
+  TPM=(-chardev "socket,id=tpm,path=$vm/swtpm.sock" -tpmdev "emulator,id=tpm0,chardev=tpm"
+    -device "tpm-crb,tpmdev=tpm0")
+fi
 qemu-system-x86_64 -machine q35 -accel kvm -cpu host -smp 2 -m 3072 -display none -no-reboot \
-  -vga none -device virtio-gpu-pci \
+  -vga none -device virtio-gpu-pci "${TPM[@]}" \
   -drive "file=$vm/disk.qcow2,if=virtio,format=qcow2,cache=unsafe" \
   -drive "file=$vm/seed.iso,if=virtio,format=raw,readonly=on" \
   -drive "file=$vm/t.iso,if=virtio,format=raw,readonly=on" \

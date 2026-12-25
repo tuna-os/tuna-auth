@@ -19,7 +19,8 @@ LIMIT=1500
 { [ -c /dev/kvm ] && [ -r /dev/kvm ] && [ -w /dev/kvm ]; } || { echo "needs KVM" >&2; exit 2; }
 
 cargo build -p pam_tuna --lib
-cargo build -p tuna-idbroker --bins
+# tpm: the guest's PIN steps need hsm_type = "tpm".
+cargo build -p tuna-idbroker --features tpm --bins
 
 work=$(mktemp -d) name=tuna-gdm-$$
 # shellcheck disable=SC2329 # the trap below calls it

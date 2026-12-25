@@ -36,10 +36,24 @@ in `sssd` unless `with-switchable-auth` is selected. The greeter then uses
 using this dconf override, the `pam_tuna` lines in `switchable-auth`, a mock
 provider, and a local account created beforehand with a UID in the broker's
 range. That account is required because the broker provisions no users yet.
-The test also has steps for a local password (`hsm_type = "soft"`): set it at a
-second sign-in, lock the session and unlock it. No run has passed them yet, so
-take the password prompts, like the PIN prompts, as not tested
-([#124](https://github.com/tuna-os/tuna-auth/issues/124)).
+The test's steps for a local password (`hsm_type = "soft"`) pass
+([run 51838535437](https://github.com/tuna-os/tuna-auth/actions/runs/51838535437)):
+it is set at a second sign-in, the session is locked, and the lock screen is
+unlocked with it. The steps for a PIN (`hsm_type = "tpm"`, with a software TPM)
+pass too
+([run 51840617886](https://github.com/tuna-os/tuna-auth/actions/runs/51840617886)):
+a password and a PIN are set at a third sign-in, and the lock screen is unlocked
+with the PIN.
+
+gnome-shell shows a prompt as the placeholder of its entry, and cuts off what is
+too wide for it. The screenshots of run 51838535437 show this for the enrolment
+prompts ("Set a local password of at …"), which hid the length rule and that an
+empty answer skips. The broker's prompts for a new password or PIN are now no
+wider than that visible text, for example "Password, 8+ (empty: skip)", where
+"8+" means at least 8 characters. A unit test compares the widths with the
+glyph widths of Inter, which GNOME's Adwaita Sans is built on; it does not draw
+them, and does not cover translations or a larger text size. The security key
+prompt at enrolment is still too long, and no test has drawn it.
 
 Known mismatch, from reading the source of gnome-shell 51.2 and its `gnome-51`
 branch (51.0 and 51.1 do not have it): `_onAskQuestion()` in
