@@ -1,9 +1,10 @@
 # Passkey sign-in at login and unlock
 
 **Status: proposed design; only [slices 1 and 2](#implementation-slices), the
-`tuna-auth-passkey` crate and the passkey in the offline record, are
-implemented. The broker does not use them yet and passkey is never offered. Not
-enabled in any image.** For
+`tuna-auth-passkey` crate and the passkey in the offline record, and part of
+slice 3, the `tuna-idfido` helper without a CTAP backend, are implemented. The
+broker does not use them yet and passkey is never offered. Not enabled in any
+image.** For
 [#113](https://github.com/tuna-os/tuna-auth/issues/113). Passkeys for apps and
 browsers are a separate matter ([passkeys.md](passkeys.md)).
 
@@ -263,7 +264,15 @@ This changes the broker's authentication path, so it reopens the
    `OfflineAuth` calls. Tests: a version 1 record
    loads with its password and limiter state, and a record without a passkey
    is still written as version 1.
-3. `tuna-idfido`, its units, udev rule and SELinux domain.
+3. **Partly implemented.** `tuna-idfido`, its units, udev rule and SELinux
+   domain. Done: the protocol, the PIN-attempt rules and lock, and the server,
+   tested against a fake key; the binary answers every request with an error.
+   Remaining: the audit of `ctap-hid-fido2`, the CTAP backend (with the lock
+   file it shares, in a runtime directory that outlives one process, and no
+   PIN under CTAP2's minimum of 4 code points sent to the key, where it could
+   use up a retry), the
+   units, the udev rule, the SELinux domain and a fuzz target for the decoders
+   (it needs a new entry in the fuzz workflow).
 4. Conversation driver, broker enrolment and unlock, tested in CI against a
    scripted helper. Tests: with the floor found by the enrolment probe no
    `passkey` mechanism is sent, with it found after the PIN was typed the PIN is
