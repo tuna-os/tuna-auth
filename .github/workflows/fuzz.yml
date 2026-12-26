@@ -33,6 +33,7 @@ jobs:
           - decode_client
           - frame_stream
           - idfido_protocol
+          - idtasks_protocol
           - idtoken_split
           - passkey_parse
           - selection_parse
