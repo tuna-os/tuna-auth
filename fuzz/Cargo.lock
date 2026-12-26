@@ -370,6 +370,7 @@ dependencies = [
  "tuna-auth-proto",
  "tuna-auth-selection",
  "tuna-idfido",
+ "tuna-idtasks",
  "tuna-userdb",
 ]
 
@@ -417,6 +418,14 @@ dependencies = [
  "tuna-auth-passkey",
  "tuna-auth-proto",
  "zeroize",
+]
+
+[[package]]
+name = "tuna-idtasks"
+version = "0.1.0"
+dependencies = [
+ "rustix",
+ "tuna-userdb",
 ]
 
 [[package]]

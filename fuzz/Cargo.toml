@@ -15,6 +15,7 @@ tuna-auth-passkey = { path = "../crates/tuna-auth-passkey" }
 tuna-auth-proto = { path = "../crates/tuna-auth-proto" }
 tuna-auth-selection = { path = "../crates/tuna-auth-selection" }
 tuna-idfido = { path = "../crates/tuna-idfido" }
+tuna-idtasks = { path = "../crates/tuna-idtasks" }
 tuna-userdb = { path = "../crates/tuna-userdb" }
 
 # Its own workspace: cargo-fuzz needs nightly and sanitizer flags that the
@@ -46,6 +47,13 @@ bench = false
 [[bin]]
 name = "idfido_protocol"
 path = "fuzz_targets/idfido_protocol.rs"
+test = false
+doc = false
+bench = false
+
+[[bin]]
+name = "idtasks_protocol"
+path = "fuzz_targets/idtasks_protocol.rs"
 test = false
 doc = false
 bench = false
