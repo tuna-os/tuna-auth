@@ -8,6 +8,7 @@ use std::os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsE
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+use rustix::fs::{CWD, RenameFlags, renameat_with};
 use tuna_userdb::{UID_MAX, UID_MIN};
 
 use crate::protocol::{EnsureHomeRequest, MAX_USER_LEN, TaskErrorCode};
@@ -20,6 +21,9 @@ pub const DEFAULT_SKEL_DIR: &str = "/etc/skel";
 pub const HOME_MODE: u32 = 0o700;
 
 const MAX_SKEL_DEPTH: usize = 32;
+/// Name prefix of the directory a home is built in. The leading dot keeps it
+/// from colliding with a home, as [`validate_username`] rejects it.
+const STAGING_PREFIX: &str = ".tuna-new-";
 
 /// Result of ensuring a home directory exists.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -293,19 +297,36 @@ pub fn ensure_home(
         Err(e) => return Err(e.into()),
     }
 
-    // Create with 0700 while root-owned so no unprivileged user can enter
-    // before skeleton files are copied and chowned.
-    match DirBuilder::new().mode(HOME_MODE).create(&target) {
+    // Build the home under another name, so that an interrupted run never
+    // leaves a partial directory at `target`.
+    let staging = config
+        .home_root
+        .join(format!("{STAGING_PREFIX}{}", req.user_name));
+    match fs::remove_dir_all(&staging) {
         Ok(()) => {}
-        Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
-            return check_existing_home(&target, req.uid, req.gid);
-        }
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
         Err(e) => return Err(e.into()),
     }
+    // Create with 0700 while root-owned so no unprivileged user can enter
+    // before skeleton files are copied and chowned.
+    DirBuilder::new().mode(HOME_MODE).create(&staging)?;
 
-    if let Err(e) = populate_new_home(config, sys, &target, req.uid, req.gid) {
+    let renamed = populate_new_home(config, sys, &staging, req.uid, req.gid).and_then(|()| {
+        renameat_with(CWD, &staging, CWD, &target, RenameFlags::NOREPLACE)
+            .map_err(|e| HomeError::Io(e.into()))
+    });
+    if let Err(e) = renamed {
+        let _ = fs::remove_dir_all(&staging);
+        // Something else may have created `target` in the meantime.
+        return match fs::symlink_metadata(&target) {
+            Ok(_) => check_existing_home(&target, req.uid, req.gid),
+            Err(_) => Err(e),
+        };
+    }
+    // File contexts depend on the path, so label again under the final name.
+    if let Err(e) = sys.relabel(&target) {
         let _ = fs::remove_dir_all(&target);
-        return Err(e);
+        return Err(e.into());
     }
     Ok(EnsureHomeOutcome::Created)
 }
@@ -321,6 +342,10 @@ mod tests {
         chowns: Mutex<Vec<(PathBuf, u32, u32)>>,
         relabels: Mutex<Vec<PathBuf>>,
         fail_relabel: bool,
+        panic_relabel: bool,
+        fail_relabel_of: Option<PathBuf>,
+        /// Directory that another actor creates while the home is being built.
+        create_on_relabel: Option<PathBuf>,
     }
 
     impl System for MockSystem {
@@ -333,7 +358,11 @@ mod tests {
         }
 
         fn relabel(&self, path: &Path) -> io::Result<()> {
-            if self.fail_relabel {
+            assert!(!self.panic_relabel, "interrupted during population");
+            if let Some(dir) = &self.create_on_relabel {
+                fs::create_dir_all(dir)?;
+            }
+            if self.fail_relabel || self.fail_relabel_of.as_deref() == Some(path) {
                 return Err(io::Error::other("restorecon failed"));
             }
             self.relabels.lock().unwrap().push(path.to_path_buf());
@@ -481,27 +510,24 @@ mod tests {
         );
 
         let relabels = sys.relabels.lock().unwrap();
-        assert_eq!(*relabels, vec![alice_home.clone()]);
+        let staging = home_root.join(".tuna-new-alice");
+        assert_eq!(*relabels, vec![staging.clone(), alice_home.clone()]);
 
         let chowns = sys.chowns.lock().unwrap();
         assert!(
             chowns
                 .iter()
-                .any(|(p, u, g)| p == &alice_home && *u == UID_MIN && *g == UID_MIN)
+                .any(|(p, u, g)| p == &staging && *u == UID_MIN && *g == UID_MIN)
         );
         assert!(
             chowns
                 .iter()
-                .any(|(p, u, g)| p == &alice_home.join(".bashrc")
-                    && *u == UID_MIN
-                    && *g == UID_MIN)
+                .any(|(p, u, g)| p == &staging.join(".bashrc") && *u == UID_MIN && *g == UID_MIN)
         );
         assert!(
             chowns
                 .iter()
-                .any(|(p, u, g)| p == &alice_home.join(".profile")
-                    && *u == UID_MIN
-                    && *g == UID_MIN)
+                .any(|(p, u, g)| p == &staging.join(".profile") && *u == UID_MIN && *g == UID_MIN)
         );
     }
 
@@ -638,5 +664,106 @@ mod tests {
         let err = ensure_home(&cfg, &sys, &req).unwrap_err();
         assert!(err.to_string().contains("restorecon failed"));
         assert!(!home_root.join("alice").exists());
+    }
+
+    fn entries(dir: &Path) -> Vec<std::ffi::OsString> {
+        fs::read_dir(dir)
+            .unwrap()
+            .map(|e| e.unwrap().file_name())
+            .collect()
+    }
+
+    #[test]
+    fn interrupted_creation_does_not_block_the_next_one() {
+        let tmp = TempDir::new("interrupted");
+        let home_root = tmp.0.join("home");
+        let skel = tmp.0.join("skel");
+        fs::create_dir_all(&home_root).unwrap();
+        fs::create_dir_all(&skel).unwrap();
+        fs::write(skel.join(".bashrc"), "a\n").unwrap();
+        let cfg = HomeConfig {
+            home_root: home_root.clone(),
+            skel_dir: Some(skel),
+            uid_range: UID_MIN..=UID_MAX,
+        };
+        let req = EnsureHomeRequest {
+            user_name: "alice".into(),
+            uid: UID_MIN,
+            gid: UID_MIN,
+        };
+
+        let interrupted = MockSystem {
+            panic_relabel: true,
+            ..Default::default()
+        };
+        let res = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            ensure_home(&cfg, &interrupted, &req)
+        }));
+        assert!(res.is_err());
+
+        assert_eq!(
+            ensure_home(&cfg, &MockSystem::default(), &req).unwrap(),
+            EnsureHomeOutcome::Created
+        );
+        let home = home_root.join("alice");
+        assert_eq!(fs::metadata(&home).unwrap().mode() & 0o777, 0o700);
+        assert_eq!(fs::read_to_string(home.join(".bashrc")).unwrap(), "a\n");
+        assert_eq!(entries(&home_root), ["alice"]);
+    }
+
+    #[test]
+    fn a_target_that_appears_during_creation_is_not_replaced() {
+        let tmp = TempDir::new("appears");
+        let home_root = tmp.0.join("home");
+        let skel = tmp.0.join("skel");
+        fs::create_dir_all(&home_root).unwrap();
+        fs::create_dir_all(&skel).unwrap();
+        fs::write(skel.join(".bashrc"), "a\n").unwrap();
+        let cfg = HomeConfig {
+            home_root: home_root.clone(),
+            skel_dir: Some(skel),
+            uid_range: UID_MIN..=UID_MAX,
+        };
+        let req = EnsureHomeRequest {
+            user_name: "alice".into(),
+            uid: UID_MIN,
+            gid: UID_MIN,
+        };
+        // Empty, so that a plain rename would replace it.
+        let sys = MockSystem {
+            create_on_relabel: Some(home_root.join("alice")),
+            ..Default::default()
+        };
+
+        assert!(matches!(
+            ensure_home(&cfg, &sys, &req),
+            Err(HomeError::Conflict(_))
+        ));
+        assert!(entries(&home_root.join("alice")).is_empty());
+        assert_eq!(entries(&home_root), ["alice"]);
+    }
+
+    #[test]
+    fn removes_home_when_relabel_of_the_final_path_fails() {
+        let tmp = TempDir::new("final-relabel");
+        let home_root = tmp.0.join("home");
+        fs::create_dir_all(&home_root).unwrap();
+        let cfg = HomeConfig {
+            home_root: home_root.clone(),
+            skel_dir: None,
+            uid_range: UID_MIN..=UID_MAX,
+        };
+        let sys = MockSystem {
+            fail_relabel_of: Some(home_root.join("alice")),
+            ..Default::default()
+        };
+        let req = EnsureHomeRequest {
+            user_name: "alice".into(),
+            uid: UID_MIN,
+            gid: UID_MIN,
+        };
+        let err = ensure_home(&cfg, &sys, &req).unwrap_err();
+        assert!(err.to_string().contains("restorecon failed"));
+        assert!(entries(&home_root).is_empty());
     }
 }
